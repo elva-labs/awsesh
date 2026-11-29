@@ -15,7 +15,7 @@ export function createProfileGroups(
 ) {
   function fileName(name: string) {
     if (!/^[a-z0-9_-]{1,128}$/.test(name)) {
-      throw new Error("Group names may use lowercase letters, digits, hyphens and underscores (up to 128 characters)")
+      throw new Error("Access set names may use lowercase letters, digits, hyphens and underscores (up to 128 characters)")
     }
     return `group-${name}.json`
   }
@@ -24,7 +24,7 @@ export function createProfileGroups(
     const value = await readJsonFile<unknown>(path.join(directory, file))
     if (typeof value !== "object" || value === null || !("name" in value) || typeof value.name !== "string"
       || fileName(value.name) !== file || !("profiles" in value)) {
-      throw new Error(`Invalid profile group file: ${file}`)
+      throw new Error(`Invalid access set file: ${file}`)
     }
     return { name: value.name, profiles: readProfileBindings(value.profiles) }
   }
@@ -63,6 +63,10 @@ export function createProfileGroups(
       } finally {
         await fs.rm(temporary, { force: true })
       }
+    },
+
+    async remove(name: string): Promise<void> {
+      await fs.rm(path.join(directory, fileName(name)), { force: true })
     },
   }
 }

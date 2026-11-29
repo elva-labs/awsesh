@@ -104,7 +104,7 @@ interface AwseshOptions {
 const awsesh = createAwsesh(options)
 ```
 
-### Profile Sets and Groups
+### Access Sets
 
 Pass `ProfileBinding[]` (each binding has `alias`, `sessionName`, `accountId`,
 and `roleName`) to `awsesh.profileSets.resolve(profiles)` to validate the
@@ -121,9 +121,10 @@ binding argument. The helper should write
 stdout, using the same awsesh config and data directories. Errors should be
 reported on stderr with a nonzero exit status.
 
-Use `awsesh.profileGroups.save(name, profiles)` to replace a local group,
-`get(name)` to load it, and `list()` to enumerate groups. Profile set resolution
-and execution also accept bindings directly, without a saved group.
+Use `awsesh.profileGroups.save(name, profiles)` to save or replace a local
+access set, `get(name)` to load it, `list()` to enumerate sets, and `remove(name)`
+to remove a set. Removing an already absent set succeeds. Profile set resolution
+and execution also accept bindings directly, without a saved set.
 
 ### `profileNames.getAll(sessionName)`
 
