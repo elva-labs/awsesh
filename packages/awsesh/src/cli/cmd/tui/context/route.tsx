@@ -17,12 +17,15 @@ export type CredentialsRoute = {
   type: "credentials";
 };
 
+export type AccessSetsRoute = {
+  type: "access-sets";
+};
+
 export type Route =
   | SSOSelectRoute
   | AccountSelectRoute
-  | CredentialsRoute;
-
-type RouteStore = SSOSelectRoute | AccountSelectRoute | CredentialsRoute;
+  | CredentialsRoute
+  | AccessSetsRoute;
 
 /**
  * Route context provider for TUI navigation
@@ -30,7 +33,7 @@ type RouteStore = SSOSelectRoute | AccountSelectRoute | CredentialsRoute;
 export const { use: useRoute, provider: RouteProvider } = createSimpleContext({
   name: "Route",
   init: () => {
-    const [store, setStore] = createStore<RouteStore>({
+    const [store, setStore] = createStore<Route>({
       type: "sso-select",
     });
 

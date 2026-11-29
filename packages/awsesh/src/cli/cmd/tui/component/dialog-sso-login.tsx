@@ -15,6 +15,7 @@ export type DialogSSOLoginProps = {
   session: SSOSession
   onSuccess: () => void
   onError: (error: string) => void
+  loadAccounts?: boolean
 }
 
 export function DialogSSOLogin(props: DialogSSOLoginProps) {
@@ -28,19 +29,19 @@ export function DialogSSOLogin(props: DialogSSOLoginProps) {
   const [status, setStatus] = createSignal<"loading" | "waiting" | "success" | "error">("loading")
   const [errorMessage, setErrorMessage] = createSignal("")
 
-  let pollInterval: ReturnType<typeof setInterval> | undefined
+  const controller = new AbortController()
+  const { signal } = controller
   let countdownInterval: ReturnType<typeof setInterval> | undefined
 
-  const cleanup = () => {
-    if (pollInterval) clearInterval(pollInterval)
+  onCleanup(() => {
+    controller.abort()
     if (countdownInterval) clearInterval(countdownInterval)
-  }
-
-  onCleanup(cleanup)
+  })
 
   onMount(async () => {
     try {
       const info = await aws.startLogin(props.session)
+      signal.throwIfAborted()
       setLoginInfo(info)
 
       const expiresAt = info.expiresAt.getTime()
@@ -49,54 +50,35 @@ export function DialogSSOLogin(props: DialogSSOLoginProps) {
       setTimeRemaining(remaining)
 
       await copyToClipboard(info.userCode)
+      signal.throwIfAborted()
       await openBrowser(info.verificationUriComplete)
+      signal.throwIfAborted()
 
       countdownInterval = setInterval(() => {
-        setTimeRemaining((t) => {
-          if (t <= 0) {
-            cleanup()
-            handleTimeout()
-            return 0
-          }
-          return t - 1
-        })
+        const remaining = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000))
+        setTimeRemaining(remaining)
+        if (!remaining) {
+          props.onError("Authentication timed out")
+          dialog.clear()
+        }
       }, 1000)
 
       setStatus("waiting")
-      pollForAuthorization(info)
+      await aws.pollForToken(props.session, info, signal)
+      clearInterval(countdownInterval)
+      if (props.loadAccounts !== false && !await aws.loadAccounts(props.session)) return
+      signal.throwIfAborted()
+      setStatus("success")
+      props.onSuccess()
+      dialog.clear()
     } catch (e) {
+      if (signal.aborted) return
       setStatus("error")
       setErrorMessage(String(e))
-      cleanup()
-      dialog.clear()
       props.onError(String(e))
+      dialog.clear()
     }
   })
-
-  const pollForAuthorization = async (info: SSOLoginInfo) => {
-    pollInterval = setInterval(async () => {
-      try {
-        const token = await aws.pollForToken(props.session, info)
-
-        if (token) {
-          cleanup()
-          setStatus("success")
-          if (!await aws.loadAccounts(props.session)) return
-          dialog.clear()
-          props.onSuccess()
-        }
-      } catch {
-        // continue polling
-      }
-    }, info.interval * 1000)
-  }
-
-  const handleTimeout = () => {
-    setStatus("error")
-    setErrorMessage("Authentication timed out")
-    dialog.clear()
-    props.onError("Authentication timed out")
-  }
 
   const handleCopy = async () => {
     const info = loginInfo()
@@ -106,7 +88,6 @@ export function DialogSSOLogin(props: DialogSSOLoginProps) {
   }
 
   const handleCancel = () => {
-    cleanup()
     dialog.clear()
   }
 

@@ -22,6 +22,11 @@ export interface KeybindsConfig {
   session_add: string[]
   session_edit: string[]
   session_delete: string[]
+  access_sets: string[]
+  access_set_add: string[]
+  access_set_edit: string[]
+  access_set_delete: string[]
+  access_set_open: string[]
   credentials: string[]
   session_kill: string[]
   credentials_cleanup: string[]
@@ -88,6 +93,11 @@ const defaultKeybinds: KeybindsConfig = {
   session_add: ["a"],
   session_edit: ["e"],
   session_delete: ["d"],
+  access_sets: ["s"],
+  access_set_add: ["a"],
+  access_set_edit: ["e"],
+  access_set_delete: ["d"],
+  access_set_open: ["o"],
   credentials: ["c"],
   session_kill: ["<leader>+k"],
   credentials_cleanup: ["<leader>+K"],

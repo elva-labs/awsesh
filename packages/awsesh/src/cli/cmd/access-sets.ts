@@ -27,6 +27,17 @@ async function runCommand(argv: string[], env: NodeJS.ProcessEnv): Promise<numbe
   }
 }
 
+export async function executeAccessSet(name: string, argv?: string[]): Promise<number> {
+  const { profileGroups, profileSets } = getAwsesh()
+  const set = await profileGroups.get(name)
+  if (!set) throw new Error(`Access set not found: ${name}`)
+  return profileSets.withEnvironment(
+    set.profiles,
+    { credentialCommand: credentialCommand() },
+    (env) => runCommand(argv?.length ? argv : interactiveShell(), env),
+  )
+}
+
 export const accessSets = cmd({
   command: ["access-sets", "profiles"],
   describe: "Manage and use local AWS access sets",
@@ -87,14 +98,7 @@ export const accessSets = cmd({
         if (argv !== undefined && (!Array.isArray(argv) || !argv.every((argument) => typeof argument === "string"))) {
           throw new Error("Usage: awsesh access-sets exec <name> [-- <command> [args…]]")
         }
-        const { profileGroups, profileSets } = getAwsesh()
-        const set = await profileGroups.get(name)
-        if (!set) throw new Error(`Access set not found: ${name}`)
-        process.exitCode = await profileSets.withEnvironment(
-          set.profiles,
-          { credentialCommand: credentialCommand() },
-          (env) => runCommand(argv?.length ? argv : interactiveShell(), env),
-        )
+        process.exitCode = await executeAccessSet(name, argv)
       },
     )
     .command(
