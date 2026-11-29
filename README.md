@@ -189,6 +189,13 @@ Options:
 
 ### Access Sets
 
+- **Desktop:** Choose **Access sets** in the sidebar, then **Create set** or select
+  an existing set. Use **Add profile**, **Edit**, or **Remove** to manage its
+  aliases. **Open shell** starts a terminal with the selected set.
+- **TUI:** Press `s` on the sessions screen. Press `a` to create a set, or
+  `Enter` to inspect one. Inside a set, `a` adds a profile and `Enter` on a
+  profile opens its actions. Press `o` to open a shell; exit it to return.
+
 Save an access set of named profiles for work across AWS accounts or roles.
 Each `--profile` takes an alias, an existing local SSO session name, a 12-digit
 account ID, and an IAM role name.

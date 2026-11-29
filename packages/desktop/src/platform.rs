@@ -24,6 +24,7 @@ pub fn shortcuts() -> Vec<ShortcutDefinition> {
         ("pin_account", "Toggle account favorites", "mod+d"),
         ("accounts", "Accounts", "mod+1"),
         ("credentials", "Credentials", "mod+2"),
+        ("access_sets", "Access sets", "mod+3"),
         ("refresh", "Refresh the current list", "mod+r"),
         ("settings", "Settings", "mod+,"),
         ("toggle_sidebar", "Toggle sidebar", "mod+b"),
@@ -187,6 +188,7 @@ pub fn command(id: &str) -> Option<Command> {
         "pin_account" => Command::TogglePin,
         "accounts" => Command::Accounts,
         "credentials" => Command::Credentials,
+        "access_sets" => Command::AccessSets,
         "refresh" => Command::Refresh,
         "settings" => Command::Settings,
         "toggle_sidebar" => Command::ToggleSidebar,
@@ -224,6 +226,7 @@ pub fn menu_items(overrides: &BTreeMap<String, String>) -> Vec<MenuItem<Sesh>> {
             "credentials",
             Command::Credentials,
         ),
+        ("Access Sets", "View", "access_sets", Command::AccessSets),
         (
             "Toggle Sidebar",
             "View",
@@ -241,6 +244,7 @@ pub fn menu_items(overrides: &BTreeMap<String, String>) -> Vec<MenuItem<Sesh>> {
             Command::Console => |s, tx| s.dispatch(Command::Console, tx),
             Command::Accounts => |s, tx| s.dispatch(Command::Accounts, tx),
             Command::Credentials => |s, tx| s.dispatch(Command::Credentials, tx),
+            Command::AccessSets => |s, tx| s.dispatch(Command::AccessSets, tx),
             Command::ToggleSidebar => |s, tx| s.dispatch(Command::ToggleSidebar, tx),
             Command::Refresh => |s, tx| s.dispatch(Command::Refresh, tx),
             _ => |s, tx| s.dispatch(Command::Palette, tx),
@@ -257,11 +261,9 @@ pub fn menu_items(overrides: &BTreeMap<String, String>) -> Vec<MenuItem<Sesh>> {
         }
         items.push(item);
     }
-    let mut find = MenuItem::new("Find…", |_: &mut Sesh, tx| {
-        tx.focus("account-search", true)
-    })
-    .menu("View")
-    .keys_first();
+    let mut find = MenuItem::new("Find…", |s: &mut Sesh, tx| s.focus_search(tx))
+        .menu("View")
+        .keys_first();
     if let Some(definition) = shortcuts()
         .iter()
         .find(|definition| definition.id == "search")
@@ -294,6 +296,149 @@ pub fn reveal_directory(path: &str) -> anyhow::Result<()> {
     };
     command.arg(path).spawn()?;
     Ok(())
+}
+
+#[cfg(target_os = "macos")]
+pub fn open_access_set_shell(name: &str, _: bool) -> anyhow::Result<()> {
+    use anyhow::{Context, bail};
+    use std::ffi::OsStr;
+    use std::os::unix::fs::PermissionsExt;
+    use std::path::{Path, PathBuf};
+    use std::process::Command;
+
+    fn quote(value: &OsStr) -> anyhow::Result<String> {
+        let value = value.to_str().context("Terminal requires UTF-8 paths")?;
+        Ok(format!("'{}'", value.replace('\'', "'\\''")))
+    }
+
+    let mut helper = crate::sdk::helper_command()?;
+    helper.args(["access-set-shell", name]);
+    let mut invocation = String::from("/usr/bin/env");
+    for key in [
+        "HOME",
+        "XDG_CONFIG_HOME",
+        "XDG_DATA_HOME",
+        "TMPDIR",
+        "AWS_ENDPOINT_URL",
+        "AWS_ENDPOINT_URL_SSO",
+    ] {
+        if let Some(value) = std::env::var_os(key) {
+            invocation.push_str(&format!(" {key}={}", quote(&value)?));
+        } else {
+            // Terminal may have a different login environment from the desktop.
+            invocation.insert_str("/usr/bin/env".len(), &format!(" -u {key}"));
+        }
+    }
+    // Resolve the development helper without replacing the terminal's PATH.
+    let program = Path::new(helper.get_program());
+    let program = if program.is_absolute() {
+        program.to_owned()
+    } else if program.components().count() > 1 {
+        std::env::current_dir()?.join(program)
+    } else {
+        let search_path = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&search_path)
+            .map(|entry| entry.join(program))
+            .find(|entry| entry.is_file())
+            .with_context(|| format!("Cannot find {}", program.display()))?
+    };
+    invocation.push(' ');
+    invocation.push_str(&quote(program.as_os_str())?);
+    for argument in helper.get_args() {
+        invocation.push(' ');
+        invocation.push_str(&quote(argument)?);
+    }
+    let temporary = Command::new("/usr/bin/mktemp")
+        .arg("-d")
+        .arg(std::env::temp_dir().join("sesh-terminal.XXXXXXXX"))
+        .output()
+        .context("Cannot prepare Terminal launcher")?;
+    if !temporary.status.success() {
+        bail!(
+            "Cannot prepare Terminal launcher: {}",
+            String::from_utf8_lossy(&temporary.stderr).trim()
+        );
+    }
+    let output =
+        String::from_utf8(temporary.stdout).context("Terminal requires a UTF-8 temporary path")?;
+    let directory = PathBuf::from(output.trim_end_matches('\n'));
+    let script = directory.join(format!("Sesh - {name}.command"));
+    let result = (|| {
+        // Launch Services opens a .command in Terminal without an Automation permission prompt.
+        std::fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n/bin/rm -f -- \"$0\"\n/bin/rmdir -- \"${{0%/*}}\"\nexec {invocation}\n"
+            ),
+        )?;
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o700))?;
+        let result = Command::new("/usr/bin/open")
+            .args(["-b", "com.apple.Terminal"])
+            .arg(&script)
+            .output()
+            .context("Cannot open Terminal")?;
+        if !result.status.success() {
+            bail!(
+                "Cannot open Terminal: {}",
+                String::from_utf8_lossy(&result.stderr).trim()
+            );
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&script);
+        let _ = std::fs::remove_dir(&directory);
+    }
+    result
+}
+
+#[cfg(windows)]
+pub fn open_access_set_shell(name: &str, wsl: bool) -> anyhow::Result<()> {
+    use anyhow::{Context, bail};
+    use std::os::windows::process::CommandExt;
+    use std::process::Command;
+
+    let mut command = if wsl {
+        let mut helper = crate::sdk::bundled_helper("awsesh-sdk-linux-x64")?;
+        #[cfg(debug_assertions)]
+        if !helper.is_file() {
+            helper = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("dist/Sesh/awsesh-sdk-linux-x64");
+        }
+        if !helper.is_file() {
+            bail!("The bundled Linux SDK helper is missing. Rebuild or reinstall Sesh.");
+        }
+        let mut command = Command::new("wsl.exe");
+        command
+            .args([
+                "--exec",
+                "sh",
+                "-lc",
+                "exec \"$(wslpath -u \"$1\")\" access-set-shell \"$2\"",
+                "sesh-sdk",
+            ])
+            .arg(helper)
+            .arg(name);
+        command
+    } else {
+        let mut command = crate::sdk::helper_command()?;
+        command.args(["access-set-shell", name]);
+        command
+    };
+    const CREATE_NEW_CONSOLE: u32 = 0x0000_0010;
+    let mut child = command
+        .creation_flags(CREATE_NEW_CONSOLE)
+        .spawn()
+        .context("Cannot open a terminal")?;
+    std::thread::spawn(move || {
+        let _ = child.wait();
+    });
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+pub fn open_access_set_shell(_: &str, _: bool) -> anyhow::Result<()> {
+    anyhow::bail!("Opening an Access Set shell is supported on macOS and Windows.")
 }
 
 pub fn apply_window_appearance(

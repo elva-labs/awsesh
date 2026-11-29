@@ -1,5 +1,6 @@
 import path from "node:path"
 import { createInterface } from "node:readline"
+import { runAccessSetCommand } from "./access-set-shell"
 import { configureAppearance, prepareThemeDirectory } from "./appearance"
 import { configDir, dataDir, dispatchWorkflow } from "./workflow"
 import { isWslAvailable, WslWorkspace } from "./wsl"
@@ -31,9 +32,13 @@ async function dispatch(request: unknown, id?: number) {
       }
       return { enabled: values.enabled, snapshot }
     }
-    default: return await workspace.enabled()
-      ? workspace.request(request.operation, values, id)
-      : dispatchWorkflow(request.operation, values)
+    default: {
+      const wsl = await workspace.enabled()
+      const result = wsl
+        ? await workspace.request(request.operation, values, id)
+        : await dispatchWorkflow(request.operation, values)
+      return request.operation === "prepareAccessSetShell" ? { wsl } : result
+    }
   }
 }
 
@@ -46,23 +51,40 @@ async function respond(request: unknown, id?: number) {
   }
 }
 
-const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
-try {
-  for await (const line of lines) {
-    let request: unknown
-    try {
-      request = JSON.parse(line)
-    } catch {
-      process.stdout.write(`${JSON.stringify({ error: "Invalid SDK request" })}\n`)
-      continue
+async function serve() {
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
+  try {
+    for await (const line of lines) {
+      let request: unknown
+      try {
+        request = JSON.parse(line)
+      } catch {
+        process.stdout.write(`${JSON.stringify({ error: "Invalid SDK request" })}\n`)
+        continue
+      }
+      if (typeof request === "object" && request && "operation" in request && request.operation === "revalidateAccounts" &&
+          "id" in request && typeof request.id === "number" && Number.isSafeInteger(request.id) && request.id > 0) {
+        void respond(request, request.id)
+      } else {
+        await respond(request)
+      }
     }
-    if (typeof request === "object" && request && "operation" in request && request.operation === "revalidateAccounts" &&
-        "id" in request && typeof request.id === "number" && Number.isSafeInteger(request.id) && request.id > 0) {
-      void respond(request, request.id)
-    } else {
-      await respond(request)
-    }
+  } finally {
+    await workspace.close()
   }
-} finally {
-  await workspace.close()
+}
+
+const [operation, argument, ...extra] = process.argv.slice(2)
+if (operation === undefined) {
+  await serve()
+} else {
+  try {
+    if ((operation !== "access-set-shell" && operation !== "access-set-credentials") || !argument || extra.length) {
+      throw new Error("Invalid SDK helper command")
+    }
+    await runAccessSetCommand(operation, argument)
+  } catch (error) {
+    console.error(error instanceof Error ? error.message : "SDK operation failed")
+    process.exitCode = 1
+  }
 }

@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
     io::{BufRead, BufReader, Write},
@@ -7,8 +7,22 @@ use std::{
     sync::mpsc::{self, Receiver},
 };
 
-#[cfg(debug_assertions)]
 use std::path::PathBuf;
+
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccessProfile {
+    pub alias: String,
+    pub session_name: String,
+    pub account_id: String,
+    pub role_name: String,
+}
+
+#[derive(Clone, Deserialize)]
+pub struct AccessSet {
+    pub name: String,
+    pub profiles: Vec<AccessProfile>,
+}
 
 #[derive(Clone, Default, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -98,33 +112,39 @@ fn read_replies(
     refresh(RefreshEvent::Disconnected);
 }
 
+pub fn bundled_helper(name: &str) -> Result<PathBuf> {
+    Ok(std::env::current_exe()?
+        .parent()
+        .context("Missing application directory")?
+        .join(name))
+}
+
+pub fn helper_command() -> Result<Command> {
+    let bundled = bundled_helper(if cfg!(target_os = "windows") {
+        "awsesh-sdk.exe"
+    } else {
+        "awsesh-sdk"
+    })?;
+    if bundled.is_file() {
+        return Ok(Command::new(bundled));
+    }
+    #[cfg(debug_assertions)]
+    {
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bridge/index.ts");
+        let bun = std::env::var_os("AWSESH_BUN").unwrap_or_else(|| "bun".into());
+        let mut command = Command::new(bun);
+        command.arg("run").arg(source);
+        Ok(command)
+    }
+    #[cfg(not(debug_assertions))]
+    {
+        bail!("The bundled SDK helper is missing beside the application. Reinstall Sesh.");
+    }
+}
+
 impl Sdk {
     pub fn start(refresh: impl Fn(RefreshEvent) + Send + 'static) -> Result<Self> {
-        let executable = std::env::current_exe()?;
-        let bundled = executable
-            .parent()
-            .context("Missing application directory")?
-            .join(if cfg!(target_os = "windows") {
-                "awsesh-sdk.exe"
-            } else {
-                "awsesh-sdk"
-            });
-        let mut command = if bundled.is_file() {
-            Command::new(bundled)
-        } else {
-            #[cfg(debug_assertions)]
-            {
-                let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bridge/index.ts");
-                let mut command =
-                    Command::new(std::env::var_os("AWSESH_BUN").unwrap_or_else(|| "bun".into()));
-                command.arg("run").arg(source);
-                command
-            }
-            #[cfg(not(debug_assertions))]
-            {
-                bail!("The bundled SDK helper is missing beside the application. Reinstall Sesh.");
-            }
-        };
+        let mut command = helper_command()?;
         #[cfg(target_os = "windows")]
         {
             use std::os::windows::process::CommandExt;
