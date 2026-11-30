@@ -1,5 +1,5 @@
 use crate::{
-    Account, Form, Sesh, Tx,
+    Account, Form, Request, Response, Sesh, Tx,
     sdk::{AccessProfile, AccessSet},
     suggested_profile_name,
 };
@@ -23,12 +23,57 @@ pub struct MemberEditor {
     pub account: ComboboxState,
     pub role: ComboboxState,
     pub accounts: Vec<Account>,
+    pub account_name: Option<String>,
+    pub accounts_load: ChoiceLoad,
+    pub roles_load: ChoiceLoad,
+}
+
+#[derive(Default)]
+pub struct ChoiceLoad {
+    request: Option<u64>,
+    pub error: Option<String>,
+}
+
+impl ChoiceLoad {
+    pub fn loading(&self) -> bool {
+        self.request.is_some()
+    }
+}
+
+impl MemberEditor {
+    pub fn selected_account(&self, form: &Form) -> Option<&Account> {
+        self.accounts
+            .iter()
+            .find(|account| account.account_id == form.field("accountId"))
+    }
+
+    fn load(&mut self, operation: &str) -> &mut ChoiceLoad {
+        if operation == "accessSetRoles" {
+            &mut self.roles_load
+        } else {
+            &mut self.accounts_load
+        }
+    }
+
+    pub fn fail_load(&mut self, operation: &str, error: String) {
+        *self.load(operation) = ChoiceLoad {
+            request: None,
+            error: Some(error),
+        };
+    }
+}
+
+pub fn is_choice_request(operation: &str) -> bool {
+    matches!(operation, "accessSetAccounts" | "accessSetRoles")
 }
 
 impl AccessSets {
     pub fn selected(&self) -> Option<&AccessSet> {
-        let name = self.selected.as_ref()?;
-        self.sets.as_ref()?.iter().find(|set| set.name == *name)
+        self.get(self.selected.as_deref()?)
+    }
+
+    pub fn get(&self, name: &str) -> Option<&AccessSet> {
+        self.sets.as_ref()?.iter().find(|set| set.name == name)
     }
 
     pub fn visible(&self) -> impl Iterator<Item = &AccessSet> {
@@ -115,19 +160,11 @@ impl Sesh {
         {
             return None;
         }
-        let snapshot_accounts = if self.data.session.as_deref() == Some(form.field("sessionName")) {
-            self.data.accounts.as_slice()
-        } else {
-            &[]
-        };
         let account_name = self
             .access_sets
             .member
-            .accounts
-            .iter()
-            .chain(snapshot_accounts)
-            .find(|account| account.account_id == account_id)
-            .map(|account| account.name.as_str())
+            .account_name
+            .as_deref()
             .unwrap_or_default();
         Some(suggested_profile_name(account_name, account_id, role))
     }
@@ -139,8 +176,8 @@ impl Sesh {
             .any(|request| request.operation == "assumeAccessSet")
     }
 
-    pub fn edit_access_set(&mut self, tx: &mut Tx) {
-        let Some(set) = self.access_sets.selected() else {
+    pub fn edit_access_set(&mut self, name: &str, tx: &mut Tx) {
+        let Some(set) = self.access_sets.get(name) else {
             return;
         };
         self.show_form(
@@ -153,8 +190,8 @@ impl Sesh {
         );
     }
 
-    pub fn delete_access_set(&mut self, tx: &mut Tx) {
-        let Some(set) = self.access_sets.selected() else {
+    pub fn delete_access_set(&mut self, name: &str, tx: &mut Tx) {
+        let Some(set) = self.access_sets.get(name) else {
             return;
         };
         self.show_form(
@@ -223,6 +260,7 @@ impl Sesh {
             return;
         };
         args["replaceAlias"] = json!(alias);
+        let account_name = current.and_then(|profile| profile.account_name.clone());
         let (title, description) = if creating {
             (
                 "Create access set",
@@ -240,8 +278,11 @@ impl Sesh {
             )
         };
         self.show_form(title, description, fields, "saveAccessSet", args, tx);
-        self.access_sets.member = MemberEditor::default();
-        self.load_access_choices(false, false);
+        self.access_sets.member = MemberEditor {
+            account_name,
+            ..Default::default()
+        };
+        self.load_access_accounts();
     }
 
     pub fn remove_access_profile(&mut self, alias: &str, tx: &mut Tx) {
@@ -271,27 +312,115 @@ impl Sesh {
         }
     }
 
-    pub fn load_access_choices(&mut self, roles: bool, refresh: bool) {
+    pub fn access_session_authenticated(&self, name: &str) -> bool {
+        self.data
+            .sessions
+            .iter()
+            .any(|session| session.name == name && session.authenticated)
+    }
+
+    fn load_access_accounts(&mut self) {
+        let Some(form) = &self.form else { return };
+        if self.data.session.as_deref() == Some(form.field("sessionName")) {
+            let editor = &mut self.access_sets.member;
+            editor.accounts.clone_from(&self.data.accounts);
+            if let Some(account) = editor.selected_account(form) {
+                editor.account_name = Some(account.name.clone());
+            }
+        }
+        self.request_access_choices("accessSetAccounts", false);
+    }
+
+    fn request_access_choices(&mut self, operation: &'static str, refresh: bool) {
         let Some(form) = &self.form else { return };
         let session = form.field("sessionName");
         let account = form.field("accountId");
-        if session.is_empty() || (roles && account.is_empty()) {
+        if session.is_empty()
+            || form.submission.is_some()
+            || (self.preview && self.sender.is_none())
+            || (refresh && !self.access_session_authenticated(session))
+            || (operation == "accessSetRoles" && account.is_empty())
+        {
             return;
         }
-        let operation = if roles {
-            "accessSetRoles"
-        } else {
-            "accessSetAccounts"
-        };
         let args = json!({"name": session, "accountId": account, "refresh": refresh});
-        let id = form.id;
-        self.error = false;
-        self.request_for_form(operation, args, Some(id));
+        let form = Some(form.id);
+        let id = self.next_id();
+        *self.access_sets.member.load(operation) = ChoiceLoad {
+            request: Some(id),
+            error: None,
+        };
+        self.requests.push_back(Request {
+            id,
+            operation,
+            args,
+            form,
+        });
+        self.start_request();
+    }
+
+    pub fn current_access_request(&self, request: &Request) -> bool {
+        let editor = &self.access_sets.member;
+        let load = if request.operation == "accessSetRoles" {
+            &editor.roles_load
+        } else {
+            &editor.accounts_load
+        };
+        self.form
+            .as_ref()
+            .is_some_and(|form| Some(form.id) == request.form)
+            && load.request == Some(request.id)
+    }
+
+    pub fn receive_access_choices(&mut self, response: Response) {
+        let request = response.request;
+        if !self.current_access_request(&request) {
+            return;
+        }
+        let Some(form) = &self.form else { return };
+        let editor = &mut self.access_sets.member;
+        let result = response.result.and_then(|value| {
+            serde_json::from_value::<Vec<Account>>(value)
+                .map_err(|error| format!("Invalid AWS choices: {error}"))
+        });
+        let loading_accounts = request.operation == "accessSetAccounts";
+        *editor.load(request.operation) = ChoiceLoad {
+            request: None,
+            error: result.as_ref().err().cloned(),
+        };
+        if let Ok(accounts) = result {
+            if loading_accounts {
+                editor.accounts = accounts;
+            } else if let Some(account) = editor
+                .accounts
+                .iter_mut()
+                .find(|account| account.account_id == form.field("accountId"))
+                && let Some(updated) = accounts
+                    .into_iter()
+                    .find(|item| item.account_id == account.account_id)
+            {
+                account.roles = updated.roles;
+                account.roles_loaded = updated.roles_loaded;
+            }
+        }
+        let selected = editor.selected_account(form);
+        let load_roles = loading_accounts && selected.is_some() && !editor.roles_load.loading();
+        if let Some(account) = selected {
+            editor.account_name = Some(account.name.clone());
+        }
+        if loading_accounts {
+            if request.args["refresh"] == false {
+                self.request_access_choices("accessSetAccounts", true);
+            }
+            if load_roles {
+                self.request_access_choices("accessSetRoles", true);
+            }
+        }
     }
 
     pub fn select_access_choice(&mut self, field: &str, value: &str) {
         let Some(form) = &mut self.form else { return };
-        if form.field(field) == value {
+        if form.submission.is_some() || form.field(field) == value {
             return;
         }
         for (key, edit) in &mut form.fields {
@@ -304,24 +433,18 @@ impl Sesh {
             }
         }
         if field == "sessionName" {
-            self.access_sets.member.accounts.clear();
-            self.access_sets.member.account.close();
-            self.access_sets.member.role.close();
-            self.load_access_choices(false, false);
-        } else if field == "accountId"
-            && self
-                .access_sets
-                .member
-                .accounts
-                .iter()
-                .any(|account| account.account_id == value && !account.roles_loaded)
-            && self
-                .data
-                .sessions
-                .iter()
-                .any(|session| session.name == form.field("sessionName") && session.authenticated)
-        {
-            self.load_access_choices(true, false);
+            self.access_sets.member = MemberEditor::default();
+            self.load_access_accounts();
+        } else if field == "accountId" {
+            let editor = &mut self.access_sets.member;
+            editor.account_name = editor
+                .selected_account(form)
+                .map(|account| account.name.clone());
+            editor.role.close();
+            editor.roles_load = ChoiceLoad::default();
+            if !editor.accounts_load.loading() {
+                self.request_access_choices("accessSetRoles", true);
+            }
         }
     }
 

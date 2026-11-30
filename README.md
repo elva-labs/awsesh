@@ -191,7 +191,9 @@ Options:
 
 - **Desktop:** Choose **Access sets** in the sidebar, then **Create set** or select
   an existing set. Use **Add profile**, **Edit**, or **Remove** to manage its
-  aliases. **Assume set** obtains credentials for each member under its alias.
+  aliases. Double-click a saved set to assume it, or right-click it for
+  **Assume**, **Rename**, and **Delete**. Assuming obtains credentials for each
+  member under its alias.
 - **TUI:** Press `s` on the sessions screen. Press `a` to create a set, or
   `Enter` to inspect one. Inside a set, `a` adds a profile and `Enter` on a
   profile opens its actions. Press `d` to remove the highlighted profile, or
