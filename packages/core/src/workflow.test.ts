@@ -195,6 +195,55 @@ describe("Full Workflow", () => {
     }
   });
 
+  test("renewing an access-set profile preserves its alias, region and current selection", async () => {
+    const workflow = createWorkflow(awsesh);
+    const name = sampleSession.name;
+    const member = { alias: "team-admin", sessionName: name, accountId: "123456789012", roleName: "Admin" };
+    const other = { ...member, alias: "team-reader", accountId: "234567890123", roleName: "ReadOnly" };
+    await workflow.saveSession(sampleSession, true);
+    await awsesh.tokens.save(sampleSession.startUrl, "mock-token", new Date(Date.now() + 3600000));
+    awsesh.sso.listAccounts = async () => [member, other].map(({ accountId, alias }) =>
+      ({ accountId, name: alias, roles: [], rolesLoaded: false }));
+    awsesh.sso.listRoles = async () => ["Admin", "ReadOnly"];
+    awsesh.sso.getCredentials = async () => sampleCreds;
+    await awsesh.profileGroups.save("team", [member, other]);
+    await workflow.assumeAccessSet("team");
+    const original = await awsesh.currentSelection.get();
+    const file = path.join(tempAwsDir, "credentials");
+    const before = await fs.readFile(file, "utf8");
+    await workflow.setRegion(name, member.accountId, "eu-north-1");
+    await workflow.setProfile(name, member.accountId, member.roleName, "different-profile");
+
+    const expiration = new Date(Date.now() + 7200000);
+    awsesh.sso.getCredentials = async (_, __, accountId, roleName) => {
+      expect([accountId, roleName]).toEqual([member.accountId, member.roleName]);
+      return { ...sampleCreds, sessionToken: "renewed-token", expiration };
+    };
+    const renew = () => workflow.renewCredential(name, member.accountId, member.roleName, member.alias);
+    const result = await renew();
+    expect(await fs.readFile(file, "utf8")).toBe(before.replace(sampleCreds.sessionToken, "renewed-token"));
+    expect(await awsesh.currentSelection.get()).toMatchObject({
+      ...original,
+      activeProfiles: [
+        { profileName: member.alias, region: sampleSession.defaultRegion, expiration: expiration.toISOString() },
+        { profileName: other.alias, expiration: sampleCreds.expiration.toISOString() },
+      ],
+    });
+    expect(JSON.stringify(result)).not.toContain("renewed-token");
+
+    const started = Promise.withResolvers<void>();
+    const finish = Promise.withResolvers<RoleCredentials>();
+    awsesh.sso.getCredentials = () => { started.resolve(); return finish.promise; };
+    const pending = renew();
+    await started.promise;
+    await workflow.clearCredential(member.accountId, member.roleName, member.alias, name);
+    finish.resolve({ ...sampleCreds, expiration });
+    await expect(pending).rejects.toThrow("changed during renewal");
+    expect(await awsesh.credentials.listProfiles()).toEqual([other.alias]);
+    await awsesh.tokens.remove(sampleSession.startUrl);
+    await expect(renew()).rejects.toThrow("Sign in");
+  });
+
   test("failed set and single activations roll back credentials and preserve the current selection", async () => {
     const workflow = createWorkflow(awsesh);
     const accountId = "123456789012";

@@ -312,13 +312,6 @@ impl Sesh {
         }
     }
 
-    pub fn access_session_authenticated(&self, name: &str) -> bool {
-        self.data
-            .sessions
-            .iter()
-            .any(|session| session.name == name && session.authenticated)
-    }
-
     fn load_access_accounts(&mut self) {
         let Some(form) = &self.form else { return };
         if self.data.session.as_deref() == Some(form.field("sessionName")) {
@@ -338,7 +331,7 @@ impl Sesh {
         if session.is_empty()
             || form.submission.is_some()
             || (self.preview && self.sender.is_none())
-            || (refresh && !self.access_session_authenticated(session))
+            || (refresh && !self.session_authenticated(session))
             || (operation == "accessSetRoles" && account.is_empty())
         {
             return;

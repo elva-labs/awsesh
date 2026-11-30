@@ -132,6 +132,7 @@ export async function dispatchWorkflow(operation: string, args: Record<string, u
     case "removeAccountGroup": return workflow.removeAccountGroup(string(name), string(args.group))
     case "collapseAccountGroup": return workflow.collapseAccountGroup(string(name), string(args.group), args.collapsed === true)
     case "assumeRole": return workflow.assumeRole(string(name), string(account), string(role))
+    case "renewCredential": return workflow.renewCredential(string(name), string(account), string(role), string(args.profile))
     case "consoleUrl": return workflow.consoleUrl(string(name), account, role)
     case "clearCredential": return workflow.clearCredential(string(account), string(role), "profile" in args ? string(args.profile) : "", name)
     case "clearAllCredentials": return workflow.clearAllCredentials(name)

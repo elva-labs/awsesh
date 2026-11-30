@@ -52,6 +52,7 @@ interface TokenCacheStored {
 type AccountProfileNames = Record<string, Record<string, string>>
 type SessionProfileNames = Record<string, AccountProfileNames>
 type AccessSetCredential = ProfileBinding & Pick<SetCredentialOptions, "credentials" | "accountName" | "region">
+type CredentialIdentity = Pick<ActiveCredential, "profileName" | "sessionName" | "accountId" | "roleName">
 interface SingleCredentialActivation {
   validate: () => Promise<void>
   rememberAccount: boolean
@@ -507,6 +508,41 @@ export function createAwsesh(options: AwseshOptions) {
       }),
       remove: (accountId: string, roleName: string) => withCredentialState(() =>
         clearTrackedCredentials((profile) => profile.accountId === accountId && profile.roleName === roleName, () => [])),
+    },
+
+    /** @internal Refresh a tracked profile without changing its activation or preferences. */
+    async renewTrackedCredential(
+      { profileName, sessionName, accountId, roleName }: CredentialIdentity,
+      fetchCredentials: () => Promise<RoleCredentials>,
+      validate: () => Promise<void>,
+    ): Promise<void> {
+      const matches = (credential: ActiveCredential) => credential.profileName === profileName
+        && credential.sessionName === sessionName && credential.accountId === accountId && credential.roleName === roleName
+      const directory = await getAwsDir()
+      const previous = (await credentialState.read()).active.find(matches)
+      if (!previous || !isActive(previous)) throw new Error("Active credential not found")
+
+      const credentials = await fetchCredentials()
+      const values = [credentials.accessKeyId, credentials.secretAccessKey, credentials.sessionToken]
+      if (values.some((value) => !value || /[\r\n]/.test(value))) {
+        throw new Error("SSO returned invalid credentials")
+      }
+
+      await withCredentialState(async () => {
+        if (directory !== await getAwsDir()) throw new Error("AWS credentials directory changed during renewal")
+        await validate()
+        const state = await credentialState.read()
+        const current = state.active.find(matches)
+        if (!current || current.activationId !== previous.activationId || current.expiration !== previous.expiration
+          || current.region !== previous.region || current.isDefault !== previous.isDefault) {
+          throw new Error(`AWS credentials profile ${profileName} changed during renewal`)
+        }
+        if (!(credentials.expiration.getTime() > Date.now())) throw new Error("Role credentials expired during renewal")
+
+        const renewed = { ...current, expiration: credentials.expiration.toISOString() }
+        await Credentials.writeProfiles(directory, [{ profileName, credentials, region: current.region }], () =>
+          credentialState.write({ ...state, active: state.active.map((profile) => profile === current ? renewed : profile) }))
+      })
     },
 
     /** @internal Check named profile ownership before the workflow requests role credentials. */

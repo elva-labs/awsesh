@@ -53,6 +53,7 @@ enum Command {
     EditSession,
     DeleteSession,
     SignOut,
+    RenewCredential,
     RemoveCredential,
     ClearCredential(String),
     ClearAllCredentials,
@@ -64,7 +65,6 @@ enum Command {
     Translucency(f32),
     ToggleSidebar,
     SidebarWidth(f32),
-    CompactAccounts(bool),
     UseWslWorkspace(bool),
     ClearShortcut(&'static str),
     ResetShortcuts,
@@ -386,9 +386,17 @@ impl Sesh {
     }
 
     fn authenticated(&self) -> bool {
-        self.data.sessions.iter().any(|session| {
-            Some(&session.name) == self.data.session.as_ref() && session.authenticated
-        })
+        self.data
+            .session
+            .as_deref()
+            .is_some_and(|name| self.session_authenticated(name))
+    }
+
+    fn session_authenticated(&self, name: &str) -> bool {
+        self.data
+            .sessions
+            .iter()
+            .any(|session| session.name == name && session.authenticated)
     }
 
     fn busy(&self) -> bool {
@@ -541,6 +549,7 @@ impl Sesh {
             self.error = false;
             self.message = match request.operation {
                 "assumeRole" => "Setting credentials…",
+                "renewCredential" => "Renewing credentials…",
                 "assumeAccessSet" => "Assuming access set…",
                 "selectSession" => "Loading accounts…",
                 "loadRoles" => "Loading roles…",
@@ -689,9 +698,6 @@ impl Sesh {
                         if pending.contains_key("sidebarWidth") {
                             appearance.sidebar_width = self.appearance.sidebar_width;
                         }
-                        if pending.contains_key("compactAccounts") {
-                            appearance.compact_accounts = self.appearance.compact_accounts;
-                        }
                         if pending.contains_key("translucency") {
                             appearance.translucency = self.appearance.translucency;
                         }
@@ -826,6 +832,9 @@ impl Sesh {
         }
         if request.operation == "assumeRole" {
             self.message = "Credentials set".into();
+        }
+        if request.operation == "renewCredential" {
+            self.message = "Credentials renewed".into();
         }
         if request.operation == "signOut" {
             self.account_refreshes
@@ -1733,6 +1742,17 @@ impl Sesh {
                 self.show_form("Sign out of this organization?", "Removes its local access token and tracked AWS credential profiles. Your browser session is not signed out.",
                     vec![], "signOut", json!({"name": name}), tx);
             },
+            Command::RenewCredential => {
+                if self.busy() { return; }
+                if let Some(credential) = self.credential() {
+                    if self.session_authenticated(&credential.session_name) {
+                        self.request("renewCredential", Self::credential_args(credential));
+                    } else {
+                        self.message = format!("Sign in to {} before renewing credentials.", credential.session_name);
+                        self.error = true;
+                    }
+                }
+            }
             Command::RemoveCredential | Command::ClearCredential(_) => {
                 let credential = match command {
                     Command::ClearCredential(key) => self.data.credentials.iter().find(|c| Self::credential_key(c) == key),
@@ -1810,10 +1830,6 @@ impl Sesh {
             Command::SidebarWidth(width) => {
                 self.appearance.sidebar_width = width.clamp(192., 400.);
                 self.save_appearance("sidebarWidth", json!(self.appearance.sidebar_width), tx);
-            }
-            Command::CompactAccounts(compact) => {
-                self.appearance.compact_accounts = compact;
-                self.save_appearance("compactAccounts", json!(compact), tx);
             }
             Command::UseWslWorkspace(enabled) => {
                 if !self.busy() && self.preferences.is_empty() && !self.modal() {
@@ -2879,10 +2895,7 @@ mod tests {
             },
         );
         runtime.frame(0.);
-        let regular_height = runtime.presented("account-1").unwrap().0[3];
-        runtime.update(|state, _| state.appearance.compact_accounts = true);
-        runtime.frame(1. / 60.);
-        assert!(runtime.presented("account-1").unwrap().0[3] < regular_height);
+        assert_eq!(runtime.presented("account-1").unwrap().0[3], 36.);
 
         let (x, y) = runtime.find("account-1").expect("Credential row");
         runtime.secondary_down(x, y);
@@ -2941,6 +2954,38 @@ mod tests {
                 .is_some_and(|form| form.submission.is_none())
         );
         assert!(runtime.state.error);
+    }
+
+    #[test]
+    fn renew_credential_precedes_clear_and_targets_the_selected_profile() {
+        let mut state = Sesh::default();
+        ui::preview_authenticated(&mut state);
+        state.screen = Screen::Credentials;
+        state.selected = Some(0);
+        state.data.session = Some("Elva".into());
+        state.data.credentials[0].profile_name = "team-admin".into();
+        state.rebuild_index();
+        let mut runtime =
+            rune::Runtime::new(state, ui::view, (1200., 780.), rune::Env::new(false, 1.));
+        runtime.frame(0.);
+        let renew = runtime.presented("renew-credential").unwrap().0;
+        let clear = runtime.presented("remove-credential").unwrap().0;
+        assert!(renew[1] + renew[3] <= clear[1]);
+        let (x, y) = runtime.find("renew-credential").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1. / 60.);
+        let request = runtime.state.requests.back().unwrap();
+        assert_eq!(request.operation, "renewCredential");
+        assert_eq!(
+            request.args,
+            json!({
+                "name": "Donedev",
+                "accountId": "365474014391",
+                "role": "AdministratorAccess",
+                "profile": "team-admin",
+            })
+        );
     }
 
     #[test]
@@ -3333,7 +3378,12 @@ mod tests {
         runtime.update(|state, tx| state.dispatch(Command::Settings, tx));
         runtime.frame(1. / 60.);
         let theme = runtime.presented("theme-dropdown").unwrap().0;
-        assert_eq!(theme[3], runtime.presented("theme-directory").unwrap().0[3]);
+        let directory = runtime.presented("theme-directory").unwrap().0;
+        assert_eq!(theme[3], directory[3]);
+        assert_eq!(theme[1], directory[1]);
+        assert!(directory[0] >= theme[0] + theme[2]);
+        assert!(runtime.find("sidebar-switch").is_none());
+        assert!(runtime.find("compact-accounts-switch").is_none());
         let (x, y) = runtime.find("theme-dropdown").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
@@ -3353,6 +3403,24 @@ mod tests {
             "settings-navigation",
         ];
         runtime.frame(0.);
+        runtime.frame(1. / 60.);
+        let original = runtime.presented("session-Polaris").unwrap().0;
+        runtime.update(|_, tx| tx.scroll_to_instant("organizations-scroll", 0., 80.));
+        runtime.frame(1. / 60.);
+        assert_eq!(runtime.presented("session-Polaris").unwrap().0, original);
+        runtime.update(|state, _| {
+            state
+                .data
+                .sessions
+                .extend((0..20).map(|index| sdk::Session {
+                    name: format!("Organization {index}"),
+                    ..sdk::Session::default()
+                }));
+        });
+        runtime.frame(1. / 60.);
+        runtime.update(|_, tx| tx.scroll_to_instant("organizations-scroll", 0., 60.));
+        runtime.frame(1. / 60.);
+        assert!(runtime.presented("session-Polaris").unwrap().0[1] < original[1]);
         for (index, command) in [Command::Accounts, Command::Credentials, Command::Settings]
             .into_iter()
             .enumerate()
@@ -3537,15 +3605,7 @@ mod tests {
                 .map(|account| account.account_id.as_str()),
             Some("000000000000")
         );
-        assert_eq!(runtime.presented(&first).unwrap().0[3], 74.);
-        runtime.update(|state, tx| state.dispatch(Command::CompactAccounts(true), tx));
-        runtime.frame(1. / 60.);
-        assert_eq!(runtime.presented(&first).unwrap().0[3], 48.);
-        assert_eq!(runtime.state.selected, Some(1));
-        assert_eq!(
-            runtime.state.appearance_pending["compactAccounts"],
-            json!(true)
-        );
+        assert_eq!(runtime.presented(&first).unwrap().0[3], 36.);
         runtime.update(|_, tx| tx.scroll_into_view(last.clone()));
         for _ in 0..90 {
             runtime.frame(1. / 60.);
