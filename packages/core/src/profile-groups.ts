@@ -1,7 +1,16 @@
+import fs from "node:fs/promises"
 import path from "node:path"
-import { listJsonFiles, missingFile, readJsonFile, replaceJsonFile } from "./filesystem"
-import { readProfileBindings } from "./profile-sets"
+import { isMissingFile, listJsonFiles, readJsonFile, replaceJsonFile } from "./filesystem"
+import { readProfileBindings, validateUniqueProfileAccounts } from "./profile-sets"
 import type { ProfileBinding, ProfileGroup } from "./types"
+
+let groupChanges = Promise.resolve()
+
+function changeGroup(operation: () => Promise<void>): Promise<void> {
+  const result = groupChanges.then(operation)
+  groupChanges = result.then(() => {}, () => {})
+  return result
+}
 
 export function createProfileGroups(
   directory: string,
@@ -9,7 +18,7 @@ export function createProfileGroups(
 ) {
   function fileName(name: string) {
     if (!/^[a-z0-9_-]{1,128}$/.test(name)) {
-      throw new Error("Group names may use lowercase letters, digits, hyphens and underscores (up to 128 characters)")
+      throw new Error("Access set names may use lowercase letters, digits, hyphens and underscores (up to 128 characters)")
     }
     return `group-${name}.json`
   }
@@ -18,38 +27,46 @@ export function createProfileGroups(
     const value = await readJsonFile<unknown>(path.join(directory, file))
     if (typeof value !== "object" || value === null || !("name" in value) || typeof value.name !== "string"
       || fileName(value.name) !== file || !("profiles" in value)) {
-      throw new Error(`Invalid profile group file: ${file}`)
+      throw new Error(`Invalid access set file: ${file}`)
     }
     return { name: value.name, profiles: readProfileBindings(value.profiles) }
   }
 
+  async function get(name: string): Promise<ProfileGroup | undefined> {
+    try {
+      return await readGroup(fileName(name))
+    } catch (error) {
+      if (isMissingFile(error)) return undefined
+      throw error
+    }
+  }
+
   return {
-    async get(name: string): Promise<ProfileGroup | undefined> {
-      try {
-        return await readGroup(fileName(name))
-      } catch (error) {
-        if (missingFile(error)) return undefined
-        throw error
-      }
-    },
+    get,
 
     async list(): Promise<ProfileGroup[]> {
       let files: string[]
       try {
         files = await listJsonFiles(directory)
       } catch (error) {
-        if (missingFile(error)) return []
+        if (isMissingFile(error)) return []
         throw error
       }
       return Promise.all(files.filter((file) => file.startsWith("group-")).sort().map(readGroup))
     },
 
     /** Replace the entire definition in one write so concurrent readers see a complete group. */
-    async save(name: string, profiles: readonly ProfileBinding[]): Promise<void> {
+    save: async (name: string, profiles: readonly ProfileBinding[]): Promise<void> => {
       const target = path.join(directory, fileName(name))
       const bindings = readProfileBindings(profiles)
-      await resolve(bindings)
-      await replaceJsonFile(target, { name, profiles: bindings })
+      return changeGroup(async () => {
+        const previous = await get(name)
+        validateUniqueProfileAccounts(bindings, previous?.profiles)
+        await resolve(bindings)
+        await replaceJsonFile(target, { name, profiles: bindings })
+      })
     },
+
+    remove: (name: string): Promise<void> => changeGroup(() => fs.rm(path.join(directory, fileName(name)), { force: true })),
   }
 }

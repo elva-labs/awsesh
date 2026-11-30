@@ -59,11 +59,19 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
   let input: InputRenderable
 
   const filtered = createMemo(() => {
-    const needle = store.filter.trim().toLowerCase()
+    const normalize = (value = "") => value.toLowerCase().replace(/\s+/g, "")
+    const needle = normalize(store.filter)
     const result = pipe(
       props.options,
       filter((x) => x.disabled !== true),
-      (x) => (!needle ? x : fuzzysort.go(needle.replace(/\s+/g, ""), x, { keys: ["title", "category"].map(k => (item: DialogSelectOption<T>) => (item[k as keyof DialogSelectOption<T>] ?? "").toString().toLowerCase().replace(/\s+/g, "")) }).map((x) => x.obj))
+      (options) => !needle ? options : fuzzysort.go(needle, options, {
+        keys: [
+          (option) => normalize(option.title),
+          (option) => normalize(option.category),
+          (option) => normalize(option.description),
+          (option) => normalize(typeof option.footer === "string" ? option.footer : undefined),
+        ],
+      }).map((match) => match.obj),
     )
     return result
   })
@@ -253,6 +261,9 @@ export function DialogSelect<T>(props: DialogSelectProps<T>) {
         ref={(r: ScrollBoxRenderable) => { scroll = r }}
         maxHeight={height()}
       >
+        <Show when={flat().length === 0}>
+          <text fg={theme.textMuted} paddingLeft={1}>No matches</text>
+        </Show>
         <For each={grouped()}>
           {([category, options], index) => (
             <>
@@ -341,6 +352,7 @@ function Option(props: {
         fg={props.active ? fg : props.current ? theme.primary : theme.text}
         attributes={props.active ? TextAttributes.BOLD : undefined}
         overflow="hidden"
+        wrapMode="none"
       >
         {Locale.truncate(props.title, 61)}
         <Show when={props.description}>

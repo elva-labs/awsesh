@@ -105,6 +105,7 @@ export function Header(props: HeaderProps) {
 export interface FooterProps {
   left?: JSX.Element
   right?: JSX.Element
+  showCredentials?: boolean
 }
 
 export function Footer(props: ParentProps<FooterProps>) {
@@ -115,6 +116,7 @@ export function Footer(props: ParentProps<FooterProps>) {
   return (
     <box flexDirection="column">
       <box
+        visible={props.showCredentials !== false}
         paddingLeft={1}
         paddingRight={1}
         borderStyle="single"
@@ -162,6 +164,9 @@ export function Footer(props: ParentProps<FooterProps>) {
       <box
         paddingLeft={1}
         paddingRight={1}
+        borderStyle={props.showCredentials === false ? "single" : undefined}
+        borderColor={props.showCredentials === false ? theme.border : undefined}
+        border={props.showCredentials === false ? ["top"] : undefined}
         flexDirection="row"
         justifyContent="space-between"
         alignItems="center"

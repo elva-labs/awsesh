@@ -1,10 +1,10 @@
 import type { WorkspaceBinding } from "@awsesh/core"
-import type { Argv } from "yargs"
 import { getAwsesh } from "@/instance"
+import { cmd } from "./cmd"
 import { commandArguments, credentialCommand, runCommand } from "./util/profile-process"
 
 function printBinding({ root, source, targets, trust }: WorkspaceBinding) {
-  const origin = source.kind === "personal" ? `personal group ${source.group}` : `shared ${JSON.stringify(source.file)}`
+  const origin = source.kind === "personal" ? `personal access set ${source.group}` : `shared ${JSON.stringify(source.file)}`
   console.log(`${JSON.stringify(root)} (${origin}; ${trust})`)
   for (const { alias, org, sessionName, accountId, roleName, region, startUrl, ssoRegion } of targets) {
     const session = `${org ? `${org} → ` : ""}${JSON.stringify(sessionName)}`
@@ -12,15 +12,17 @@ function printBinding({ root, source, targets, trust }: WorkspaceBinding) {
   }
 }
 
-export function workspaceCommands(yargs: Argv) {
-  return yargs
+export const workspace = cmd({
+  command: "workspace",
+  describe: "Inspect, approve and run with AWS profiles for this directory",
+  builder: (yargs) => yargs
     .command(
-      "bind <group>",
-      "Bind the current directory to a local profile group",
-      (command) => command.positional("group", { type: "string", demandOption: true }),
-      async ({ group }) => {
-        await getAwsesh().workspaces.bind(process.cwd(), group)
-        console.log(`Bound this directory to ${group}. Review with awsesh workspace inspect.`)
+      "bind <name>",
+      "Bind the current directory to a local access set",
+      (command) => command.positional("name", { type: "string", demandOption: true, describe: "Access set name" }),
+      async ({ name }) => {
+        await getAwsesh().workspaces.bind(process.cwd(), name)
+        console.log(`Bound this directory to access set ${name}. Review with awsesh workspace inspect.`)
       },
     )
     .command(
@@ -64,8 +66,10 @@ export function workspaceCommands(yargs: Argv) {
       "exec",
       "Run a command with trusted workspace profiles (exec -- <command> [args…])",
       (command) => command.parserConfiguration({ "populate--": true, "parse-positional-numbers": false }),
-      async (args) => {
-        const argv = commandArguments(args["--"], "workspace exec")
+      async ({ "--": argumentsAfterSeparator }) => {
+        const usage = "workspace exec -- <command> [args…]"
+        const argv = commandArguments(argumentsAfterSeparator, usage)
+        if (!argv.length) throw new Error(`Usage: awsesh ${usage}`)
         process.exitCode = await getAwsesh().workspaces.withEnvironment(
           process.cwd(),
           { credentialCommand: credentialCommand() },
@@ -73,5 +77,6 @@ export function workspaceCommands(yargs: Argv) {
         )
       },
     )
-    .demandCommand(1, 1)
-}
+    .demandCommand(1, 1),
+  handler: async () => {},
+})

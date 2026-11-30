@@ -162,13 +162,13 @@ awsesh accounts
 |---------|-------------|
 | `awsesh` | Launch interactive TUI |
 | `awsesh set [sso] [account] [role]` | Set credentials interactively or directly |
-| `awsesh whoami` | Show current AWS identity |
+| `awsesh whoami` | Show the current role or access set recorded by awsesh |
 | `awsesh sessions` | List active credential sessions |
 | `awsesh accounts` | List cached AWS accounts |
 | `awsesh credentials` | List credentials in ~/.aws/credentials |
 | `awsesh session <sso> <account> [role]` | Select credentials directly |
 | `awsesh auth <sso>` | Authenticate with SSO |
-| `awsesh profiles define/list/exec` | Save, inspect or run with local AWS profile groups |
+| `awsesh access-set list/define/replace/remove/exec` | Manage and assume saved AWS access sets |
 | `awsesh workspace` | Inspect, approve or run with AWS profiles for the current directory |
 | `awsesh migrate` | Migrate from old awsesh config |
 | `awsesh config` | Open config directory |
@@ -188,40 +188,86 @@ Options:
   -h, --help              Show help
 ```
 
-### Local Profile Groups
+### Access Sets
 
-Save a set of named profiles for commands that need several AWS accounts or
-roles. Each `--profile` takes an alias, an existing local SSO session name, a
-12-digit account ID, and an IAM role name.
+- **Desktop:** Choose **Access sets** in the sidebar, then **Create set** or select
+  an existing set. Use **Add profile**, **Edit**, or **Remove** to manage its
+  aliases. Double-click a saved set to assume it, or right-click it for
+  **Assume**, **Rename**, and **Delete**. Assuming obtains credentials for each
+  member under its alias.
+- **TUI:** Press `s` on the sessions screen. Press `a` to create a set, or
+  `Enter` to inspect one. Inside a set, `a` adds a profile and `Enter` on a
+  profile opens its actions. Press `d` to remove the highlighted profile, or
+  press `d` in the sets list to delete the highlighted set. Both ask for
+  confirmation. Press `o` to assume the set without leaving the TUI.
+
+An access set contains one named profile per AWS account. Assuming the set
+updates its named profiles in your normal AWS files, just as **Assume set**
+does in the desktop and TUI. The CLI command returns without opening a shell.
+The default profile stays unchanged: use `aws --profile <alias> …` to select a
+member. After assuming a set, `awsesh whoami` shows the set name and its active
+profiles. `awsesh whoami --json` reports the name in `accessSet` and the active
+members in `profiles`. Use `aws --profile <alias> sts get-caller-identity` to
+check which identity AWS uses for a member of the set.
+
+In the TUI and desktop editors, leave the profile alias blank to use the
+suggested account-and-role name (for example, `payments-dev-readonly`).
+Each `--profile` takes an alias, an existing local SSO session name, a 12-digit
+account ID, and an IAM role name.
 
 ```sh
-awsesh profiles define delivery \
+awsesh access-set define delivery \
   --profile dev company 012345678901 Developer \
   --profile prod-read company 098765432109 ReadOnly
-awsesh profiles list
+awsesh access-set list
 awsesh auth company
-awsesh profiles exec delivery -- sh -c '
-  aws --profile dev sts get-caller-identity &
-  aws --profile prod-read sts get-caller-identity &
-  wait
-'
+awsesh access-set exec delivery
+aws --profile dev sts get-caller-identity
+aws --profile prod-read sts get-caller-identity
 ```
 
-Run `define` again to replace a group, including after renaming a referenced
-SSO session. `list --json` prints the saved definitions. `exec` makes an
-isolated AWS config available to the command and its descendants while the
-command runs. Pass `--profile` explicitly to each AWS invocation; the group
-has no default and leaves `~/.aws` untouched. Each profile uses its session's
-default region and can obtain fresh role credentials through
-`credential_process` while the cached SSO login is valid. If the login expires,
-run `awsesh auth <session>` again.
+Pass `--` followed by a command to assume the set, run the command once, and
+return its exit status:
+
+```sh
+awsesh access-set exec delivery -- aws --profile dev sts get-caller-identity
+```
+
+To expose a set only to the current terminal and its child processes, use
+`--eval` (`-e`) without a command. In Bash or Zsh:
+
+```sh
+eval "$(awsesh access-set exec delivery --eval)"
+aws --profile dev sts get-caller-identity
+aws --profile prod-read sts get-caller-identity
+```
+
+In Fish:
+
+```fish
+eval (env SHELL=(status fish-path) awsesh access-set exec delivery --eval | string collect)
+```
+
+The scoped environment clears inherited AWS credential selectors and has no
+default profile. It uses a private cached config containing the aliases and
+`credential_process` commands; it leaves your normal AWS files and `awsesh
+whoami` unchanged. A scoped profile obtains role credentials on demand while
+the cached SSO login is valid. If it expires, run `awsesh auth <session>` again.
+Exit the shell to discard the scoped environment. Cached configs contain no
+AWS keys and are cleaned up after 30 days on a subsequent scoped activation.
+
+Use `replace <name>` (or run `define <name>` again) with the complete list of
+bindings to update an access set, including after renaming a referenced SSO
+session. `list --json` prints the saved definitions, and `remove <name>` removes
+a saved definition. `awsesh access-sets` and `awsesh profiles` are aliases.
 
 ### Workspace Bindings
 
 Use a workspace binding to select named AWS profiles based on your working
-directory. A personal binding points to an existing local profile group. Run
+directory. A personal binding points to an existing access set, such as
+`delivery` in the example above. Run
 `awsesh workspace bind delivery` in the directory you want to bind. This
-explicit selection approves the group's current targets for that directory.
+explicit selection approves the set's current targets for that directory.
 
 A repository can instead commit a portable `.sesh/workspace.json`:
 
@@ -254,7 +300,7 @@ awsesh workspace exec -- aws --profile dev sts get-caller-identity
 
 Review the effective targets with `inspect` (`--json` is available) before
 trusting them. Approval is local to the workspace directory in that checkout.
-If the effective grants change, including changes to a personal profile group,
+If the effective grants change, including changes to a personal access set,
 a shared organization's mapping, or a referenced SSO session, inspect and
 trust the new targets before executing again. Reordering the same targets does
 not require approval.
@@ -263,11 +309,12 @@ Discovery walks up from the working directory to the nearest Git checkout root
 (or the filesystem root outside Git). The nearest personal binding takes
 precedence over any shared declaration in that search. Otherwise, the nearest
 declaration wins. Run `awsesh workspace unbind` in the directory where you bound
-the group to remove the override.
+the set to remove the override.
 
-Only `workspace exec -- …` uses the approved profiles. Its temporary AWS
-environment has no default profile and leaves `~/.aws` and the parent shell
-untouched.
+`workspace exec -- <command>` exposes the approved named profiles only to that
+command and its children. It sets no default and leaves `~/.aws`, the parent
+shell, and `awsesh whoami` unchanged. To assume a saved set for use across
+terminals instead, use `awsesh access-set exec <name>`.
 
 ### Shell Integration
 
@@ -285,11 +332,12 @@ sesh() { # i personally prefer "sesh" over "awsesh"
 
 ```fish
 function sesh
-    eval (command awsesh --eval $argv)
+    eval (env SHELL=(status fish-path) awsesh --eval $argv | string collect)
 end
 ```
 
-When you run `awsesh --eval` (or `sesh` in the examples above), awsesh exports AWS credentials plus session metadata:
+When you use `--eval` to select an individual role, awsesh exports AWS
+credentials plus session metadata:
 
 - `AWS_PROFILE`
 - `AWSESH_ACCOUNT_ID`

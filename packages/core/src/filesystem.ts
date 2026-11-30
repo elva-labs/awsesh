@@ -2,8 +2,18 @@ import path from "node:path"
 import fs from "node:fs/promises"
 import { createHash, randomUUID } from "node:crypto"
 
-export function missingFile(error: unknown): boolean {
+export function isMissingFile(error: unknown): boolean {
   return error instanceof Error && "code" in error && error.code === "ENOENT"
+}
+
+export async function writePrivateFileAtomically(filePath: string, content: string): Promise<void> {
+  const temporary = `${filePath}.${randomUUID()}.tmp`
+  try {
+    await fs.writeFile(temporary, content, { flag: "wx", mode: 0o600 })
+    await fs.rename(temporary, filePath)
+  } finally {
+    await fs.rm(temporary, { force: true })
+  }
 }
 
 export function sessionStorageKey(name: string): string {
@@ -26,13 +36,7 @@ export async function writeJsonFile(filePath: string, value: unknown): Promise<v
 
 export async function replaceJsonFile(filePath: string, value: unknown): Promise<void> {
   await fs.mkdir(path.dirname(filePath), { recursive: true })
-  const temporary = `${filePath}.${randomUUID()}.tmp`
-  try {
-    await fs.writeFile(temporary, `${JSON.stringify(value, null, 2)}\n`, { mode: 0o600 })
-    await fs.rename(temporary, filePath)
-  } finally {
-    await fs.rm(temporary, { force: true })
-  }
+  await writePrivateFileAtomically(filePath, `${JSON.stringify(value, null, 2)}\n`)
 }
 
 export async function fileExists(filePath: string): Promise<boolean> {

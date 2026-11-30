@@ -24,6 +24,7 @@ pub fn shortcuts() -> Vec<ShortcutDefinition> {
         ("pin_account", "Toggle account favorites", "mod+d"),
         ("accounts", "Accounts", "mod+1"),
         ("credentials", "Credentials", "mod+2"),
+        ("access_sets", "Access sets", "mod+3"),
         ("refresh", "Refresh the current list", "mod+r"),
         ("settings", "Settings", "mod+,"),
         ("toggle_sidebar", "Toggle sidebar", "mod+b"),
@@ -187,6 +188,7 @@ pub fn command(id: &str) -> Option<Command> {
         "pin_account" => Command::TogglePin,
         "accounts" => Command::Accounts,
         "credentials" => Command::Credentials,
+        "access_sets" => Command::AccessSets,
         "refresh" => Command::Refresh,
         "settings" => Command::Settings,
         "toggle_sidebar" => Command::ToggleSidebar,
@@ -224,6 +226,7 @@ pub fn menu_items(overrides: &BTreeMap<String, String>) -> Vec<MenuItem<Sesh>> {
             "credentials",
             Command::Credentials,
         ),
+        ("Access Sets", "View", "access_sets", Command::AccessSets),
         (
             "Toggle Sidebar",
             "View",
@@ -241,6 +244,7 @@ pub fn menu_items(overrides: &BTreeMap<String, String>) -> Vec<MenuItem<Sesh>> {
             Command::Console => |s, tx| s.dispatch(Command::Console, tx),
             Command::Accounts => |s, tx| s.dispatch(Command::Accounts, tx),
             Command::Credentials => |s, tx| s.dispatch(Command::Credentials, tx),
+            Command::AccessSets => |s, tx| s.dispatch(Command::AccessSets, tx),
             Command::ToggleSidebar => |s, tx| s.dispatch(Command::ToggleSidebar, tx),
             Command::Refresh => |s, tx| s.dispatch(Command::Refresh, tx),
             _ => |s, tx| s.dispatch(Command::Palette, tx),
@@ -257,11 +261,9 @@ pub fn menu_items(overrides: &BTreeMap<String, String>) -> Vec<MenuItem<Sesh>> {
         }
         items.push(item);
     }
-    let mut find = MenuItem::new("Find…", |_: &mut Sesh, tx| {
-        tx.focus("account-search", true)
-    })
-    .menu("View")
-    .keys_first();
+    let mut find = MenuItem::new("Find…", |s: &mut Sesh, tx| s.focus_search(tx))
+        .menu("View")
+        .keys_first();
     if let Some(definition) = shortcuts()
         .iter()
         .find(|definition| definition.id == "search")

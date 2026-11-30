@@ -215,12 +215,10 @@ export const { use: useAWS, provider: AWSProvider } = createSimpleContext({
         }
       },
 
-      async pollForToken(session: SSOSession, loginInfo: SSOLoginInfo): Promise<string> {
+      async pollForToken(session: SSOSession, loginInfo: SSOLoginInfo, signal: AbortSignal): Promise<string> {
         let tokenResult: TokenResult | null = null
         while (!tokenResult) {
-          await new Promise((resolve) =>
-            setTimeout(resolve, loginInfo.interval * 1000)
-          )
+          await delay(loginInfo.interval * 1000, undefined, { signal })
           try {
             tokenResult = await awsesh.sso.pollForToken(session, loginInfo)
           } catch (e) {
@@ -229,6 +227,7 @@ export const { use: useAWS, provider: AWSProvider } = createSimpleContext({
           }
         }
 
+        signal.throwIfAborted()
         await awsesh.tokens.save(session.startUrl, tokenResult.token, tokenResult.expiresAt)
         setTokenStatus((prev) => ({ ...prev, [session.startUrl]: true }))
 

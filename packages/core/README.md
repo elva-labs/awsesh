@@ -104,7 +104,7 @@ interface AwseshOptions {
 const awsesh = createAwsesh(options)
 ```
 
-### Profile Sets and Groups
+### Access Sets
 
 Pass `ProfileBinding[]` (each binding has `alias`, `sessionName`, `accountId`,
 and `roleName`) to `awsesh.profileSets.resolve(profiles)` to validate the
@@ -121,14 +121,20 @@ binding argument. The helper should write
 stdout, using the same awsesh config and data directories. Errors should be
 reported on stderr with a nonzero exit status.
 
-Use `awsesh.profileGroups.save(name, profiles)` to replace a local group,
-`get(name)` to load it, and `list()` to enumerate groups. Profile set resolution
-and execution also accept bindings directly, without a saved group.
+Use `awsesh.profileGroups.save(name, profiles)` to save or replace a local
+access set, `get(name)` to load it, `list()` to enumerate sets, and `remove(name)`
+to remove a set. Removing an already absent set succeeds. Profile set resolution
+and execution also accept bindings directly, without a saved set.
+
+To assume a saved set, call `await createWorkflow(awsesh).assumeAccessSet(name)`.
+Each account ID may appear only once in the set. The operation obtains all
+members' role credentials before writing them under the named aliases and
+returns their `ActiveCredential` records. It leaves the default profile alone.
 
 ### Workspace Bindings
 
-`awsesh.workspaces.bind(directory, group)` binds a directory to a local profile
-group; `unbind(directory)` removes that personal binding. For a shared
+`awsesh.workspaces.bind(directory, name)` binds a directory to a saved access
+set; `unbind(directory)` removes that personal binding. For a shared
 [`.sesh/workspace.json`](../../README.md#workspace-bindings), use
 `mapOrganization(org, sessionName)` to map a portable organization name to a
 local SSO session. The nearest personal binding takes precedence over any shared

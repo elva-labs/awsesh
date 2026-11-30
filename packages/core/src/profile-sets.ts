@@ -53,6 +53,33 @@ export function readProfileBindings(value: unknown): ProfileBinding[] {
   return profiles
 }
 
+export function validateUniqueProfileAccounts(
+  profiles: readonly ProfileBinding[],
+  previous: readonly ProfileBinding[] = [],
+): void {
+  const aliasesByAccount = new Map<string, string>()
+  const duplicates = new Set<string>()
+  for (const { accountId, alias } of profiles) {
+    if (aliasesByAccount.has(accountId)) duplicates.add(accountId)
+    else aliasesByAccount.set(accountId, alias)
+  }
+  const duplicate = duplicates.values().next().value
+  if (duplicate === undefined) return
+
+  const previousDuplicateCount = previous.length - new Set(previous.map(({ accountId }) => accountId)).size
+  const duplicateCount = profiles.length - aliasesByAccount.size
+  const removesLegacyDuplicates = duplicateCount < previousDuplicateCount && profiles.every((profile) =>
+    !duplicates.has(profile.accountId) || previous.some((binding) =>
+      binding.accountId === profile.accountId && binding.alias === profile.alias
+      && binding.sessionName === profile.sessionName && binding.roleName === profile.roleName
+    )
+  )
+  if (!removesLegacyDuplicates) {
+    const aliases = profiles.filter(({ accountId }) => accountId === duplicate).map(({ alias }) => alias)
+    throw new Error(`Duplicate AWS account ID ${duplicate} in profiles ${aliases.join(", ")}`)
+  }
+}
+
 function quoteCommandPart(part: string): string {
   // Keep command words literal for both shell-based and argv-based AWS providers.
   if (!part || /["\p{C}$`%!]|\s[;#]/u.test(part)
@@ -181,7 +208,9 @@ export function createProfileSets(access: ProfileSessionAccess) {
       options: ProfileEnvironmentOptions,
       run: (env: NodeJS.ProcessEnv) => Promise<T>,
     ): Promise<T> {
-      return runWithEnvironment(await resolve(profiles), options, run)
+      const resolved = await resolve(profiles)
+      validateUniqueProfileAccounts(resolved)
+      return runWithEnvironment(resolved, options, run)
     },
   }
 }

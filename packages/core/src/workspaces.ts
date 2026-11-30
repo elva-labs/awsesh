@@ -1,10 +1,10 @@
 import { createHash } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { missingFile, readJsonFile, replaceJsonFile } from "./filesystem"
+import { isMissingFile, readJsonFile, replaceJsonFile } from "./filesystem"
 import type { createProfileGroups } from "./profile-groups"
-import type { createProfileSets, ProfileEnvironmentOptions } from "./profile-sets"
-import type { WorkspaceBinding, WorkspaceTarget } from "./types"
+import { validateUniqueProfileAccounts, type createProfileSets, type ProfileEnvironmentOptions } from "./profile-sets"
+import type { ProfileBinding, WorkspaceBinding, WorkspaceTarget } from "./types"
 
 const declaration = path.join(".sesh", "workspace.json")
 
@@ -16,7 +16,7 @@ async function ifPresent<T>(operation: Promise<T>): Promise<T | undefined> {
   try {
     return await operation
   } catch (error) {
-    if (missingFile(error)) return undefined
+    if (isMissingFile(error)) return undefined
     throw error
   }
 }
@@ -52,7 +52,7 @@ function readDeclaration(value: unknown) {
 
 export function createWorkspaces(
   directory: string,
-  groups: Pick<ReturnType<typeof createProfileGroups>, "get">,
+  accessSets: Pick<ReturnType<typeof createProfileGroups>, "get">,
   profileSets: Pick<ReturnType<typeof createProfileSets>, "resolveTargets" | "withResolvedEnvironment">,
   sessionExists: (name: string) => Promise<boolean>,
 ) {
@@ -70,8 +70,8 @@ export function createWorkspaces(
     let root = await canonicalDirectory(directory)
     const ancestors: string[] = []
     while (true) {
-      const group = await readRecord(recordFile("personal", root))
-      if (group !== undefined) return { root, source: { kind: "personal", group } }
+      const name = await readRecord(recordFile("personal", root))
+      if (name !== undefined) return { root, source: { kind: "personal", group: name } }
       ancestors.push(root)
       const parent = path.dirname(root)
       // A linked Git worktree or submodule has a .git file instead of a directory.
@@ -88,11 +88,16 @@ export function createWorkspaces(
     return undefined
   }
 
+  function resolveTargets(profiles: readonly ProfileBinding[]) {
+    validateUniqueProfileAccounts(profiles)
+    return profileSets.resolveTargets(profiles)
+  }
+
   async function targetsFor(source: WorkspaceBinding["source"]): Promise<WorkspaceTarget[]> {
     if (source.kind === "personal") {
-      const group = await groups.get(source.group)
-      if (!group) throw new Error(`Profile group not found: ${JSON.stringify(source.group)}`)
-      return profileSets.resolveTargets(group.profiles)
+      const accessSet = await accessSets.get(source.group)
+      if (!accessSet) throw new Error(`Access set not found: ${JSON.stringify(source.group)}`)
+      return resolveTargets(accessSet.profiles)
     }
 
     const file = source.file
@@ -106,22 +111,27 @@ export function createWorkspaces(
         sessions.set(org, sessionName)
         bindings.push({ ...profile, sessionName })
       }
-      const targets = await profileSets.resolveTargets(bindings)
+      const targets = await resolveTargets(bindings)
       return targets.map((target, index) => ({ ...target, org: profiles[index].org }))
     } catch (error) {
       throw new Error(`${JSON.stringify(file)}: ${error instanceof Error ? error.message : String(error)}`)
     }
   }
 
-  async function resolve(directory: string) {
-    const selected = await findSource(directory)
-    if (!selected) return undefined
-    const { root, source } = selected
+  async function resolveSource(root: string, source: WorkspaceBinding["source"]) {
     const targets = await targetsFor(source)
     const { dev, ino, birthtimeMs } = await fs.stat(root)
     const ordered = [...targets].sort((left, right) => left.alias < right.alias ? -1 : left.alias > right.alias ? 1 : 0)
     const fingerprint = digest(JSON.stringify([1, root, dev, ino, birthtimeMs, source, ordered]))
     const trustFile = recordFile(`trust-${source.kind}`, root)
+    return { targets, fingerprint, trustFile }
+  }
+
+  async function resolve(directory: string) {
+    const selected = await findSource(directory)
+    if (!selected) return undefined
+    const { root, source } = selected
+    const { targets, fingerprint, trustFile } = await resolveSource(root, source)
     const approved = await readRecord(trustFile)
     const trust = approved === fingerprint ? "trusted" : approved === undefined ? "untrusted" : "changed"
     const binding: WorkspaceBinding = { root, source, targets, trust }
@@ -135,15 +145,11 @@ export function createWorkspaces(
   }
 
   return {
-    /** Bind this exact directory to an existing local profile group. */
-    async bind(directory: string, group: string): Promise<void> {
+    /** Bind this exact directory to an existing local access set. */
+    async bind(directory: string, name: string): Promise<void> {
       const root = await canonicalDirectory(directory)
-      if (!await groups.get(group)) throw new Error(`Profile group not found: ${JSON.stringify(group)}`)
-      await replaceJsonFile(recordFile("personal", root), group)
-      const { binding, fingerprint, trustFile } = await requireBinding(root)
-      if (binding.source.kind !== "personal" || binding.source.group !== group) {
-        throw new Error("The workspace binding changed during selection. Inspect the binding and try again.")
-      }
+      const { fingerprint, trustFile } = await resolveSource(root, { kind: "personal", group: name })
+      await replaceJsonFile(recordFile("personal", root), name)
       await replaceJsonFile(trustFile, fingerprint)
     },
 

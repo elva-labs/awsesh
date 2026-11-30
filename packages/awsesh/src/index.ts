@@ -15,8 +15,8 @@ import { accounts } from "./cli/cmd/accounts.js"
 import { credentials } from "./cli/cmd/credentials.js"
 import { set } from "./cli/cmd/set.js"
 import { session } from "./cli/cmd/session.js"
-import { profileCommands } from "./cli/cmd/profiles.js"
-import { workspaceCommands } from "./cli/cmd/workspace.js"
+import { accessSets } from "./cli/cmd/access-sets.js"
+import { workspace } from "./cli/cmd/workspace.js"
 
 import { Installation } from "./installation"
 
@@ -77,8 +77,8 @@ const cli = yargs(args)
   .command(config)
   .command(data)
   .command(session)
-  .command("profiles", "Define and run with local AWS profile groups", profileCommands)
-  .command("workspace", "Inspect, approve and run with AWS profiles for this directory", workspaceCommands)
+  .command(accessSets)
+  .command(workspace)
   .demandCommand(0, 1, "")
   .fail((msg, err) => {
     throw err ?? new Error(msg)

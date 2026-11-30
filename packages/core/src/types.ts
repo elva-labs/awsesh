@@ -123,6 +123,11 @@ export interface LastSetCredential {
   setAt: string
 }
 
+export type CurrentCredentialSelection =
+  | { kind: "single"; credential: LastSetCredential }
+  | { kind: "access-set"; name: string; setAt: string; profiles: ActiveCredential[]; activeProfiles: ActiveCredential[] }
+  | { kind: "profiles"; activeProfiles: ActiveCredential[] }
+
 export interface SetCredentialOptions {
   credentials: RoleCredentials
   sessionName: string

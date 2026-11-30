@@ -1,6 +1,6 @@
 import path from "node:path"
 import fs from "node:fs/promises"
-import { listJsonFiles, readJsonFile, writeJsonFile } from "./filesystem"
+import { isMissingFile, listJsonFiles, readJsonFile, writeJsonFile, writePrivateFileAtomically } from "./filesystem"
 
 export interface StorageOptions {
   dir: string
@@ -24,10 +24,25 @@ export namespace Storage {
         }
       },
 
+      async readIfPresent<T>(key: string): Promise<T | undefined> {
+        try {
+          return await readJsonFile<T>(path.join(dir, `${key}.json`))
+        } catch (error) {
+          if (isMissingFile(error)) return undefined
+          throw error
+        }
+      },
+
       async write<T>(key: string, value: T): Promise<void> {
         const target = path.join(dir, `${key}.json`)
         await ensureDir(path.dirname(target))
         await writeJsonFile(target, value)
+      },
+
+      async writeAtomically<T>(key: string, value: T): Promise<void> {
+        const target = path.join(dir, `${key}.json`)
+        await fs.mkdir(path.dirname(target), { recursive: true })
+        await writePrivateFileAtomically(target, JSON.stringify(value, null, 2))
       },
 
       async update<T>(key: string, fn: (existing: T) => T): Promise<T> {

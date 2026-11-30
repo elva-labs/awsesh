@@ -1,7 +1,7 @@
 import type { Argv, CommandModule, ArgumentsCamelCase } from "yargs"
 
 export function cmd<T>(input: {
-  command: string
+  command: string | string[]
   describe: string
   builder: (yargs: Argv) => Argv
   handler: (args: T) => Promise<void>
