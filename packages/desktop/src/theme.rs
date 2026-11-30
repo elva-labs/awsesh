@@ -25,10 +25,8 @@ impl TryFrom<String> for TransportColor {
 #[serde(rename_all = "camelCase")]
 pub struct Palette {
     primary: TransportColor,
-    secondary: TransportColor,
     error: TransportColor,
     warning: TransportColor,
-    success: TransportColor,
     info: TransportColor,
     text: TransportColor,
     text_muted: TransportColor,
@@ -58,8 +56,6 @@ pub struct Appearance {
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
     #[serde(default)]
-    pub compact_accounts: bool,
-    #[serde(default)]
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub themes: Vec<String>,
     pub palettes: Option<Palettes>,
@@ -74,7 +70,6 @@ impl Default for Appearance {
             translucency: 10.,
             sidebar_visible: true,
             sidebar_width: 216.,
-            compact_accounts: false,
             shortcuts: Default::default(),
             themes: vec!["system".into()],
             palettes: None,
@@ -99,9 +94,7 @@ pub struct Colors {
     pub selected_text: Color,
     pub warning: Color,
     pub danger: Color,
-    pub success: Color,
     pub info: Color,
-    pub secondary: Color,
 }
 
 fn color(value: &str) -> Color {
@@ -117,7 +110,7 @@ fn contrasting_text(background: Color) -> Color {
     }
 }
 
-fn readable_text(foreground: Color, background: Color) -> Color {
+pub(crate) fn readable_text(foreground: Color, background: Color) -> Color {
     let target = contrasting_text(background);
     let mut result = foreground;
     for _ in 0..20 {
@@ -190,9 +183,7 @@ impl Appearance {
                 },
                 warning: p.warning.0,
                 danger: p.error.0,
-                success: p.success.0,
                 info: p.info.0,
-                secondary: p.secondary.0,
             };
         }
         Colors {
@@ -210,9 +201,7 @@ impl Appearance {
             selected_text: color(if dark { "#e6e7eb" } else { "#172d50" }),
             warning: color("#e9b653"),
             danger: color("#ef7474"),
-            success: color("#79c698"),
             info: color("#80b4ff"),
-            secondary: color("#ae91df"),
         }
     }
 

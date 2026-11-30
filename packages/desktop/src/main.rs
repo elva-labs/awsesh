@@ -64,7 +64,6 @@ enum Command {
     Translucency(f32),
     ToggleSidebar,
     SidebarWidth(f32),
-    CompactAccounts(bool),
     UseWslWorkspace(bool),
     ClearShortcut(&'static str),
     ResetShortcuts,
@@ -688,9 +687,6 @@ impl Sesh {
                         }
                         if pending.contains_key("sidebarWidth") {
                             appearance.sidebar_width = self.appearance.sidebar_width;
-                        }
-                        if pending.contains_key("compactAccounts") {
-                            appearance.compact_accounts = self.appearance.compact_accounts;
                         }
                         if pending.contains_key("translucency") {
                             appearance.translucency = self.appearance.translucency;
@@ -1811,10 +1807,6 @@ impl Sesh {
                 self.appearance.sidebar_width = width.clamp(192., 400.);
                 self.save_appearance("sidebarWidth", json!(self.appearance.sidebar_width), tx);
             }
-            Command::CompactAccounts(compact) => {
-                self.appearance.compact_accounts = compact;
-                self.save_appearance("compactAccounts", json!(compact), tx);
-            }
             Command::UseWslWorkspace(enabled) => {
                 if !self.busy() && self.preferences.is_empty() && !self.modal() {
                     self.request("setUseWslWorkspace", json!({"enabled": enabled}));
@@ -2879,10 +2871,7 @@ mod tests {
             },
         );
         runtime.frame(0.);
-        let regular_height = runtime.presented("account-1").unwrap().0[3];
-        runtime.update(|state, _| state.appearance.compact_accounts = true);
-        runtime.frame(1. / 60.);
-        assert!(runtime.presented("account-1").unwrap().0[3] < regular_height);
+        assert_eq!(runtime.presented("account-1").unwrap().0[3], 36.);
 
         let (x, y) = runtime.find("account-1").expect("Credential row");
         runtime.secondary_down(x, y);
@@ -3333,7 +3322,12 @@ mod tests {
         runtime.update(|state, tx| state.dispatch(Command::Settings, tx));
         runtime.frame(1. / 60.);
         let theme = runtime.presented("theme-dropdown").unwrap().0;
-        assert_eq!(theme[3], runtime.presented("theme-directory").unwrap().0[3]);
+        let directory = runtime.presented("theme-directory").unwrap().0;
+        assert_eq!(theme[3], directory[3]);
+        assert_eq!(theme[1], directory[1]);
+        assert!(directory[0] >= theme[0] + theme[2]);
+        assert!(runtime.find("sidebar-switch").is_none());
+        assert!(runtime.find("compact-accounts-switch").is_none());
         let (x, y) = runtime.find("theme-dropdown").unwrap();
         runtime.pointer_down(x, y);
         runtime.pointer_up(x, y);
@@ -3353,6 +3347,24 @@ mod tests {
             "settings-navigation",
         ];
         runtime.frame(0.);
+        runtime.frame(1. / 60.);
+        let original = runtime.presented("session-Polaris").unwrap().0;
+        runtime.update(|_, tx| tx.scroll_to_instant("organizations-scroll", 0., 80.));
+        runtime.frame(1. / 60.);
+        assert_eq!(runtime.presented("session-Polaris").unwrap().0, original);
+        runtime.update(|state, _| {
+            state
+                .data
+                .sessions
+                .extend((0..20).map(|index| sdk::Session {
+                    name: format!("Organization {index}"),
+                    ..sdk::Session::default()
+                }));
+        });
+        runtime.frame(1. / 60.);
+        runtime.update(|_, tx| tx.scroll_to_instant("organizations-scroll", 0., 60.));
+        runtime.frame(1. / 60.);
+        assert!(runtime.presented("session-Polaris").unwrap().0[1] < original[1]);
         for (index, command) in [Command::Accounts, Command::Credentials, Command::Settings]
             .into_iter()
             .enumerate()
@@ -3537,15 +3549,7 @@ mod tests {
                 .map(|account| account.account_id.as_str()),
             Some("000000000000")
         );
-        assert_eq!(runtime.presented(&first).unwrap().0[3], 74.);
-        runtime.update(|state, tx| state.dispatch(Command::CompactAccounts(true), tx));
-        runtime.frame(1. / 60.);
-        assert_eq!(runtime.presented(&first).unwrap().0[3], 48.);
-        assert_eq!(runtime.state.selected, Some(1));
-        assert_eq!(
-            runtime.state.appearance_pending["compactAccounts"],
-            json!(true)
-        );
+        assert_eq!(runtime.presented(&first).unwrap().0[3], 36.);
         runtime.update(|_, tx| tx.scroll_into_view(last.clone()));
         for _ in 0..90 {
             runtime.frame(1. / 60.);
