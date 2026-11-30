@@ -37,7 +37,7 @@ const keybindDefinitions: KeybindInfo[] = [
   { key: "access_sets", label: "Access Sets", category: "Access Sets" },
   { key: "access_set_add", label: "Create Set or Add Profile", category: "Access Sets" },
   { key: "access_set_edit", label: "Profile Actions", category: "Access Sets" },
-  { key: "access_set_delete", label: "Delete Access Set", category: "Access Sets" },
+  { key: "access_set_delete", label: "Remove Selected Profile or Access Set", category: "Access Sets" },
   { key: "access_set_open", label: "Assume Access Set", category: "Access Sets" },
   { key: "session_edit", label: "Edit SSO Session", category: "Sessions" },
   { key: "session_delete", label: "Delete SSO Session", category: "Sessions" },

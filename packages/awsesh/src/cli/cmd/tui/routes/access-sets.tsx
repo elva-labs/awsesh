@@ -21,6 +21,14 @@ function memberCount(profiles: readonly ProfileBinding[]): string {
   return `${profiles.length} ${profiles.length === 1 ? "profile" : "profiles"}`
 }
 
+function suggestedAlias(accountName: string, accountId: string, roleName: string): string {
+  // Match the desktop account inspector's “Name profile” action.
+  const normalize = (name: string) => (name.match(/[A-Za-z0-9]+/g) ?? []).join("-").toLowerCase()
+  const role = (normalize(roleName) || "role").slice(0, 64)
+  const account = (normalize(accountName) || accountId).slice(0, 127 - role.length)
+  return `${account.replace(/-$/, "")}-${role.replace(/-$/, "")}`
+}
+
 export function AccessSetsScreen() {
   const route = useRoute()
   const command = useCommand()
@@ -110,12 +118,13 @@ export function AccessSetsScreen() {
 
   function promptAlias(
     binding: Omit<ProfileBinding, "alias">,
+    accountName: string,
     profiles: readonly ProfileBinding[],
     current?: string,
   ) {
     return DialogPrompt.show(dialog, current ? "Rename profile alias" : "Name profile alias", {
       value: current,
-      placeholder: "e.g. sandbox-read",
+      defaultValue: suggestedAlias(accountName, binding.accountId, binding.roleName),
       description: () => <text fg={theme.textMuted}>Use this alias with AWS CLI --profile.</text>,
       validate: async (alias) => {
         await profileSets.resolve([...profiles.filter((profile) => profile.alias !== current), { ...binding, alias }])
@@ -124,10 +133,10 @@ export function AccessSetsScreen() {
   }
 
   async function pickMember(profiles: readonly ProfileBinding[]): Promise<ProfileBinding | undefined> {
-    const binding = await picker.pickBinding(profiles, undefined, setStatus)
-    if (!binding) return
-    const alias = await promptAlias(binding, profiles)
-    if (alias !== null) return { alias, ...binding }
+    const selected = await picker.pickBinding(profiles, undefined, setStatus)
+    if (!selected) return
+    const alias = await promptAlias(selected.binding, selected.accountName, profiles)
+    if (alias !== null) return { alias, ...selected.binding }
   }
 
   async function checkName(name: string) {
@@ -173,14 +182,21 @@ export function AccessSetsScreen() {
 
     let replacement: ProfileBinding | undefined
     if (action === "rename") {
-      const alias = await promptAlias(member, set.profiles, member.alias)
+      const cache = await accounts.get(member.sessionName)
+      const name = cache?.accounts.find(({ accountId }) => accountId === member.accountId)?.name ?? member.accountId
+      const alias = await promptAlias(member, name, set.profiles, member.alias)
       if (alias === null || alias === member.alias) return
       replacement = { ...member, alias }
     } else if (action === "change") {
-      const binding = await picker.pickBinding(set.profiles, member, setStatus)
-      if (!binding) return
-      replacement = { alias: member.alias, ...binding }
-    } else {
+      const selected = await picker.pickBinding(set.profiles, member, setStatus)
+      if (!selected) return
+      replacement = { alias: member.alias, ...selected.binding }
+    }
+    await updateMember(set, member, replacement)
+  }
+
+  async function updateMember(set: ProfileGroup, member: ProfileBinding, replacement?: ProfileBinding) {
+    if (!replacement) {
       if (set.profiles.length === 1) throw new Error("An access set needs at least one profile. Delete the set to remove its only profile.")
       if (!await DialogConfirm.show(dialog, {
         title: "Remove profile",
@@ -274,11 +290,15 @@ export function AccessSetsScreen() {
       },
       {
         id: "access-set.delete",
-        title: "Delete Access Set",
+        title: current ? "Remove Selected Profile" : "Delete Access Set",
         category,
         keybind: "access_set_delete",
-        disabled: !set || !available,
-        onSelect: () => { if (set && available) void run(() => deleteSet(set)) },
+        disabled: !available || (current ? !member : !set),
+        onSelect: () => {
+          if (!available || !set) return
+          if (!current) void run(() => deleteSet(set))
+          else if (member) void run(() => updateMember(current, member))
+        },
       },
       {
         id: "access-set.refresh",

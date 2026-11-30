@@ -60,7 +60,7 @@ export function useAccessSetPicker() {
     profiles: readonly ProfileBinding[],
     current: ProfileBinding | undefined,
     setStatus: (status: string) => void,
-  ): Promise<Omit<ProfileBinding, "alias"> | undefined> {
+  ) {
     const sessions = await awsesh.sessions.list()
     if (!sessions.length) throw new Error("Add an SSO session on the Sessions screen first.")
     const sessionName = await select("Choose SSO session", sessions.map((session) => ({
@@ -108,7 +108,7 @@ export function useAccessSetPicker() {
       refreshRoles,
     )
     if (!roleName) return
-    return { sessionName: session.name, accountId: account.accountId, roleName }
+    return { accountName: account.name, binding: { sessionName: session.name, accountId: account.accountId, roleName } }
   }
 
   return { select, pickBinding }
