@@ -46,23 +46,27 @@ async function respond(request: unknown, id?: number) {
   }
 }
 
-const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
-try {
-  for await (const line of lines) {
-    let request: unknown
-    try {
-      request = JSON.parse(line)
-    } catch {
-      process.stdout.write(`${JSON.stringify({ error: "Invalid SDK request" })}\n`)
-      continue
+async function serve() {
+  const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
+  try {
+    for await (const line of lines) {
+      let request: unknown
+      try {
+        request = JSON.parse(line)
+      } catch {
+        process.stdout.write(`${JSON.stringify({ error: "Invalid SDK request" })}\n`)
+        continue
+      }
+      if (typeof request === "object" && request && "operation" in request && request.operation === "revalidateAccounts" &&
+          "id" in request && typeof request.id === "number" && Number.isSafeInteger(request.id) && request.id > 0) {
+        void respond(request, request.id)
+      } else {
+        await respond(request)
+      }
     }
-    if (typeof request === "object" && request && "operation" in request && request.operation === "revalidateAccounts" &&
-        "id" in request && typeof request.id === "number" && Number.isSafeInteger(request.id) && request.id > 0) {
-      void respond(request, request.id)
-    } else {
-      await respond(request)
-    }
+  } finally {
+    await workspace.close()
   }
-} finally {
-  await workspace.close()
 }
+
+await serve()

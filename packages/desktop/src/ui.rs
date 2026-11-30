@@ -3,8 +3,8 @@ use crate::{
 };
 use rune::{Color, Cx, El, Icon, Key, Phase, ScrollSpec, TextStyle, col, el, icon, row, text};
 use rune_kit::{
-    Button, ButtonVariant, Combobox, ComboboxOption, ControlSize, Kit, Menu, MenuItem,
-    ShortcutRecorder, TextInput,
+    Button, ButtonVariant, Combobox, ComboboxEffect, ComboboxEvent, ComboboxOption, ControlSize,
+    Kit, Menu, MenuItem, ShortcutRecorder, TextInput,
 };
 use serde_json::json;
 use std::{borrow::Cow, rc::Rc};
@@ -12,7 +12,7 @@ use std::{borrow::Cow, rc::Rc};
 const HEADER: f32 = 40.;
 const CONTROL_HEIGHT: f32 = 36.;
 const SELECTED_ACCOUNT_HEIGHT: f32 = 44.;
-const CONTROL_HOVER_STRENGTH: f32 = 0.055;
+const ACCESS_SET_LIST_WIDTH: f32 = 286.;
 const BODY: TextStyle = TextStyle::new(14., 400.);
 const SMALL: TextStyle = TextStyle::new(12., 400.);
 const LABEL: TextStyle = TextStyle::new(14., 600.);
@@ -259,8 +259,8 @@ fn button_with_icon(
         .center()
         .radius(6.)
         .fill(c.element)
-        .hover(Color::BLACK.alpha(CONTROL_HOVER_STRENGTH))
-        .press(Color::BLACK.alpha(0.08))
+        .hover(c.control_hover)
+        .press(c.control_press)
         .role("button")
         .label(&title)
         .focusable(true)
@@ -282,8 +282,8 @@ fn icon_button(
         .size(24., 26.)
         .center()
         .radius(5.)
-        .hover(Color::BLACK.alpha(CONTROL_HOVER_STRENGTH))
-        .press(Color::BLACK.alpha(0.08))
+        .hover(c.control_hover)
+        .press(c.control_press)
         .focusable(true)
         .role("button")
         .label(title)
@@ -320,6 +320,50 @@ fn dropdown_trigger(
 
 fn list_row_metrics(compact: bool) -> (f32, f32) {
     if compact { (48., 3.) } else { (74., 6.) }
+}
+
+fn account_list_row(
+    compact: bool,
+    glyph: &'static Icon,
+    glyph_color: Color,
+    title: El,
+    subtitle: impl Into<String>,
+    c: &crate::theme::Colors,
+) -> El {
+    let subtitle = subtitle.into();
+    row()
+        .h(list_row_metrics(compact).0)
+        .w_full()
+        .px(12.)
+        .gap(12.)
+        .center_y()
+        .radius(6.)
+        .child(icon(glyph, if compact { 18. } else { 22. }).color(glyph_color))
+        .child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(if compact { 2. } else { 7. })
+                .child(title)
+                .child(
+                    text(&subtitle)
+                        .font(SMALL.mono())
+                        .color(c.muted)
+                        .truncate()
+                        .help_when_truncated(subtitle),
+                ),
+        )
+}
+
+fn account_row_metadata(primary: El, secondary: El) -> El {
+    col()
+        .w_frac(0.22)
+        .max_w(150.)
+        .min_w(0.)
+        .shrink()
+        .gap(2.)
+        .child(primary.align(rune::Align::End))
+        .child(secondary.align(rune::Align::End))
 }
 
 fn disabled_button(
@@ -474,7 +518,7 @@ fn toolbar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
                     .label("Organization actions")
                     .focusable(true)
                     .help("Organization actions")
-                    .hover(c.text.alpha(0.07))
+                    .hover(c.control_hover)
                     .child(icon(&MORE, 16.).color(c.muted))
                     .on_press(move |s: &mut Sesh| {
                         s.context_menu = Some(ContextMenu {
@@ -486,6 +530,8 @@ fn toolbar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
         }
     } else if s.screen == Screen::Settings {
         status = status.child(label("Settings", c.text));
+    } else if s.screen == Screen::AccessSets {
+        status = status.child(label("Access sets", c.text));
     } else {
         status = credential_toolbar(s, c);
     }
@@ -498,19 +544,24 @@ fn toolbar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
             c,
         ));
     }
-    row()
+    let toolbar = row()
         .key("window-toolbar")
-        .motion(rune::tok::motion::SNAPPY)
-        .pin(
-            Some(0.),
-            Some(0.),
-            Some(if s.screen == Screen::Settings {
-                0.
+        .motion(rune::tok::motion::SNAPPY);
+    let toolbar = match s.screen {
+        Screen::AccessSets => {
+            let sidebar_width = if open {
+                s.appearance.sidebar_width + 1.
             } else {
-                345.
-            }),
-            None,
-        )
+                0.
+            };
+            toolbar
+                .pin(Some(0.), Some(0.), None, None)
+                .w(sidebar_width + ACCESS_SET_LIST_WIDTH)
+        }
+        Screen::Settings => toolbar.pin(Some(0.), Some(0.), Some(0.), None),
+        _ => toolbar.pin(Some(0.), Some(0.), Some(345.), None),
+    };
+    toolbar
         .h(HEADER)
         .px(8.)
         .pt(4.)
@@ -663,6 +714,22 @@ fn sidebar(s: &Sesh, c: &crate::theme::Colors) -> El {
     .child(label("Credentials", c.text).grow(1.).min_w(0.))
     .child(small(count.to_string(), c.muted))
     .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::Credentials, tx));
+    let access_sets = sidebar_item(
+        "access-sets-navigation",
+        "Access sets",
+        s.screen == Screen::AccessSets,
+        c,
+    )
+    .child(icon(&FOLDER, 17.).color(c.muted))
+    .focus_ring(2., 1., c.accent)
+    .child(label("Access sets", c.text).grow(1.).min_w(0.))
+    .children(
+        s.access_sets
+            .sets
+            .as_ref()
+            .map(|sets| small(sets.len().to_string(), c.muted)),
+    )
+    .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::AccessSets, tx));
     let settings = sidebar_item(
         "settings-navigation",
         "Settings",
@@ -694,6 +761,7 @@ fn sidebar(s: &Sesh, c: &crate::theme::Colors) -> El {
                 .px(10.)
                 .py(8.)
                 .child(credentials)
+                .child(access_sets)
                 .child(settings),
         )
 }
@@ -716,7 +784,6 @@ fn section_target(key: &str) -> Option<String> {
 
 fn account_row(s: &Sesh, position: usize, index: usize, c: &crate::theme::Colors) -> El {
     let compact = s.appearance.compact_accounts;
-    let (height, _) = list_row_metrics(compact);
     let account = &s.data.accounts[index];
     let selected = s.selected == Some(position) || s.marked.contains(&account.account_id);
     let account_id = account.account_id.clone();
@@ -729,14 +796,35 @@ fn account_row(s: &Sesh, position: usize, index: usize, c: &crate::theme::Colors
         .dragging
         .as_ref()
         .is_some_and(|drag| drag.active && drag.ids.contains(&account_id));
-    row()
-        .key(key)
-        .h(height)
-        .w_full()
-        .px(12.)
-        .gap(12.)
-        .center_y()
-        .radius(6.)
+    let authenticated = s.authenticated();
+    let row = account_list_row(
+        compact,
+        &BUILDING,
+        if selected {
+            c.accent
+        } else if authenticated {
+            c.success
+        } else {
+            c.muted
+        },
+        label(
+            &title,
+            if selected {
+                c.selected_text
+            } else if authenticated {
+                c.text
+            } else {
+                c.muted
+            },
+        ),
+        account
+            .last_profile
+            .as_ref()
+            .map(|profile| format!("{account_id} · {profile}"))
+            .unwrap_or_else(|| account_id.clone()),
+        c,
+    );
+    row.key(key)
         .fill(if selected {
             c.selection
         } else {
@@ -749,43 +837,6 @@ fn account_row(s: &Sesh, position: usize, index: usize, c: &crate::theme::Colors
         .focusable(true)
         .focus_ring(2., -2., c.accent)
         .opacity(if dragging { 0.3 } else { 1. })
-        .child(
-            icon(&BUILDING, if compact { 18. } else { 22. }).color(if selected {
-                c.accent
-            } else if s.authenticated() {
-                c.success
-            } else {
-                c.muted
-            }),
-        )
-        .child(
-            col()
-                .grow(1.)
-                .min_w(0.)
-                .gap(if compact { 2. } else { 7. })
-                .child(label(
-                    &title,
-                    if selected {
-                        c.selected_text
-                    } else if s.authenticated() {
-                        c.text
-                    } else {
-                        c.muted
-                    },
-                ))
-                .child(
-                    text(
-                        account
-                            .last_profile
-                            .as_ref()
-                            .map(|profile| format!("{} · {profile}", account.account_id))
-                            .unwrap_or_else(|| account.account_id.clone()),
-                    )
-                    .font(SMALL.mono())
-                    .color(c.muted)
-                    .truncate(),
-                ),
-        )
         .children(
             s.data
                 .credentials
@@ -1094,8 +1145,9 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
                 },
             );
         block = block.child(rows);
-        block = block.on_drawn_layout(move |s: &mut Sesh, rect| {
+        block = block.on_drawn_layout_tx(move |s: &mut Sesh, rect, tx| {
             s.section_bounds.insert(section.clone(), rect);
+            tx.live_only();
         });
         content = content.child(block);
     }
@@ -1137,7 +1189,7 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
 
 fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
     let compact = s.appearance.compact_accounts;
-    let (height, gap) = list_row_metrics(compact);
+    let (_, gap) = list_row_metrics(compact);
     let mut rows = col().w_full().gap(gap);
     for (position, index) in s.visible().iter().copied().enumerate() {
         let credential = &s.data.credentials[index];
@@ -1165,38 +1217,46 @@ fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
         } else {
             s.marked_credentials.contains(&key)
         };
+        let account_name = if credential.account_name.trim().is_empty() {
+            &credential.account_id
+        } else {
+            &credential.account_name
+        };
+        let subtitle = if account_name == &credential.account_id {
+            credential.profile_name.clone()
+        } else {
+            format!("{} · {}", credential.account_id, credential.profile_name)
+        };
         rows = rows.child(
-            row()
-                .key(format!("account-{position}"))
-                .w_full()
-                .h(height)
-                .px(12.)
-                .gap(12.)
-                .center_y()
-                .radius(6.)
-                .fill(if selected {
-                    c.selection
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(c.text.alpha(0.035))
-                .role("row")
-                .label(&credential.profile_name)
-                .focus_selected(selected)
-                .focusable(true)
-                .child(icon(&TERMINAL, if compact { 18. } else { 22. }).color(c.muted))
-                .child(
-                    col()
-                        .grow(1.)
-                        .min_w(0.)
-                        .gap(if compact { 2. } else { 7. })
-                        .child(label(&credential.profile_name, c.text))
-                        .child(small(
-                            format!("{} · {}", credential.account_name, credential.role_name),
-                            c.muted,
-                        )),
-                )
-                .child(small(
+            account_list_row(
+                compact,
+                &TERMINAL,
+                if selected { c.accent } else { c.muted },
+                label(
+                    account_name,
+                    if selected { c.selected_text } else { c.text },
+                ),
+                subtitle,
+                c,
+            )
+            .key(format!("account-{position}"))
+            .fill(if selected {
+                c.selection
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(c.text.alpha(0.035))
+            .role("row")
+            .label(format!(
+                "{account_name}, profile {}",
+                credential.profile_name
+            ))
+            .focus_selected(selected)
+            .focusable(true)
+            .focus_ring(2., -2., c.accent)
+            .child(account_row_metadata(
+                small(&credential.role_name, c.muted).help_when_truncated(&credential.role_name),
+                small(
                     if credential.is_default {
                         "Default".into()
                     } else {
@@ -1207,14 +1267,15 @@ fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
                     } else {
                         c.secondary
                     },
-                ))
-                .on_press_tx(move |s: &mut Sesh, tx| s.select_account(position, tx))
-                .on_secondary_press(move |s: &mut Sesh, point, _| {
-                    s.context_menu = Some(ContextMenu {
-                        point,
-                        items: items.clone(),
-                    })
-                }),
+                ),
+            ))
+            .on_press_tx(move |s: &mut Sesh, tx| s.select_account(position, tx))
+            .on_secondary_press(move |s: &mut Sesh, point, _| {
+                s.context_menu = Some(ContextMenu {
+                    point,
+                    items: items.clone(),
+                })
+            }),
         );
     }
     if s.data.credentials.is_empty() {
@@ -1316,6 +1377,352 @@ fn workspace(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
         })
 }
 
+fn access_set_workspace(s: &Sesh, cx: &Cx<Sesh>, k: &Kit, c: &crate::theme::Colors) -> El {
+    let sets = &s.access_sets;
+    let mut list = col()
+        .key("access-set-scroll")
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .gap(4.)
+        .padding(3.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .role("list")
+        .label("Saved access sets");
+    let mut visible = sets.visible().peekable();
+    if visible.peek().is_none() {
+        let (title, description) = match &sets.sets {
+            None if sets.load_error.is_some() => ("Access sets unavailable", ""),
+            None => ("Loading access sets…", ""),
+            Some(sets) if sets.is_empty() => (
+                "No access sets yet",
+                "Create a set to keep related AWS profiles together.",
+            ),
+            Some(_) => ("No matching access sets", "Try a different search."),
+        };
+        list = list.child(
+            col()
+                .gap(6.)
+                .padding(12.)
+                .child(label(title, c.text))
+                .child(text(description).font(SMALL).color(c.muted).wrap()),
+        );
+    }
+    for set in visible {
+        let name = set.name.clone();
+        let assume = Command::AssumeAccessSet(name.clone());
+        let menu_name = name.clone();
+        let selected = sets.selected.as_ref() == Some(&name);
+        let count = set.profiles.len();
+        list = list.child(
+            sidebar_item(
+                crate::access_sets::row_key(&name),
+                &format!("{name}, {count} profiles"),
+                selected,
+                c,
+            )
+            .fill(if selected {
+                c.selection
+            } else {
+                Color::TRANSPARENT
+            })
+            .focus_ring(2., 1., c.accent)
+            .child(icon(&FOLDER, 16.).color(c.muted))
+            .child(label(&name, c.text).grow(1.).min_w(0.))
+            .child(small(count.to_string(), c.muted))
+            .on_press_tx(move |s: &mut Sesh, tx| {
+                s.dispatch(Command::SelectAccessSet(name.clone()), tx)
+            })
+            .on_double_press_tx(move |s: &mut Sesh, tx| s.dispatch(assume.clone(), tx))
+            .on_secondary_press(move |s: &mut Sesh, point, _| {
+                if s.access_sets.get(&menu_name).is_some() {
+                    s.context_menu = Some(ContextMenu {
+                        point,
+                        items: vec![
+                            ("Assume".into(), Command::AssumeAccessSet(menu_name.clone())),
+                            ("Rename".into(), Command::EditAccessSet(menu_name.clone())),
+                            ("Delete".into(), Command::DeleteAccessSet(menu_name.clone())),
+                        ],
+                    });
+                }
+            }),
+        );
+    }
+    let left = col()
+        .w(ACCESS_SET_LIST_WIDTH)
+        .min_w(220.)
+        .min_h(0.)
+        .pt(HEADER + 12.)
+        .px(12.)
+        .gap(12.)
+        .child(
+            row()
+                .center_y()
+                .gap(6.)
+                .child(text("Saved sets").font(LABEL).color(c.text).grow(1.))
+                .child(if s.data.sessions.is_empty() {
+                    button(
+                        "create-access-set",
+                        "Add SSO session",
+                        Command::NewSession,
+                        c,
+                    )
+                } else {
+                    button_with_icon(
+                        "create-access-set",
+                        "Create set",
+                        Command::NewAccessSet,
+                        Some(&PLUS),
+                        c,
+                    )
+                }),
+        )
+        .child(
+            TextInput::new(&sets.search)
+                .width(None)
+                .text_style(BODY)
+                .height(CONTROL_HEIGHT)
+                .placeholder("Search access sets")
+                .label("Search access sets")
+                .leading_icon(&SEARCH)
+                .on_edit(|s: &mut Sesh| &mut s.access_sets.search)
+                .on_change(|_: &mut Sesh, tx| tx.scroll_to_instant("access-set-scroll", 0., 0.))
+                .on_submit(|s: &mut Sesh, tx| {
+                    let first = s.access_sets.visible().next().map(|set| set.name.clone());
+                    if let Some(name) = first {
+                        tx.focus_when_shown(crate::access_sets::row_key(&name), true);
+                        s.dispatch(Command::SelectAccessSet(name), tx);
+                    }
+                })
+                .build(k)
+                .key("access-set-search"),
+        )
+        .children(sets.load_error.as_ref().map(|error| {
+            col()
+                .gap(6.)
+                .child(text(error).font(SMALL).color(c.danger).wrap().role("alert"))
+                .child(button("retry-access-sets", "Retry", Command::Refresh, c))
+        }))
+        .child(list);
+    row()
+        .grow(1.)
+        .min_w(0.)
+        .min_h(0.)
+        .child(left)
+        .child(el().w(1.).h_full().fill(c.border))
+        .child(access_set_details(s, cx, k, c))
+}
+
+fn access_set_details(s: &Sesh, cx: &Cx<Sesh>, k: &Kit, c: &crate::theme::Colors) -> El {
+    let selected = s.access_sets.selected();
+    let pane = col()
+        .key("access-set-details")
+        .grow(1.)
+        .h_full()
+        .min_w(0.)
+        .min_h(0.)
+        .gap(14.)
+        .fill(c.panel.alpha(0.25))
+        .role("region")
+        .label("Access set details")
+        .child(
+            row()
+                .key("access-set-heading")
+                .h(HEADER)
+                .w_full()
+                .pl(18.)
+                .pr(18. + cx.chrome_insets().trailing)
+                .center_y()
+                .window_drag()
+                .children(selected.map(|set| {
+                    text(&set.name)
+                        .font(TextStyle::new(16., 600.))
+                        .color(c.text)
+                        .truncate()
+                })),
+        );
+    let content = col().grow(1.).min_h(0.).px(18.).gap(14.);
+    let Some(set) = selected else {
+        let description = if s.access_sets.sets.as_ref().is_some_and(Vec::is_empty) {
+            "Create an access set to keep related AWS profiles together."
+        } else {
+            "Select an access set to see its profiles and assume them together."
+        };
+        return pane.child(
+            content
+                .center()
+                .gap(10.)
+                .child(icon(&FOLDER, 28.).color(c.muted))
+                .child(text("AWS access sets").font(TITLE).color(c.text))
+                .child(
+                    text(description)
+                        .max_w(300.)
+                        .align(rune::Align::Center)
+                        .font(BODY)
+                        .color(c.muted)
+                        .wrap(),
+                ),
+        );
+    };
+    let count = set.profiles.len();
+    let profile_count = if count == 1 {
+        "1 profile".to_owned()
+    } else {
+        format!("{count} profiles")
+    };
+    let can_remove = count > 1;
+    let assuming = s.assuming_access_set();
+    let assume_label = if assuming {
+        "Assuming…"
+    } else {
+        "Assume set"
+    };
+    let assume = disabled_button(
+        "assume-access-set",
+        assume_label,
+        Command::AssumeAccessSet(set.name.clone()),
+        assuming,
+        c,
+    )
+    .w(108.)
+    .fill(c.selection);
+    let search = TextInput::new(&s.access_sets.profile_search)
+        .width(None)
+        .text_style(BODY)
+        .height(CONTROL_HEIGHT)
+        .placeholder("Search accounts, aliases, IDs or roles")
+        .label("Search access set profiles")
+        .leading_icon(&SEARCH)
+        .on_edit(|s: &mut Sesh| &mut s.access_sets.profile_search)
+        .on_change(|_: &mut Sesh, tx| tx.scroll_to_instant("access-profile-scroll", 0., 0.))
+        .build(k)
+        .key("access-profile-search");
+    let mut visible = s.access_sets.visible_profiles(set).peekable();
+    let no_matches = visible.peek().is_none();
+    let compact = s.appearance.compact_accounts;
+    let (_, gap) = list_row_metrics(compact);
+    let mut profiles = col()
+        .key("access-profile-scroll")
+        .grow(1.)
+        .min_h(0.)
+        .gap(gap)
+        .w_full()
+        .pb(16.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .role("list")
+        .label("Access set profiles");
+    for profile in visible {
+        let account_name = profile.account_name();
+        let subtitle = if account_name == profile.account_id {
+            profile.alias.clone()
+        } else {
+            format!("{} · {}", profile.account_id, profile.alias)
+        };
+        profiles = profiles.child(
+            account_list_row(
+                compact,
+                &BUILDING,
+                c.muted,
+                label(account_name, c.text),
+                subtitle,
+                c,
+            )
+            .key(format!("access-profile-{}", profile.alias))
+            .role("listitem")
+            .label(format!("{account_name}, profile {}", profile.alias))
+            .child(account_row_metadata(
+                small(&profile.role_name, c.muted).help_when_truncated(&profile.role_name),
+                small(&profile.session_name, c.muted).help_when_truncated(&profile.session_name),
+            ))
+            .child(
+                row()
+                    .gap(6.)
+                    .child(
+                        button(
+                            format!("edit-access-profile-{}", profile.alias),
+                            "Edit",
+                            Command::EditAccessProfile(Some(profile.alias.clone())),
+                            c,
+                        )
+                        .px(8.)
+                        .label(format!("Edit profile {}", profile.alias)),
+                    )
+                    .children(can_remove.then(|| {
+                        button(
+                            format!("remove-access-profile-{}", profile.alias),
+                            "Remove",
+                            Command::RemoveAccessProfile(profile.alias.clone()),
+                            c,
+                        )
+                        .px(8.)
+                        .label(format!("Remove profile {}", profile.alias))
+                    })),
+            ),
+        );
+    }
+    let profiles = profiles
+        .children(no_matches.then(|| {
+            col()
+                .gap(6.)
+                .padding(12.)
+                .role("status")
+                .child(label("No matching profiles", c.text))
+                .child(small("Try a different search.", c.muted))
+        }))
+        .children((!no_matches && !can_remove).then(|| {
+            text("Add another profile before removing this one, or delete the set.")
+                .font(SMALL)
+                .color(c.muted)
+                .wrap()
+        }));
+    pane.child(
+        content
+            .child(small(profile_count, c.muted))
+            .child(
+                row()
+                    .gap(6.)
+                    .child(assume)
+                    .child(
+                        button(
+                            "rename-access-set",
+                            "Rename",
+                            Command::EditAccessSet(set.name.clone()),
+                            c,
+                        )
+                        .label("Rename access set"),
+                    )
+                    .child(
+                        button(
+                            "delete-access-set",
+                            "Delete",
+                            Command::DeleteAccessSet(set.name.clone()),
+                            c,
+                        )
+                        .label("Delete access set"),
+                    ),
+            )
+            .child(
+                row()
+                    .center_y()
+                    .gap(8.)
+                    .child(text("Profiles").font(LABEL).color(c.text).grow(1.))
+                    .child(button_with_icon(
+                        "add-access-profile",
+                        "Add profile",
+                        Command::EditAccessProfile(None),
+                        Some(&PLUS),
+                        c,
+                    )),
+            )
+            .child(search)
+            .child(profiles),
+    )
+}
+
 fn group_picker(
     s: &Sesh,
     bulk: bool,
@@ -1334,7 +1741,7 @@ fn group_picker(
     let trigger = if bulk {
         dropdown_trigger(title, Some(&FOLDER), true, false, k, c)
             .w_full()
-            .hover(Color::BLACK.alpha(CONTROL_HOVER_STRENGTH))
+            .hover(c.control_hover)
     } else {
         row()
             .h(CONTROL_HEIGHT)
@@ -1675,7 +2082,7 @@ fn inspector(
                 .a11y_value(role_label)
                 .focusable(true)
                 .focus_ring(2., 1., c.accent)
-                .hover(Color::BLACK.alpha(CONTROL_HOVER_STRENGTH));
+                .hover(c.control_hover);
         } else {
             let command = if authenticated {
                 Command::LoadRoles
@@ -1687,7 +2094,7 @@ fn inspector(
                 .label(role_label)
                 .focusable(true)
                 .focus_ring(2., 1., c.accent)
-                .hover(Color::BLACK.alpha(CONTROL_HOVER_STRENGTH))
+                .hover(c.control_hover)
                 .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(command.clone(), tx));
         }
         let roles = select::options(&account.roles);
@@ -1750,7 +2157,7 @@ fn inspector(
         let dark = s.appearance.dark(cx.system_dark());
         // Light surfaces can already be white, so leave room for a visible hover highlight.
         let (console_fill, console_hover) = if dark {
-            (c.element, Color::WHITE.alpha(0.02))
+            (c.element, c.control_hover)
         } else {
             (c.element.mix(c.text, 0.15), Color::WHITE.alpha(0.7))
         };
@@ -1893,7 +2300,7 @@ fn settings(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -
                     .a11y_value(&s.appearance.theme)
                     .focusable(true)
                     .focus_ring(2., 1., c.accent)
-                    .hover(Color::BLACK.alpha(CONTROL_HOVER_STRENGTH)),
+                    .hover(c.control_hover),
             )
             .on_choose(|s: &mut Sesh, theme, tx| s.dispatch(Command::Theme(theme.into()), tx))
             .build(k, layers),
@@ -2103,7 +2510,228 @@ fn translucency_slider(s: &Sesh, c: &crate::theme::Colors) -> El {
         })
 }
 
-fn form(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
+fn access_profile_picker(
+    s: &Sesh,
+    form: &crate::Form,
+    name: &str,
+    k: &Kit,
+    layers: &mut Vec<El>,
+    c: &crate::theme::Colors,
+) -> Option<El> {
+    if form.args.get("replaceAlias").is_none() {
+        return None;
+    }
+    let editor = &s.access_sets.member;
+    let session = form.field("sessionName");
+    let account = form.field("accountId");
+    let authenticated = s.access_session_authenticated(session);
+    let (field, state, mut options, access): (
+        &'static str,
+        _,
+        Vec<ComboboxOption>,
+        fn(&mut Sesh) -> &mut rune_kit::ComboboxState,
+    ) = match name {
+        "sessionName" => (
+            "sessionName",
+            &editor.session,
+            s.data
+                .sessions
+                .iter()
+                .map(|session| {
+                    let mut option = ComboboxOption::new(&session.name, &session.name);
+                    option.detail = if session.authenticated {
+                        "Signed in"
+                    } else {
+                        "Signed out"
+                    }
+                    .into();
+                    option
+                })
+                .collect(),
+            |s| &mut s.access_sets.member.session,
+        ),
+        "accountId" => (
+            "accountId",
+            &editor.account,
+            editor
+                .accounts
+                .iter()
+                .filter(|account| !form.access_account_in_use(&account.account_id))
+                .map(|account| {
+                    let mut option = ComboboxOption::new(&account.account_id, &account.name);
+                    option.detail.clone_from(&account.account_id);
+                    option
+                })
+                .collect(),
+            |s| &mut s.access_sets.member.account,
+        ),
+        "roleName" => (
+            "roleName",
+            &editor.role,
+            editor
+                .selected_account(form)
+                .map(|item| select::options(&item.roles))
+                .unwrap_or_default(),
+            |s| &mut s.access_sets.member.role,
+        ),
+        _ => return None,
+    };
+    let selected = form.field(field);
+    let accounts_loading = options.is_empty() && editor.accounts_load.loading();
+    let roles_loading =
+        options.is_empty() && (editor.accounts_load.loading() || editor.roles_load.loading());
+    let (title, placeholder, search, empty, disabled) = match field {
+        "sessionName" => (
+            "SSO session",
+            "Choose an SSO session",
+            "Search SSO sessions",
+            "Add an SSO session to continue.",
+            false,
+        ),
+        "accountId" => (
+            "AWS account",
+            if accounts_loading {
+                "Loading AWS accounts…"
+            } else {
+                "Choose an AWS account"
+            },
+            "Search accounts by name or ID",
+            if accounts_loading {
+                "Loading AWS accounts…"
+            } else if editor.accounts_load.error.is_some() && options.is_empty() {
+                "Could not load AWS accounts."
+            } else if !authenticated && editor.accounts.is_empty() {
+                "Sign in to load AWS accounts."
+            } else {
+                "No matching AWS accounts."
+            },
+            session.is_empty(),
+        ),
+        _ => (
+            "IAM role",
+            if account.is_empty() {
+                "Choose an AWS account first"
+            } else if roles_loading {
+                "Loading IAM roles…"
+            } else {
+                "Choose an IAM role"
+            },
+            "Search IAM roles",
+            if roles_loading {
+                "Loading IAM roles…"
+            } else if editor.roles_load.error.is_some() && options.is_empty() {
+                "Could not load IAM roles."
+            } else if !authenticated && options.is_empty() {
+                "Sign in to load IAM roles."
+            } else {
+                "No matching IAM roles."
+            },
+            account.is_empty(),
+        ),
+    };
+    let account_name = editor
+        .account_name
+        .as_deref()
+        .filter(|name| !name.is_empty() && *name != account);
+    if !selected.is_empty() && !options.iter().any(|option| option.id == selected) {
+        let mut unavailable = ComboboxOption::new(selected, selected);
+        if field == "sessionName" {
+            unavailable.label = format!("{selected} (unavailable)");
+        } else if field == "accountId"
+            && let Some(name) = account_name
+        {
+            unavailable.label = name.into();
+            unavailable.detail = account.into();
+        }
+        unavailable.disabled = true;
+        options.push(unavailable);
+    }
+    let key = if name == "sessionName" {
+        let index = form.fields.iter().position(|(key, _)| key == name)?;
+        format!("form-{}-field-{index}", form.id)
+    } else {
+        format!("access-picker-{name}")
+    };
+    let account_label;
+    let value = if selected.is_empty() {
+        placeholder
+    } else if field == "accountId"
+        && let Some(name) = account_name
+    {
+        account_label = format!("{name} · {account}");
+        &account_label
+    } else {
+        selected
+    };
+    let trigger = dropdown_trigger(value, None, true, selected.is_empty(), k, c).w_full();
+    let disabled = disabled || form.submission.is_some();
+    let trigger_key = key.clone();
+    let picker = Combobox::new(key, state, &options, access)
+        .label(title)
+        .placeholder(placeholder)
+        .search_placeholder(search)
+        .empty_message(empty)
+        .width(412.)
+        .current((!selected.is_empty()).then_some(selected))
+        .disabled(disabled)
+        .trigger(
+            trigger
+                .role("combobox")
+                .label(title)
+                .a11y_value(value)
+                .focusable(!disabled)
+                .disabled(disabled)
+                .focus_ring(2., 1., c.accent)
+                .hover(c.control_hover)
+                .on_key(move |s: &mut Sesh, event, tx| {
+                    if event.key != Key::Enter
+                        || event.mods.cmd
+                        || event.mods.alt
+                        || event.mods.ctrl
+                    {
+                        return false;
+                    }
+                    if !tx.key_repeat() {
+                        let current = s
+                            .form
+                            .as_ref()
+                            .map(|form| form.field(field))
+                            .filter(|value| !value.is_empty())
+                            .map(str::to_owned);
+                        for ComboboxEffect::Reveal(id) in access(s).step(ComboboxEvent::Toggle {
+                            current: current.as_deref(),
+                        }) {
+                            tx.scroll_into_view(format!("{trigger_key}-option-{id}"));
+                        }
+                    }
+                    true
+                }),
+        )
+        .on_choose(move |s: &mut Sesh, value, _| s.select_access_choice(field, value));
+    let error = match field {
+        "accountId" => Some(("AWS accounts", &editor.accounts_load)),
+        "roleName" => Some(("IAM roles", &editor.roles_load)),
+        _ => None,
+    };
+    let picker = picker.build(k, layers);
+    Some(
+        if let Some((choices, load)) = error
+            && let Some(error) = &load.error
+        {
+            col().gap(4.).child(picker).child(
+                text(format!("Could not load {choices}: {error}"))
+                    .font(SMALL)
+                    .color(c.danger)
+                    .wrap()
+                    .role("alert"),
+            )
+        } else {
+            picker
+        },
+    )
+}
+
+fn form(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -> Option<El> {
     let form = s.form.as_ref()?;
     let mut sheet = col()
         .key("form-dialog")
@@ -2117,7 +2745,10 @@ fn form(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
         .shadow(12., 40., Color::BLACK.alpha(0.3))
         .role("dialog")
         .label(&form.title)
-        .modal(false, |s: &mut Sesh| s.form = None)
+        .modal(false, |s: &mut Sesh| {
+            s.form = None;
+            s.access_sets.member = Default::default();
+        })
         .child(text(&form.title).font(TITLE).color(c.text))
         .child(text(&form.description).font(BODY).color(c.muted).wrap());
     for (index, (name, edit)) in form.fields.iter().enumerate() {
@@ -2129,34 +2760,47 @@ fn form(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
             "defaultRegion" => "Default AWS region",
             "group" => "Group name",
             "renamed" => "New group name",
+            "accessSetName" => "Access set name",
+            "alias" => "Profile alias",
+            "sessionName" => "SSO session",
+            "accountId" => "AWS account",
+            "roleName" => "IAM role",
             _ => name,
         };
-        let mut field = col().gap(7.).child(label(title, c.text)).child(
-            TextInput::new(edit)
-                .width(None)
-                .text_style(BODY)
-                .height(CONTROL_HEIGHT)
-                .label(title)
-                .placeholder(if name == "startUrl" {
-                    "Organization short name or full URL"
+        let mut field = col().gap(7.).child(label(title, c.text));
+        if let Some(picker) = access_profile_picker(s, form, name, k, layers, c) {
+            sheet = sheet.child(field.child(picker));
+            continue;
+        }
+        let input = TextInput::new(edit)
+            .width(None)
+            .text_style(BODY)
+            .height(CONTROL_HEIGHT)
+            .label(title)
+            .placeholder(match name.as_str() {
+                "startUrl" => "Organization short name or full URL".into(),
+                "accessSetName" => "e.g. production-support".into(),
+                "alias" => s
+                    .suggested_access_alias(form)
+                    .unwrap_or_else(|| "Automatic from account and role".into()),
+                _ => String::new(),
+            })
+            .disabled(form.submission.is_some())
+            .on_edit(move |s: &mut Sesh| {
+                if let Some(form) = &mut s.form
+                    && form.id == form_id
+                    && let Some((_, edit)) = form.fields.get_mut(index)
+                {
+                    edit
                 } else {
-                    ""
-                })
-                .disabled(form.submission.is_some())
-                .on_edit(move |s: &mut Sesh| {
-                    if let Some(form) = &mut s.form
-                        && form.id == form_id
-                        && let Some((_, edit)) = form.fields.get_mut(index)
-                    {
-                        edit
-                    } else {
-                        &mut s.inactive_edit
-                    }
-                })
-                .on_submit(|s: &mut Sesh, tx| s.dispatch(Command::Confirm, tx))
-                .build(k)
-                .key(format!("form-{}-field-{index}", form.id)),
-        );
+                    &mut s.inactive_edit
+                }
+            })
+            .on_submit(|s: &mut Sesh, tx| s.dispatch(Command::Confirm, tx));
+        let input = input
+            .build(k)
+            .key(format!("form-{}-field-{index}", form.id));
+        field = field.child(input);
         if name == "startUrl" {
             let resolved = crate::sso_start_url(&edit.text);
             if resolved != edit.text.trim() {
@@ -2180,33 +2824,44 @@ fn form(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
                 .role("alert"),
         );
     }
+    let confirm = disabled_button(
+        "form-confirm",
+        if form.submission.is_some() {
+            "Saving…"
+        } else if form.destructive {
+            "Confirm"
+        } else {
+            "Save"
+        },
+        Command::Confirm,
+        form.submission.is_some(),
+        c,
+    )
+    .w(100.)
+    .fill(if form.destructive {
+        c.danger.alpha(0.2)
+    } else {
+        c.selection
+    });
+    let confirm = if form.args.get("replaceAlias").is_some() {
+        // Enter must reach the searchable pickers while their popovers are open.
+        confirm.on_key(|s: &mut Sesh, event, tx| {
+            if event.key == Key::Enter && !event.mods.cmd && !event.mods.ctrl && !event.mods.alt {
+                s.dispatch(Command::Confirm, tx);
+                true
+            } else {
+                false
+            }
+        })
+    } else {
+        confirm.default_button()
+    };
     sheet = sheet.child(
         row()
             .gap(10.)
             .child(el().grow(1.))
             .child(button("form-cancel", "Cancel", Command::Cancel, c))
-            .child(
-                disabled_button(
-                    "form-confirm",
-                    if form.submission.is_some() {
-                        "Saving…"
-                    } else if form.destructive {
-                        "Confirm"
-                    } else {
-                        "Save"
-                    },
-                    Command::Confirm,
-                    form.submission.is_some(),
-                    c,
-                )
-                .w(100.)
-                .fill(if form.destructive {
-                    c.danger.alpha(0.2)
-                } else {
-                    c.selection
-                })
-                .default_button(),
-            ),
+            .child(confirm),
     );
     Some(
         el().key("form-scrim")
@@ -2424,9 +3079,11 @@ fn context_menu(s: &Sesh, k: &Kit, layers: &mut Vec<El>) {
         .open(true)
         .on_close(|s: &mut Sesh| s.context_menu = None);
     for (title, command) in &context.items {
+        let disabled = matches!(command, Command::AssumeAccessSet(_)) && s.assuming_access_set();
         let command = command.clone();
         menu = menu.item(
             MenuItem::new(title)
+                .disabled(disabled)
                 .on_select_tx(move |s: &mut Sesh, tx| s.dispatch(command.clone(), tx)),
         );
     }
@@ -2523,6 +3180,8 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
         }));
     if s.screen == Screen::Settings {
         body = body.child(settings(s, &k, &mut layers, &c));
+    } else if s.screen == Screen::AccessSets {
+        body = body.child(access_set_workspace(s, cx, &k, &c));
     } else {
         body = body
             .child(workspace(s, &k, &c))
@@ -2566,7 +3225,9 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
         .child(status)
         .child(toolbar(s, cx, &c));
     context_menu(s, &k, &mut layers);
-    layers.extend(form(s, &k, &c));
+    let mut form_layers = vec![];
+    layers.extend(form(s, &k, &mut form_layers, &c));
+    layers.extend(form_layers);
     layers.extend(login(s, &k, &c));
     layers.extend(palette(s, &k, &c));
     if let Some(drag) = &s.dragging

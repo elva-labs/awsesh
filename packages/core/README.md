@@ -104,6 +104,33 @@ interface AwseshOptions {
 const awsesh = createAwsesh(options)
 ```
 
+### Access Sets
+
+Pass `ProfileBinding[]` (each binding has `alias`, `sessionName`, `accountId`,
+and `roleName`) to `awsesh.profileSets.resolve(profiles)` to validate the
+bindings and resolve their regions from the local SSO sessions. This requires
+no login or AWS requests.
+
+`awsesh.profileSets.withEnvironment(profiles, { credentialCommand }, run)`
+calls `run(env)` with temporary AWS config and credentials file paths for the
+named profiles. Pass `env` to the subprocess and await its exit in `run`; the
+SDK deletes the files when the callback finishes. Each profile's
+`credential_process` invokes the supplied command prefix with one opaque
+binding argument. The helper should write
+`JSON.stringify(await awsesh.profileSets.credentialProcess(binding))` to
+stdout, using the same awsesh config and data directories. Errors should be
+reported on stderr with a nonzero exit status.
+
+Use `awsesh.profileGroups.save(name, profiles)` to save or replace a local
+access set, `get(name)` to load it, `list()` to enumerate sets, and `remove(name)`
+to remove a set. Removing an already absent set succeeds. Profile set resolution
+and execution also accept bindings directly, without a saved set.
+
+To assume a saved set, call `await createWorkflow(awsesh).assumeAccessSet(name)`.
+Each account ID may appear only once in the set. The operation obtains all
+members' role credentials before writing them under the named aliases and
+returns their `ActiveCredential` records. It leaves the default profile alone.
+
 ### `profileNames.getAll(sessionName)`
 
 Reads the configured CLI profile names for a session in one call. The result is

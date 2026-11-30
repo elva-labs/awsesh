@@ -6,7 +6,7 @@ import { useAwsesh } from "../context/awsesh"
 import { useKeybind } from "../context/keybind"
 import { useCommand } from "../context/command"
 import { useConfig } from "../context/config"
-import { useKeyboard } from "@opentui/solid"
+import { useKeyboard, useTerminalDimensions } from "@opentui/solid"
 import { FilterableList, type FilterableListItem } from "../ui/filterable-list"
 import { Layout, Header, Footer, KeybindHint } from "../ui/layout"
 import { useDialog } from "../ui/dialog"
@@ -31,6 +31,7 @@ export function SessionListScreen() {
   const dialog = useDialog()
   const exit = useExit()
   const toast = useToast()
+  const dimensions = useTerminalDimensions()
 
   const [selectedSession, setSelectedSession] = createSignal<SSOSession | null>(null)
   const [tokenExpirations, setTokenExpirations] = createSignal<Record<string, Date>>({})
@@ -54,6 +55,13 @@ export function SessionListScreen() {
   }))
 
   command.register(() => [
+    {
+      id: "nav.access-sets",
+      title: "Access Sets",
+      category: "Application",
+      keybind: "access_sets",
+      onSelect: () => route.navigate({ type: "access-sets" }),
+    },
     {
       id: "session.add",
       title: "Add SSO Session",
@@ -229,20 +237,25 @@ export function SessionListScreen() {
 
   return (
     <Layout
-      header={<Header title="AWS SSO Sessions" subtitle={`${aws.sessions.length} sessions`} />}
+      header={<Header title="AWS SSO Sessions" subtitle={`${aws.sessions.length} sessions`} showVersion={dimensions().width >= 48} />}
       footer={
         <Footer
           right={
             <KeybindHint keybind={keybind.print("command_list")} label="More" onClick={() => command.show()} />
           }
         >
-          <KeybindHint keybind={keybind.print("select")} label="Select" onClick={() => {
-            const session = selectedSession()
-            if (session) handleSelect({ id: session.name, title: session.name, value: session })
-          }} />
+          <Show when={dimensions().width >= 52}>
+            <KeybindHint keybind={keybind.print("select")} label="Select" onClick={() => {
+              const session = selectedSession()
+              if (session) handleSelect({ id: session.name, title: session.name, value: session })
+            }} />
+          </Show>
           <KeybindHint keybind={keybind.print("session_add")} label="Add" onClick={() => command.trigger("session.add")} />
-          <KeybindHint keybind={keybind.print("session_edit")} label="Edit" onClick={() => command.trigger("session.edit")} />
-          <KeybindHint keybind={keybind.print("quit")} label="Quit" onClick={() => command.trigger("app.quit")} />
+          <KeybindHint keybind={keybind.print("access_sets")} label="Access sets" onClick={() => command.trigger("nav.access-sets")} />
+          <Show when={dimensions().width >= 62}>
+            <KeybindHint keybind={keybind.print("session_edit")} label="Edit" onClick={() => command.trigger("session.edit")} />
+            <KeybindHint keybind={keybind.print("quit")} label="Quit" onClick={() => command.trigger("app.quit")} />
+          </Show>
         </Footer>
       }
     >

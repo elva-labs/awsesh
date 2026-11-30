@@ -92,6 +92,8 @@ pub struct Colors {
     pub text: Color,
     pub muted: Color,
     pub border: Color,
+    pub control_hover: Color,
+    pub control_press: Color,
     pub accent: Color,
     pub selection: Color,
     pub selected_text: Color,
@@ -153,6 +155,11 @@ impl Appearance {
 
     pub fn colors(&self, system_dark: bool) -> Colors {
         let dark = self.dark(system_dark);
+        let (control_hover, control_press) = if dark {
+            (Color::WHITE.alpha(0.16), Color::WHITE.alpha(0.10))
+        } else {
+            (Color::BLACK.alpha(0.055), Color::BLACK.alpha(0.08))
+        };
         if let Some(palettes) = &self.palettes {
             let p = if dark {
                 &palettes.dark
@@ -172,6 +179,8 @@ impl Appearance {
                 text: p.text.0,
                 muted: readable_text(p.text_muted.0, background),
                 border: p.border_subtle.0.alpha(0.32),
+                control_hover,
+                control_press,
                 accent,
                 selection: composite(background, accent.alpha(0.16)),
                 selected_text: if p.has_selected_list_item_text {
@@ -194,6 +203,8 @@ impl Appearance {
             text: color(if dark { "#e6e7eb" } else { "#202127" }),
             muted: color(if dark { "#a2a6b0" } else { "#656974" }),
             border: color(if dark { "#626671" } else { "#a0a3ad" }).alpha(0.25),
+            control_hover,
+            control_press,
             accent: color("#80b4ff"),
             selection: color(if dark { "#2b4162" } else { "#dce9ff" }),
             selected_text: color(if dark { "#e6e7eb" } else { "#172d50" }),

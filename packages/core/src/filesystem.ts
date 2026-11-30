@@ -1,6 +1,20 @@
 import path from "node:path"
 import fs from "node:fs/promises"
-import { createHash } from "node:crypto"
+import { createHash, randomUUID } from "node:crypto"
+
+export function isMissingFile(error: unknown): boolean {
+  return error instanceof Error && "code" in error && error.code === "ENOENT"
+}
+
+export async function writePrivateFileAtomically(filePath: string, content: string): Promise<void> {
+  const temporary = `${filePath}.${randomUUID()}.tmp`
+  try {
+    await fs.writeFile(temporary, content, { flag: "wx", mode: 0o600 })
+    await fs.rename(temporary, filePath)
+  } finally {
+    await fs.rm(temporary, { force: true })
+  }
+}
 
 export function sessionStorageKey(name: string): string {
   return `by-name/${createHash("sha256").update(name).digest("hex")}`

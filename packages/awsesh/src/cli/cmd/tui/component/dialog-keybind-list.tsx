@@ -34,6 +34,11 @@ const keybindDefinitions: KeybindInfo[] = [
   { key: "profile_set", label: "Set CLI Profile", category: "AWS" },
   { key: "profile_clear", label: "Clear CLI Profile", category: "AWS" },
   { key: "session_add", label: "Add SSO Session", category: "Sessions" },
+  { key: "access_sets", label: "Access Sets", category: "Access Sets" },
+  { key: "access_set_add", label: "Create Set or Add Profile", category: "Access Sets" },
+  { key: "access_set_edit", label: "Profile Actions", category: "Access Sets" },
+  { key: "access_set_delete", label: "Remove Selected Profile or Access Set", category: "Access Sets" },
+  { key: "access_set_open", label: "Assume Access Set", category: "Access Sets" },
   { key: "session_edit", label: "Edit SSO Session", category: "Sessions" },
   { key: "session_delete", label: "Delete SSO Session", category: "Sessions" },
 

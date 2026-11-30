@@ -66,6 +66,18 @@ export interface RoleCredentials {
   expiration: Date
 }
 
+export interface ProfileBinding {
+  alias: string
+  sessionName: string
+  accountId: string
+  roleName: string
+}
+
+export interface ProfileGroup {
+  name: string
+  profiles: ProfileBinding[]
+}
+
 export interface LastSelected {
   session?: string
   account?: string
@@ -96,6 +108,11 @@ export interface LastSetCredential {
   region?: string
   setAt: string
 }
+
+export type CurrentCredentialSelection =
+  | { kind: "single"; credential: LastSetCredential }
+  | { kind: "access-set"; name: string; setAt: string; profiles: ActiveCredential[]; activeProfiles: ActiveCredential[] }
+  | { kind: "profiles"; activeProfiles: ActiveCredential[] }
 
 export interface SetCredentialOptions {
   credentials: RoleCredentials

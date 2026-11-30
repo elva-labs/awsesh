@@ -1,7 +1,7 @@
 import { useTheme } from "../context/theme"
 import { useKeybind } from "../context/keybind"
 import { useDialog, type DialogContext } from "./dialog"
-import { createSignal, onCleanup, onMount, type JSX } from "solid-js"
+import { createSignal, onCleanup, onMount, Show, type JSX } from "solid-js"
 import { DialogBase, DialogButton, DialogFooter } from "./dialog-base"
 import type { InputRenderable } from "@opentui/core"
 
@@ -11,6 +11,7 @@ export type DialogPromptProps = {
   placeholder?: string
   defaultValue?: string
   value?: string
+  validate?: (value: string) => void | Promise<void>
   onConfirm?: (value: string) => void
   onCancel?: () => void
 }
@@ -20,11 +21,27 @@ export function DialogPrompt(props: DialogPromptProps) {
   const { theme } = useTheme()
   const keybind = useKeybind()
   const [value, setValue] = createSignal(props.value ?? "")
+  const [error, setError] = createSignal("")
+  let closed = false
+  let validating = false
   let input: InputRenderable
   let focusTimer: ReturnType<typeof setTimeout>
 
-  const handleSubmit = () => {
+  const handleSubmit = async () => {
+    if (validating) return
     const finalValue = value() || props.defaultValue || ""
+    if (props.validate) {
+      validating = true
+      try {
+        await props.validate(finalValue)
+      } catch (error) {
+        if (!closed) setError(error instanceof Error ? error.message : String(error))
+        return
+      } finally {
+        validating = false
+      }
+      if (closed || finalValue !== (value() || props.defaultValue || "")) return
+    }
     props.onConfirm?.(finalValue)
     dialog.clear()
   }
@@ -40,7 +57,10 @@ export function DialogPrompt(props: DialogPromptProps) {
     }, 1)
   })
 
-  onCleanup(() => clearTimeout(focusTimer))
+  onCleanup(() => {
+    closed = true
+    clearTimeout(focusTimer)
+  })
 
   return (
     <DialogBase title={props.title}>
@@ -49,7 +69,10 @@ export function DialogPrompt(props: DialogPromptProps) {
         <input
           value={value()}
           focused
-          onInput={(e) => setValue(e)}
+          onInput={(e) => {
+            setValue(e)
+            setError("")
+          }}
           onKeyDown={(evt) => {
             if (keybind.match("select", evt)) {
               evt.preventDefault()
@@ -63,6 +86,9 @@ export function DialogPrompt(props: DialogPromptProps) {
           placeholderColor={theme.textMuted}
           ref={(r) => (input = r)}
         />
+        <Show when={error()}>
+          <text fg={theme.error}>{error()}</text>
+        </Show>
       </box>
       <DialogFooter align="right">
         <box flexDirection="row" gap={1}>

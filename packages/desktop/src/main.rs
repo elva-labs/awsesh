@@ -1,5 +1,6 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
+mod access_sets;
 mod platform;
 mod sdk;
 mod select;
@@ -20,6 +21,7 @@ use std::time::Duration;
 enum Screen {
     Accounts,
     Credentials,
+    AccessSets,
     Settings,
 }
 
@@ -30,6 +32,14 @@ enum Command {
     SetCredentials,
     Accounts,
     Credentials,
+    AccessSets,
+    SelectAccessSet(String),
+    NewAccessSet,
+    EditAccessSet(String),
+    DeleteAccessSet(String),
+    EditAccessProfile(Option<String>),
+    RemoveAccessProfile(String),
+    AssumeAccessSet(String),
     Settings,
     Refresh,
     LoadRoles,
@@ -167,6 +177,15 @@ struct Form {
     destructive: bool,
 }
 
+impl Form {
+    fn field(&self, name: &str) -> &str {
+        self.fields
+            .iter()
+            .find(|(key, _)| key == name)
+            .map_or("", |(_, edit)| edit.text.as_str())
+    }
+}
+
 struct Login {
     name: String,
     url: String,
@@ -253,6 +272,7 @@ struct Sesh {
     list: RefCell<ListProjection>,
     initialized: bool,
     screen: Screen,
+    access_sets: access_sets::AccessSets,
     appearance: theme::Appearance,
     selected: Option<usize>,
     marked: BTreeSet<String>,
@@ -307,6 +327,7 @@ impl Default for Sesh {
             list: RefCell::new(ListProjection::default()),
             initialized: false,
             screen: Screen::Accounts,
+            access_sets: access_sets::AccessSets::default(),
             appearance: theme::Appearance::default(),
             selected: None,
             marked: BTreeSet::new(),
@@ -459,7 +480,10 @@ impl Sesh {
 
     fn request_for_form(&mut self, operation: &'static str, args: Value, form: Option<u64>) -> u64 {
         if form.is_none()
-            && matches!(operation, "snapshot" | "selectSession" | "loadRoles")
+            && matches!(
+                operation,
+                "snapshot" | "selectSession" | "loadRoles" | "listAccessSets"
+            )
             && let Some(request) = self
                 .requests
                 .iter()
@@ -485,21 +509,39 @@ impl Sesh {
             return;
         }
         let Some(sender) = &self.sender else { return };
-        let Some(request) = self.requests.pop_front() else {
-            return;
+        let request = loop {
+            let Some(request) = self.requests.pop_front() else {
+                return;
+            };
+            if !access_sets::is_choice_request(request.operation)
+                || self.current_access_request(&request)
+            {
+                break request;
+            }
         };
         if sender.send(request.clone()).is_err() {
+            if access_sets::is_choice_request(request.operation) {
+                self.access_sets.member.fail_load(
+                    request.operation,
+                    "SDK worker stopped. Restart Sesh.".into(),
+                );
+                self.start_request();
+                return;
+            }
             self.error = true;
             self.message = "SDK worker stopped. Restart Sesh.".into();
             return;
         }
-        if !matches!(
-            request.operation,
-            "snapshot" | "getAppearance" | "wslStatus" | "pollLogin"
-        ) {
+        if !access_sets::is_choice_request(request.operation)
+            && !matches!(
+                request.operation,
+                "snapshot" | "getAppearance" | "wslStatus" | "pollLogin" | "listAccessSets"
+            )
+        {
             self.error = false;
             self.message = match request.operation {
                 "assumeRole" => "Setting credentials…",
+                "assumeAccessSet" => "Assuming access set…",
                 "selectSession" => "Loading accounts…",
                 "loadRoles" => "Loading roles…",
                 _ => "Saving…",
@@ -510,14 +552,24 @@ impl Sesh {
     }
 
     fn receive(&mut self, response: Response, tx: &mut Tx) {
-        let request = response.request;
         self.active = None;
+        if access_sets::is_choice_request(response.request.operation) {
+            self.receive_access_choices(response);
+            self.start_request();
+            return;
+        }
+        let request = response.request;
         let submitted = self.form.as_ref().is_some_and(|form| {
             Some(form.id) == request.form && form.submission == Some(request.id)
         });
         let value = match response.result {
             Ok(value) => value,
             Err(error) => {
+                if request.operation == "listAccessSets" {
+                    self.access_sets.load_error = Some(error);
+                    self.start_request();
+                    return;
+                }
                 if let Some(id) = request.form {
                     self.requests.retain(|pending| pending.form != Some(id));
                 }
@@ -545,7 +597,7 @@ impl Sesh {
         };
         if !matches!(
             request.operation,
-            "snapshot" | "getAppearance" | "wslStatus" | "pollLogin"
+            "snapshot" | "getAppearance" | "wslStatus" | "pollLogin" | "listAccessSets"
         ) {
             self.error = false;
             self.message.clear();
@@ -558,6 +610,64 @@ impl Sesh {
             credentials.retain(|credential| *credential != request.args);
         }
         match request.operation {
+            "listAccessSets" => match serde_json::from_value::<Vec<sdk::AccessSet>>(value) {
+                Ok(sets) => {
+                    self.access_sets.sets = Some(sets);
+                    self.access_sets.load_error = None;
+                    if self.access_sets.selected().is_none() {
+                        self.access_sets.selected = None;
+                        self.access_sets.profile_search.clear();
+                    }
+                }
+                Err(error) => {
+                    self.access_sets.load_error = Some(format!("Invalid access sets: {error}"));
+                }
+            },
+            "saveAccessSet" => match serde_json::from_value::<sdk::AccessSet>(value) {
+                Ok(set) => {
+                    let previous = request.args["originalName"].as_str();
+                    if previous != Some(set.name.as_str()) {
+                        self.access_sets.search.clear();
+                    }
+                    if previous.is_none() || previous != self.access_sets.selected.as_deref() {
+                        self.access_sets.profile_search.clear();
+                        tx.scroll_to_instant("access-profile-scroll", 0., 0.);
+                    }
+                    self.access_sets.selected = Some(set.name.clone());
+                    let sets = self.access_sets.sets.get_or_insert_with(Vec::new);
+                    sets.retain(|item| {
+                        Some(item.name.as_str()) != previous && item.name != set.name
+                    });
+                    sets.push(set);
+                    sets.sort_unstable_by(|first, second| first.name.cmp(&second.name));
+                    self.message = "Access set saved".into();
+                }
+                Err(error) => {
+                    self.error = true;
+                    self.message = format!("Invalid access set: {error}");
+                    self.request("listAccessSets", json!({}));
+                }
+            },
+            "removeAccessSet" => {
+                let name = request.args["name"].as_str();
+                if let Some(sets) = &mut self.access_sets.sets {
+                    sets.retain(|set| Some(set.name.as_str()) != name);
+                }
+                if self.access_sets.selected.as_deref() == name {
+                    self.access_sets.selected = None;
+                    self.access_sets.profile_search.clear();
+                }
+                self.message = "Access set deleted".into();
+            }
+            "assumeAccessSet" => {
+                self.apply_snapshot(value, &request, tx);
+                if !self.error {
+                    self.message = "Access set credentials set".into();
+                    if self.screen == Screen::AccessSets {
+                        self.request("listAccessSets", json!({}));
+                    }
+                }
+            }
             "getAppearance" | "setAppearance" => {
                 match serde_json::from_value::<theme::Appearance>(value) {
                     Ok(mut appearance) => {
@@ -632,6 +742,7 @@ impl Sesh {
                 if request.operation == "setUseWslWorkspace" {
                     self.account_refreshes.clear();
                     self.data = Snapshot::default();
+                    self.access_sets = access_sets::AccessSets::default();
                     self.initialized = false;
                     self.reset_search(tx);
                     self.account = None;
@@ -687,7 +798,12 @@ impl Sesh {
                     .map(|(_, edit)| edit.text.to_owned())
             });
             self.form = None;
-            tx.focus("account-list", false);
+            self.access_sets.member = Default::default();
+            if self.screen == Screen::AccessSets {
+                self.focus_access_sets(tx);
+            } else {
+                tx.focus("account-list", false);
+            }
             if request.operation == "saveSession" {
                 if let Some(name) = created {
                     self.open_session(name, tx);
@@ -806,7 +922,12 @@ impl Sesh {
                         .map(|session| session.name.clone())
                 });
             if let Some(name) = name {
+                let access_sets_open = self.screen == Screen::AccessSets;
                 self.open_session(name, tx);
+                if access_sets_open {
+                    self.screen = Screen::AccessSets;
+                    self.focus_search(tx);
+                }
             }
             return;
         }
@@ -981,7 +1102,7 @@ impl Sesh {
             let search: &[String] = match self.screen {
                 Screen::Accounts => &self.index.account_search,
                 Screen::Credentials => &self.index.credential_search,
-                Screen::Settings => &[],
+                Screen::AccessSets | Screen::Settings => &[],
             };
             let matches: Vec<_> = if words.is_empty() {
                 (0..search.len()).collect()
@@ -1278,6 +1399,7 @@ impl Sesh {
     }
 
     fn open_session(&mut self, name: String, tx: &mut Tx) {
+        tx.instant();
         if self.data.session.as_ref() == Some(&name)
             && self.initialized
             && !self.data.accounts.is_empty()
@@ -1381,10 +1503,30 @@ impl Sesh {
                     | "clearCredential"
                     | "clearAllCredentials"
                     | "removeAccountGroup"
+                    | "removeAccessSet"
             ),
         });
         self.error = false;
-        tx.focus_when_shown(format!("form-{id}-field-0"), false);
+        if self
+            .form
+            .as_ref()
+            .is_some_and(|form| form.fields.is_empty())
+        {
+            tx.focus_when_shown("form-cancel", false);
+        } else {
+            tx.focus_when_shown(format!("form-{id}-field-0"), false);
+        }
+    }
+
+    fn focus_search(&self, tx: &mut Tx) {
+        tx.focus(
+            if self.screen == Screen::AccessSets {
+                "access-set-search"
+            } else {
+                "account-search"
+            },
+            true,
+        );
     }
 
     fn dispatch(&mut self, command: Command, tx: &mut Tx) {
@@ -1407,13 +1549,18 @@ impl Sesh {
                 self.request("cancelLogin", json!({"name": login.name}));
             }
             self.form = None;
+            self.access_sets.member = Default::default();
             self.palette = false;
             self.pending = None;
             if !dismissed {
                 self.marked.clear();
                 self.marked_credentials.clear();
             }
-            tx.focus("account-list", false);
+            if self.screen == Screen::AccessSets {
+                self.focus_access_sets(tx);
+            } else {
+                tx.focus("account-list", false);
+            }
             return;
         }
         if matches!(command, Command::OpenLogin | Command::CopyLoginLink) {
@@ -1478,13 +1625,52 @@ impl Sesh {
             Command::Session(name) => self.open_session(name, tx),
             Command::Inspect => { if self.selected.is_none() { self.selected = Some(0); } self.inspect(); tx.focus("role-trigger", true); }
             Command::Accounts | Command::Credentials | Command::Settings => {
+                tx.instant();
                 self.reset_search(tx); self.account = None;
                 self.screen = match command { Command::Credentials => Screen::Credentials, Command::Settings => Screen::Settings, _ => Screen::Accounts };
                 self.request("snapshot", json!({"name": name}));
                 if self.screen == Screen::Settings { self.request("getAppearance", json!({})); self.request("wslStatus", json!({})); }
             }
+            Command::AccessSets => {
+                tx.instant();
+                self.reset_search(tx);
+                self.account = None;
+                self.screen = Screen::AccessSets;
+                self.request("listAccessSets", json!({}));
+                self.focus_search(tx);
+            }
+            Command::SelectAccessSet(name) => {
+                tx.instant();
+                if self.access_sets.selected.as_ref() != Some(&name) {
+                    self.access_sets.profile_search.clear();
+                    tx.scroll_to_instant("access-profile-scroll", 0., 0.);
+                }
+                self.access_sets.selected = Some(name);
+                self.error = false;
+                self.message.clear();
+            }
+            Command::NewAccessSet => {
+                if self.data.sessions.is_empty() {
+                    self.error = true;
+                    self.message = "Add an SSO session before creating an access set.".into();
+                } else {
+                    self.edit_access_profile(true, None, tx);
+                }
+            }
+            Command::EditAccessSet(set) => self.edit_access_set(&set, tx),
+            Command::DeleteAccessSet(set) => self.delete_access_set(&set, tx),
+            Command::EditAccessProfile(alias) => self.edit_access_profile(false, alias, tx),
+            Command::RemoveAccessProfile(alias) => self.remove_access_profile(&alias, tx),
+            Command::AssumeAccessSet(set) => {
+                if !self.assuming_access_set() && self.access_sets.get(&set).is_some() {
+                    self.request("assumeAccessSet", json!({"name": set, "sessionName": name}));
+                }
+            }
             Command::Refresh => {
-                if self.screen == Screen::Accounts && self.authenticated() && let Some(name) = name {
+                if self.screen == Screen::AccessSets {
+                    self.request("listAccessSets", json!({}));
+                    self.request("snapshot", json!({"name": name}));
+                } else if self.screen == Screen::Accounts && self.authenticated() && let Some(name) = name {
                     self.refresh_accounts(name, true);
                 } else {
                     self.request("snapshot", json!({"name": self.data.session}));
@@ -1505,7 +1691,7 @@ impl Sesh {
             Command::GenerateProfile => {
                 if let (Some(account), Some(role)) = (&self.account, &self.role)
                     && account.roles_loaded {
-                    let profile = suggested_profile_name(account, role);
+                    let profile = suggested_profile_name(&account.name, &account.account_id, role);
                     if self.profile.text != profile {
                         self.profile = TextEdit::new(&profile);
                         self.schedule_preference("setProfile", tx);
@@ -1574,7 +1760,21 @@ impl Sesh {
                 let (id, operation, mut args) = (form.id, form.operation, form.args.clone());
                 for (key, edit) in &form.fields {
                     args[key] = json!(if key == "startUrl" { sso_start_url(&edit.text) }
-                        else if key == "name" { edit.text.to_owned() } else { edit.text.trim().to_owned() });
+                        else if matches!(key.as_str(), "name" | "sessionName") { edit.text.to_owned() } else { edit.text.trim().to_owned() });
+                }
+                if operation == "saveAccessSet" {
+                    let account_id = form.field("accountId").trim();
+                    if form.access_account_in_use(account_id) {
+                        self.error = true;
+                        self.message = format!("AWS account {account_id} already has a profile in this access set.");
+                        return;
+                    }
+                    if args["alias"].as_str() == Some("")
+                        && let Some(alias) = self.suggested_access_alias(form)
+                    {
+                        args["alias"] = json!(alias);
+                    }
+                    args = access_sets::submission(args);
                 }
                 if let Some(Value::Array(credentials)) = args.as_object_mut().and_then(|args| args.remove("credentials")) {
                     let Some((last, rest)) = credentials.split_last() else { return; };
@@ -1715,6 +1915,7 @@ impl Sesh {
             ("Add SSO session…".into(), Command::NewSession),
             ("Show accounts".into(), Command::Accounts),
             ("Show active credentials".into(), Command::Credentials),
+            ("Show access sets".into(), Command::AccessSets),
             (
                 "Clear all active credentials…".into(),
                 Command::ClearAllCredentials,
@@ -1731,6 +1932,31 @@ impl Sesh {
                 Command::ToggleSidebar,
             ),
         ];
+        if self.screen == Screen::AccessSets {
+            commands.push(("Create access set…".into(), Command::NewAccessSet));
+            if let Some(set) = self.access_sets.selected() {
+                commands.extend([
+                    (
+                        "Rename access set…".into(),
+                        Command::EditAccessSet(set.name.clone()),
+                    ),
+                    (
+                        "Delete access set…".into(),
+                        Command::DeleteAccessSet(set.name.clone()),
+                    ),
+                    (
+                        "Add profile to access set…".into(),
+                        Command::EditAccessProfile(None),
+                    ),
+                ]);
+                if !self.assuming_access_set() {
+                    commands.push((
+                        "Assume access set".into(),
+                        Command::AssumeAccessSet(set.name.clone()),
+                    ));
+                }
+            }
+        }
         commands.extend(self.data.sessions.iter().map(|s| {
             (
                 format!("Switch to {}", s.name),
@@ -1825,7 +2051,7 @@ impl Sesh {
     }
 }
 
-fn suggested_profile_name(account: &Account, role: &str) -> String {
+fn suggested_profile_name(account_name: &str, account_id: &str, role: &str) -> String {
     let normalize = |value: &str| {
         value
             .split(|character: char| !character.is_ascii_alphanumeric())
@@ -1834,9 +2060,9 @@ fn suggested_profile_name(account: &Account, role: &str) -> String {
             .join("-")
             .to_ascii_lowercase()
     };
-    let mut account_name = normalize(&account.name);
+    let mut account_name = normalize(account_name);
     if account_name.is_empty() {
-        account_name.clone_from(&account.account_id);
+        account_name = account_id.into();
     }
     let mut role_name = normalize(role);
     if role_name.is_empty() {
@@ -1954,6 +2180,9 @@ fn poll(state: &mut Sesh, clock: f64, tx: &mut Tx) -> bool {
         state.refresh_due = clock + 30.;
         if !state.busy() && !state.modal() {
             state.request("snapshot", json!({"name": state.data.session}));
+            if state.screen == Screen::AccessSets {
+                state.request("listAccessSets", json!({}));
+            }
         }
     }
     if clock >= state.geometry_due {
@@ -1991,7 +2220,7 @@ fn on_key(state: &mut Sesh, event: &KeyEvent, tx: &mut Tx) -> bool {
     }
     if let Some(action) = platform::shortcut_action(event, tx, &state.appearance.shortcuts) {
         if action == "search" {
-            tx.focus("account-search", true);
+            state.focus_search(tx);
         } else if let Some(command) = platform::command(action) {
             state.dispatch(command, tx);
         }
@@ -2019,10 +2248,11 @@ fn on_key(state: &mut Sesh, event: &KeyEvent, tx: &mut Tx) -> bool {
     if state.modal() {
         return false;
     }
-    if tx.focused().is_none()
-        || tx
-            .focused()
-            .is_some_and(|key| key == "account-list" || key.starts_with("account-"))
+    if matches!(state.screen, Screen::Accounts | Screen::Credentials)
+        && (tx.focused().is_none()
+            || tx
+                .focused()
+                .is_some_and(|key| key == "account-list" || key.starts_with("account-")))
     {
         let count = state.visible().len();
         if count == 0 {
@@ -2573,6 +2803,11 @@ mod tests {
         runtime.frame(1. / 60.);
         assert!(runtime.state.screen == Screen::Settings);
         assert!(!runtime.state.palette);
+        assert_eq!(
+            runtime.presented("settings").expect("Settings screen").1,
+            1.
+        );
+        assert!(runtime.presented("account-list").is_none());
     }
 
     #[test]
