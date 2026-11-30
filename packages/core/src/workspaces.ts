@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { isMissingFile, readJsonFile, replaceJsonFile } from "./filesystem"
+import { isMissingFile, listJsonFiles, readJsonFile, replaceJsonFile } from "./filesystem"
 import type { createProfileGroups } from "./profile-groups"
 import { readProfileBindings, validateUniqueProfileAccounts, type createProfileSets, type ProfileEnvironmentOptions } from "./profile-sets"
 import type { ProfileBinding, ProfileGroup, SSOSession, WorkspaceBinding, WorkspaceDescription, WorkspaceOrganization, WorkspaceProfile } from "./types"
@@ -16,6 +16,8 @@ type WorkspaceDeclaration =
 
 type WorkspaceDefinition = Pick<WorkspaceDescription, "name" | "profiles" | "organizations">
   & ({ accessSet: ProfileGroup; definition?: never } | { accessSet?: never; definition: WorkspaceDeclaration })
+
+type WorkspaceSource = Pick<WorkspaceBinding, "root" | "source">
 
 function changeWorkspace<T>(operation: () => Promise<T>): Promise<T> {
   const result = workspaceChanges.then(operation)
@@ -151,8 +153,17 @@ export function createWorkspaces(
   sessions: { exists(name: string): Promise<boolean>; list(): Promise<SSOSession[]> },
   preferredRegion: (sessionName: string, accountId: string) => Promise<string | undefined>,
 ) {
+  const knownDirectory = path.join(directory, "known")
+
   function recordFile(kind: string, identifier: string): string {
     return path.join(directory, kind, `${digest(identifier)}.json`)
+  }
+
+  async function rememberRoot(root: string): Promise<void> {
+    const file = recordFile("known", root)
+    if (await readJsonFile<unknown>(file).catch(() => undefined) === root) return
+    // Discovery and binding changes still work if the local index is unwritable.
+    await replaceJsonFile(file, root).catch(() => {})
   }
 
   async function readRecord(file: string): Promise<string | undefined> {
@@ -169,7 +180,7 @@ export function createWorkspaces(
     throw new Error(`Invalid workspace record: ${JSON.stringify(file)}`)
   }
 
-  async function findSource(directory: string): Promise<Pick<WorkspaceBinding, "root" | "source"> | undefined> {
+  async function findSource(directory: string): Promise<WorkspaceSource | undefined> {
     let root = await canonicalDirectory(directory)
     const ancestors: string[] = []
     while (true) {
@@ -224,6 +235,11 @@ export function createWorkspaces(
     }
   }
 
+  async function describeSource({ root, source }: WorkspaceSource): Promise<WorkspaceDescription> {
+    const { name, profiles, organizations } = await loadDefinition(root, source)
+    return { root, name, kind: source.kind, profiles, organizations }
+  }
+
   async function sharedTargets(file: string, definition: WorkspaceDeclaration) {
     try {
       const organizations = new Map<string, string>()
@@ -275,8 +291,8 @@ export function createWorkspaces(
     }
   }
 
-  async function resolveSource(root: string, source: WorkspaceBinding["source"]) {
-    const { name, accessSet, definition } = await loadDefinition(root, source)
+  async function resolveSource(root: string, source: WorkspaceBinding["source"], workspace: WorkspaceDefinition) {
+    const { name, accessSet, definition } = workspace
     const targets = definition
       ? await sharedTargets(path.join(root, declaration), definition)
       : await resolveTargets(accessSet.profiles)
@@ -293,7 +309,9 @@ export function createWorkspaces(
     const selected = await findSource(directory)
     if (!selected) return undefined
     const { root, source } = selected
-    const { name, targets, fingerprint, trustFile } = await resolveSource(root, source)
+    const definition = await loadDefinition(root, source)
+    await rememberRoot(root)
+    const { name, targets, fingerprint, trustFile } = await resolveSource(root, source, definition)
     const approved = await readRecord(trustFile)
     const trust = approved === fingerprint ? "trusted" : approved === undefined ? "untrusted" : "changed"
     const binding: WorkspaceBinding = { root, revision: fingerprint, source, targets, trust }
@@ -341,9 +359,11 @@ export function createWorkspaces(
     bind(directory: string, name: string): Promise<void> {
       return changeWorkspace(async () => {
         const root = await canonicalDirectory(directory)
-        const { fingerprint, trustFile } = await resolveSource(root, { kind: "personal", group: name })
+        const source = { kind: "personal", group: name } satisfies WorkspaceBinding["source"]
+        const { fingerprint, trustFile } = await resolveSource(root, source, await loadDefinition(root, source))
         await replaceJsonFile(recordFile("personal", root), name)
         await replaceJsonFile(trustFile, fingerprint)
+        await rememberRoot(root)
       })
     },
 
@@ -380,6 +400,7 @@ export function createWorkspaces(
         } finally {
           await fs.rm(temporary, { force: true })
         }
+        await rememberRoot(root)
       })
     },
 
@@ -387,9 +408,26 @@ export function createWorkspaces(
     async describe(directory: string): Promise<WorkspaceDescription | undefined> {
       const selected = await findSource(directory)
       if (!selected) return undefined
-      const { root, source } = selected
-      const { name, profiles, organizations } = await loadDefinition(root, source)
-      return { root, name, kind: source.kind, profiles, organizations }
+      const description = await describeSource(selected)
+      await rememberRoot(description.root)
+      return description
+    },
+
+    /** List previously encountered workspace roots with their current descriptions. */
+    async list(): Promise<WorkspaceDescription[]> {
+      const files = await ifPresent(listJsonFiles(knownDirectory)) ?? []
+      const descriptions: WorkspaceDescription[] = []
+      for (const file of files) {
+        try {
+          const root = await readJsonFile<unknown>(path.join(knownDirectory, file))
+          if (typeof root !== "string" || !path.isAbsolute(root) || file !== `${digest(root)}.json`) continue
+          const selected = await findSource(root)
+          if (selected?.root === root) descriptions.push(await describeSource(selected))
+        } catch {
+          // A stale or unreadable entry should not hide any other workspace.
+        }
+      }
+      return descriptions.sort((left, right) => left.root.localeCompare(right.root))
     },
 
     /** Remove the personal binding at this exact directory. */

@@ -145,15 +145,22 @@ nearest shared declaration wins.
 | `unbind(folder): Promise<void>` | Remove the personal binding at this exact folder. A shared or inherited binding may become effective. |
 | `share(folder, setName): Promise<void>` | Write or replace this exact folder’s `.sesh/workspace.json` with a portable snapshot of an existing access set. Removes a personal override at the same folder. It rejects unrelated content and symlinks at the declaration path and does not approve the shared snapshot. To edit the snapshot from an access set, edit the set and share it again. |
 | `describe(folder): Promise<WorkspaceDescription \| undefined>` | Return `{ root, name, kind, profiles, organizations }` for discovery without requiring a local SSO session or mapping. Each profile has `{ alias, accountId, roleName, org, region? }`; `kind` is `"personal"` or `"shared"`. For personal bindings, `org` is the local session name. `organizations` is empty for personal and legacy shared bindings. |
+| `list(): Promise<WorkspaceDescription[]>` | Return current descriptions for known workspace roots on this host, sorted by root. Omit missing folders, roots that no longer have an effective binding of their own, and invalid or unreadable entries. No local SSO session, mapping, or approval is required. |
 | `inspect(folder): Promise<WorkspaceBinding \| undefined>` | Return `{ root, revision, source, targets, trust }` with resolved local sessions and regions. `trust` is `"untrusted"`, `"changed"`, or `"trusted"`. Resolution errors, including missing or ambiguous mappings and invalid definitions, are reported as rejections. |
 | `mapOrganization(org, sessionName): Promise<void>` | Record an explicit mapping to an existing local SSO session. When a portable identity is present, resolution requires that the mapped session match it. |
 | `trust(folder, revision?): Promise<WorkspaceBinding>` | Approve the resolved workspace and return it with `trust: "trusted"`. Pass the revision from `inspect` to reject a stale review. |
 | `withEnvironment(folder, { credentialCommand, env? }, run): Promise<T>` | Run `run(env)` with only the approved, pinned profiles in an isolated AWS environment, using the same credential helper contract as `profileSets.withEnvironment`. Rejects unapproved or changed grants. |
 | `createWorkflow(awsesh).assumeWorkspace(folder): Promise<ActiveCredential[]>` | Explicitly assume an approved workspace and persist its named profiles. Uses the same all-member credential write and selection tracking as `assumeAccessSet`; `whoami` reports the set name and the default profile is left alone. Rejects unapproved or changed grants. |
 
-`describe` and `inspect` return `undefined` when no binding exists. Discovery,
-inspection, sharing and approval do not authenticate, request credentials, or
-modify AWS credential files.
+`describe` and `inspect` return `undefined` when no binding exists. Listing,
+discovery, inspection, sharing and approval do not authenticate, request
+credentials, or modify AWS credential files.
+
+The host-local index records canonical binding roots when a personal binding or
+shared declaration is created, or when workspace lookup (for example, in the
+CLI or TUI) encounters a valid definition. Looking up a subfolder records the
+binding’s root. Existing bindings are enrolled as they are encountered; listing
+does not scan for unopened repositories or backfill old personal bindings.
 
 Sharing writes a version 2 declaration with the set `name`, `organizations`
 (portable IDs mapped to `{ startUrl, ssoRegion }`), and `profiles` (full account
