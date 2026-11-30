@@ -1,6 +1,5 @@
 import path from "node:path"
 import { createInterface } from "node:readline"
-import { runAccessSetCommand } from "./access-set-shell"
 import { configureAppearance, prepareThemeDirectory } from "./appearance"
 import { configDir, dataDir, dispatchWorkflow } from "./workflow"
 import { isWslAvailable, WslWorkspace } from "./wsl"
@@ -32,13 +31,9 @@ async function dispatch(request: unknown, id?: number) {
       }
       return { enabled: values.enabled, snapshot }
     }
-    default: {
-      const wsl = await workspace.enabled()
-      const result = wsl
-        ? await workspace.request(request.operation, values, id)
-        : await dispatchWorkflow(request.operation, values)
-      return request.operation === "prepareAccessSetShell" ? { wsl } : result
-    }
+    default: return await workspace.enabled()
+      ? workspace.request(request.operation, values, id)
+      : dispatchWorkflow(request.operation, values)
   }
 }
 
@@ -74,17 +69,4 @@ async function serve() {
   }
 }
 
-const [operation, argument, ...extra] = process.argv.slice(2)
-if (operation === undefined) {
-  await serve()
-} else {
-  try {
-    if ((operation !== "access-set-shell" && operation !== "access-set-credentials") || !argument || extra.length) {
-      throw new Error("Invalid SDK helper command")
-    }
-    await runAccessSetCommand(operation, argument)
-  } catch (error) {
-    console.error(error instanceof Error ? error.message : "SDK operation failed")
-    process.exitCode = 1
-  }
-}
+await serve()

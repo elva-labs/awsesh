@@ -16,6 +16,14 @@ pub struct AccessProfile {
     pub session_name: String,
     pub account_id: String,
     pub role_name: String,
+    #[serde(skip_serializing)]
+    pub account_name: Option<String>,
+}
+
+impl AccessProfile {
+    pub fn account_name(&self) -> &str {
+        self.account_name.as_deref().unwrap_or(&self.account_id)
+    }
 }
 
 #[derive(Clone, Deserialize)]
@@ -112,14 +120,14 @@ fn read_replies(
     refresh(RefreshEvent::Disconnected);
 }
 
-pub fn bundled_helper(name: &str) -> Result<PathBuf> {
+fn bundled_helper(name: &str) -> Result<PathBuf> {
     Ok(std::env::current_exe()?
         .parent()
         .context("Missing application directory")?
         .join(name))
 }
 
-pub fn helper_command() -> Result<Command> {
+fn helper_command() -> Result<Command> {
     let bundled = bundled_helper(if cfg!(target_os = "windows") {
         "awsesh-sdk.exe"
     } else {

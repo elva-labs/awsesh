@@ -1,4 +1,7 @@
-use crate::{Account, Sesh, Tx, sdk::AccessSet};
+use crate::{
+    Account, Form, Sesh, Tx,
+    sdk::{AccessProfile, AccessSet},
+};
 use rune::TextEdit;
 use rune_kit::ComboboxState;
 use serde_json::{Value, json};
@@ -8,6 +11,7 @@ pub struct AccessSets {
     pub sets: Option<Vec<AccessSet>>,
     pub selected: Option<String>,
     pub search: TextEdit,
+    pub profile_search: TextEdit,
     pub member: MemberEditor,
     pub load_error: Option<String>,
 }
@@ -32,6 +36,26 @@ impl AccessSets {
             .iter()
             .flatten()
             .filter(move |set| query.split_whitespace().all(|part| set.name.contains(part)))
+    }
+
+    pub fn visible_profiles<'a>(
+        &'a self,
+        set: &'a AccessSet,
+    ) -> impl Iterator<Item = &'a AccessProfile> {
+        let query = self.profile_search.text.to_lowercase();
+        set.profiles.iter().filter(move |profile| {
+            if query.trim().is_empty() {
+                return true;
+            }
+            let fields = [
+                profile.account_name().to_lowercase(),
+                profile.alias.to_lowercase(),
+                profile.role_name.to_lowercase(),
+            ];
+            query.split_whitespace().all(|part| {
+                profile.account_id.contains(part) || fields.iter().any(|field| field.contains(part))
+            })
+        })
     }
 }
 
@@ -66,7 +90,28 @@ fn original(set: &AccessSet) -> Value {
     json!({"name": set.name, "originalName": set.name, "originalProfiles": set.profiles})
 }
 
+impl Form {
+    pub fn access_account_in_use(&self, account_id: &str) -> bool {
+        let Some(replaced_alias) = self.args.get("replaceAlias") else {
+            return false;
+        };
+        self.args["profiles"].as_array().is_some_and(|profiles| {
+            profiles.iter().any(|profile| {
+                profile["alias"] != *replaced_alias
+                    && profile["accountId"].as_str() == Some(account_id)
+            })
+        })
+    }
+}
+
 impl Sesh {
+    pub fn assuming_access_set(&self) -> bool {
+        self.active
+            .iter()
+            .chain(&self.requests)
+            .any(|request| request.operation == "assumeAccessSet")
+    }
+
     pub fn edit_access_set(&mut self, tx: &mut Tx) {
         let Some(set) = self.access_sets.selected() else {
             return;

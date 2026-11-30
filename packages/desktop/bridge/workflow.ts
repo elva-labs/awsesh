@@ -1,11 +1,11 @@
 import { homedir } from "node:os"
 import path from "node:path"
-import { createAwsesh, createWorkflow, type ProfileBinding } from "@awsesh/core"
+import { createAwsesh, createWorkflow, type ProfileBinding, type ProfileGroup } from "@awsesh/core"
 
 export const configDir = path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), ".config"), "awsesh")
 export const dataDir = path.join(process.env.XDG_DATA_HOME || path.join(homedir(), ".local", "share"), "awsesh")
 
-export const awsesh = createAwsesh({
+const awsesh = createAwsesh({
   configDir,
   dataDir,
   awsDir: path.join(homedir(), ".aws"),
@@ -32,6 +32,29 @@ function profiles(value: unknown): ProfileBinding[] {
       roleName: string("roleName" in item ? item.roleName : undefined),
     }
   })
+}
+
+async function withAccountNames(sets: ProfileGroup[]) {
+  const sessions = new Set(sets.flatMap((set) => set.profiles.map((profile) => profile.sessionName)))
+  const accountNames = new Map(await Promise.all([...sessions].map(async (sessionName) => {
+    const cache = await awsesh.accounts.get(sessionName)
+    const names = new Map<string, string>()
+    if (Array.isArray(cache?.accounts)) {
+      for (const account of cache.accounts) {
+        if (typeof account?.accountId === "string" && typeof account.name === "string" && account.name) {
+          names.set(account.accountId, account.name)
+        }
+      }
+    }
+    return [sessionName, names] satisfies [string, Map<string, string>]
+  })))
+  return sets.map((set) => ({
+    ...set,
+    profiles: set.profiles.map((profile) => ({
+      ...profile,
+      accountName: accountNames.get(profile.sessionName)?.get(profile.accountId),
+    })),
+  }))
 }
 
 async function updateAccessSet(name: string, args: Record<string, unknown>, remove: boolean) {
@@ -63,7 +86,8 @@ async function updateAccessSet(name: string, args: Record<string, unknown>, remo
       throw error
     }
   }
-  return { name, profiles: members }
+  const [set] = await withAccountNames([{ name, profiles: members }])
+  return set
 }
 
 export async function dispatchWorkflow(operation: string, args: Record<string, unknown>) {
@@ -72,12 +96,13 @@ export async function dispatchWorkflow(operation: string, args: Record<string, u
   const role = optional(args.role)
   switch (operation) {
     case "snapshot": return workflow.snapshot(name)
-    case "listAccessSets": return awsesh.profileGroups.list()
+    case "listAccessSets": return withAccountNames(await awsesh.profileGroups.list())
     case "saveAccessSet": return updateAccessSet(string(name), args, false)
     case "removeAccessSet": return updateAccessSet(string(name), args, true)
-    case "prepareAccessSetShell": {
-      await resolveAccessSet(string(name))
-      return null
+    case "assumeAccessSet": {
+      const sessionName = optional(args.sessionName)
+      await workflow.assumeAccessSet(string(name))
+      return workflow.snapshot(sessionName)
     }
     case "accessSetAccounts": {
       const sessionName = string(name)
@@ -113,11 +138,4 @@ export async function dispatchWorkflow(operation: string, args: Record<string, u
     case "signOut": return workflow.signOut(string(name))
     default: throw new Error("Unknown SDK operation")
   }
-}
-
-export async function resolveAccessSet(name: string) {
-  const set = await awsesh.profileGroups.get(name)
-  if (!set) throw new Error(`Access set not found: ${name}`)
-  await awsesh.profileSets.resolve(set.profiles)
-  return set
 }

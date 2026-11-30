@@ -39,7 +39,7 @@ enum Command {
     DeleteAccessSet,
     EditAccessProfile(Option<String>),
     RemoveAccessProfile(String),
-    OpenAccessSetShell,
+    AssumeAccessSet,
     Settings,
     Refresh,
     LoadRoles,
@@ -524,11 +524,11 @@ impl Sesh {
             self.error = false;
             self.message = match request.operation {
                 "assumeRole" => "Setting credentials…",
+                "assumeAccessSet" => "Assuming access set…",
                 "selectSession" => "Loading accounts…",
                 "loadRoles" => "Loading roles…",
                 "accessSetAccounts" => "Loading AWS accounts…",
                 "accessSetRoles" => "Loading IAM roles…",
-                "prepareAccessSetShell" => "Opening scoped shell…",
                 _ => "Saving…",
             }
             .into();
@@ -610,6 +610,7 @@ impl Sesh {
                     self.access_sets.load_error = None;
                     if self.access_sets.selected().is_none() {
                         self.access_sets.selected = None;
+                        self.access_sets.profile_search.clear();
                     }
                 }
                 Err(error) => {
@@ -621,6 +622,9 @@ impl Sesh {
                     let previous = request.args["originalName"].as_str();
                     if previous != Some(set.name.as_str()) {
                         self.access_sets.search.clear();
+                    }
+                    if previous.is_none() {
+                        self.access_sets.profile_search.clear();
                     }
                     self.access_sets.selected = Some(set.name.clone());
                     let sets = self.access_sets.sets.get_or_insert_with(Vec::new);
@@ -644,6 +648,7 @@ impl Sesh {
                 }
                 if self.access_sets.selected.as_deref() == name {
                     self.access_sets.selected = None;
+                    self.access_sets.profile_search.clear();
                 }
                 self.message = "Access set deleted".into();
             }
@@ -658,7 +663,15 @@ impl Sesh {
                     }
                 }
             }
-            "prepareAccessSetShell" => self.message = "Opened scoped shell".into(),
+            "assumeAccessSet" => {
+                self.apply_snapshot(value, &request, tx);
+                if !self.error {
+                    self.message = "Access set credentials set".into();
+                    if self.screen == Screen::AccessSets {
+                        self.request("listAccessSets", json!({}));
+                    }
+                }
+            }
             "getAppearance" | "setAppearance" => {
                 match serde_json::from_value::<theme::Appearance>(value) {
                     Ok(mut appearance) => {
@@ -1628,6 +1641,10 @@ impl Sesh {
                 self.focus_search(tx);
             }
             Command::SelectAccessSet(name) => {
+                if self.access_sets.selected.as_ref() != Some(&name) {
+                    self.access_sets.profile_search.clear();
+                    tx.scroll_to_instant("access-profile-scroll", 0., 0.);
+                }
                 self.access_sets.selected = Some(name);
                 self.error = false;
                 self.message.clear();
@@ -1644,9 +1661,9 @@ impl Sesh {
             Command::DeleteAccessSet => self.delete_access_set(tx),
             Command::EditAccessProfile(alias) => self.edit_access_profile(false, alias, tx),
             Command::RemoveAccessProfile(alias) => self.remove_access_profile(&alias, tx),
-            Command::OpenAccessSetShell => {
-                if let Some(set) = self.access_sets.selected() {
-                    self.request("prepareAccessSetShell", json!({"name": set.name}));
+            Command::AssumeAccessSet => {
+                if !self.assuming_access_set() && let Some(set) = self.access_sets.selected() {
+                    self.request("assumeAccessSet", json!({"name": set.name, "sessionName": name}));
                 }
             }
             Command::Refresh => {
@@ -1746,6 +1763,12 @@ impl Sesh {
                         else if matches!(key.as_str(), "name" | "sessionName") { edit.text.to_owned() } else { edit.text.trim().to_owned() });
                 }
                 if operation == "saveAccessSet" {
+                    let account_id = form.field("accountId").trim();
+                    if form.access_account_in_use(account_id) {
+                        self.error = true;
+                        self.message = format!("AWS account {account_id} already has a profile in this access set.");
+                        return;
+                    }
                     args = access_sets::submission(args);
                 }
                 if let Some(Value::Array(credentials)) = args.as_object_mut().and_then(|args| args.remove("credentials")) {
@@ -1914,8 +1937,10 @@ impl Sesh {
                         "Add profile to access set…".into(),
                         Command::EditAccessProfile(None),
                     ),
-                    ("Open scoped shell".into(), Command::OpenAccessSetShell),
                 ]);
+                if !self.assuming_access_set() {
+                    commands.push(("Assume access set".into(), Command::AssumeAccessSet));
+                }
             }
         }
         commands.extend(self.data.sessions.iter().map(|s| {
@@ -2066,17 +2091,7 @@ fn setup(state: &mut Sesh, waker: Waker) {
                     sdk.revalidate_accounts(request.id, request.args.clone())?;
                     Ok(Value::Null)
                 } else {
-                    let value = sdk.request(request.operation, request.args.clone())?;
-                    if request.operation == "prepareAccessSetShell" {
-                        let name = request.args["name"]
-                            .as_str()
-                            .ok_or_else(|| anyhow::anyhow!("Missing access set name"))?;
-                        let wsl = value["wsl"]
-                            .as_bool()
-                            .ok_or_else(|| anyhow::anyhow!("Missing shell workspace"))?;
-                        platform::open_access_set_shell(name, wsl)?;
-                    }
-                    Ok(value)
+                    sdk.request(request.operation, request.args.clone())
                 }
             })();
             let message = if request.operation == "revalidateAccounts" {

@@ -1468,10 +1468,10 @@ fn access_set_workspace(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
         .min_h(0.)
         .child(left)
         .child(el().w(1.).h_full().fill(c.border))
-        .child(access_set_details(s, c))
+        .child(access_set_details(s, k, c))
 }
 
-fn access_set_details(s: &Sesh, c: &crate::theme::Colors) -> El {
+fn access_set_details(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
     let pane = col()
         .key("access-set-details")
         .grow(1.)
@@ -1485,9 +1485,9 @@ fn access_set_details(s: &Sesh, c: &crate::theme::Colors) -> El {
         .label("Access set details");
     let Some(set) = s.access_sets.selected() else {
         let description = if s.access_sets.sets.as_ref().is_some_and(Vec::is_empty) {
-            "Create an access set to group AWS profiles and open a scoped shell."
+            "Create an access set to keep related AWS profiles together."
         } else {
-            "Select an access set to see its profiles and open a scoped shell. Each AWS command chooses its own profile."
+            "Select an access set to see its profiles and assume them together."
         };
         return pane.child(
             col()
@@ -1495,8 +1495,8 @@ fn access_set_details(s: &Sesh, c: &crate::theme::Colors) -> El {
                 .min_h(0.)
                 .center()
                 .gap(10.)
-                .child(icon(&TERMINAL, 28.).color(c.muted))
-                .child(text("Scoped AWS profiles").font(TITLE).color(c.text))
+                .child(icon(&FOLDER, 28.).color(c.muted))
+                .child(text("AWS access sets").font(TITLE).color(c.text))
                 .child(
                     text(description)
                         .max_w(300.)
@@ -1507,13 +1507,63 @@ fn access_set_details(s: &Sesh, c: &crate::theme::Colors) -> El {
                 ),
         );
     };
-    let can_remove = set.profiles.len() > 1;
+    let count = set.profiles.len();
+    let profile_count = if count == 1 {
+        "1 profile".to_owned()
+    } else {
+        format!("{count} profiles")
+    };
+    let can_remove = count > 1;
+    let assuming = s.assuming_access_set();
+    let assume_label = if assuming {
+        "Assuming…"
+    } else {
+        "Assume set"
+    };
+    let assume = disabled_button(
+        "assume-access-set",
+        assume_label,
+        Command::AssumeAccessSet,
+        assuming,
+        c,
+    )
+    .w(108.)
+    .fill(c.selection);
+    let search = TextInput::new(&s.access_sets.profile_search)
+        .width(None)
+        .text_style(BODY)
+        .height(CONTROL_HEIGHT)
+        .placeholder("Search accounts, aliases, IDs or roles")
+        .label("Search access set profiles")
+        .leading_icon(&SEARCH)
+        .on_edit(|s: &mut Sesh| &mut s.access_sets.profile_search)
+        .on_change(|_: &mut Sesh, tx| tx.scroll_to_instant("access-profile-scroll", 0., 0.))
+        .build(k)
+        .key("access-profile-search");
+    let mut visible = s.access_sets.visible_profiles(set).peekable();
+    let no_matches = visible.peek().is_none();
     let mut profiles = col()
+        .key("access-profile-scroll")
+        .grow(1.)
+        .min_h(0.)
         .gap(4.)
         .w_full()
+        .pb(16.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
         .role("list")
         .label("Access set profiles");
-    for profile in &set.profiles {
+    for profile in visible {
+        let account_name = profile.account_name();
+        let context = if account_name == profile.account_id {
+            format!("{} · {}", profile.role_name, profile.session_name)
+        } else {
+            format!(
+                "{} · {} · {}",
+                profile.account_id, profile.role_name, profile.session_name
+            )
+        };
         profiles = profiles.child(
             row()
                 .key(format!("access-profile-{}", profile.alias))
@@ -1524,19 +1574,15 @@ fn access_set_details(s: &Sesh, c: &crate::theme::Colors) -> El {
                 .center_y()
                 .radius(6.)
                 .fill(c.element)
+                .child(icon(&BUILDING, 17.).color(c.muted))
                 .child(
                     col()
                         .grow(1.)
                         .min_w(0.)
-                        .gap(4.)
-                        .child(text(&profile.alias).font(LABEL).color(c.text).wrap())
-                        .child(
-                            text(format!("{} · {}", profile.session_name, profile.account_id))
-                                .font(SMALL)
-                                .color(c.muted)
-                                .wrap(),
-                        )
-                        .child(text(&profile.role_name).font(SMALL).color(c.muted).wrap()),
+                        .gap(3.)
+                        .child(text(account_name).font(LABEL).color(c.text).wrap())
+                        .child(text(&profile.alias).font(BODY).color(c.muted).wrap())
+                        .child(text(context).font(SMALL).color(c.muted).wrap()),
                 )
                 .child(
                     button(
@@ -1558,31 +1604,55 @@ fn access_set_details(s: &Sesh, c: &crate::theme::Colors) -> El {
                 })),
         );
     }
+    let profiles = profiles
+        .children(no_matches.then(|| {
+            col()
+                .gap(6.)
+                .padding(12.)
+                .role("status")
+                .child(label("No matching profiles", c.text))
+                .child(small("Try a different search.", c.muted))
+        }))
+        .children((!no_matches && !can_remove).then(|| {
+            text("Add another profile before removing this one, or delete the set.")
+                .font(SMALL)
+                .color(c.muted)
+                .wrap()
+        }));
     pane.child(
-        col().grow(1.).min_h(0.).gap(14.).pb(16.)
-            .scroll(ScrollSpec { stick_bottom: false })
+        col()
+            .gap(3.)
             .child(text(&set.name).font(TITLE).color(c.text).wrap())
-            .child(
-                row().gap(6.)
-                    .child(button("rename-access-set", "Rename", Command::EditAccessSet, c).label("Rename access set"))
-                    .child(button("delete-access-set", "Delete", Command::DeleteAccessSet, c).label("Delete access set")),
-            )
-            .child(
-                col().gap(8.).padding(12.).radius(6.).border(1., c.border)
-                    .child(label("Scoped shell", c.text))
-                    .child(text("Use --profile with any alias below. Your default AWS credentials stay unchanged.").font(SMALL).color(c.muted).wrap())
-                    .child(
-                        row().child(button_with_icon("open-access-set-shell", "Open shell", Command::OpenAccessSetShell, Some(&TERMINAL), c).fill(c.selection)),
-                    ),
-            )
-            .child(
-                row().center_y().gap(8.)
-                    .child(text("Profiles").font(LABEL).color(c.text).grow(1.))
-                    .child(button_with_icon("add-access-profile", "Add profile", Command::EditAccessProfile(None), Some(&PLUS), c)),
-            )
-            .child(profiles)
-            .children((!can_remove).then(|| text("Add another profile before removing this one, or delete the set.").font(SMALL).color(c.muted).wrap())),
+            .child(small(profile_count, c.muted)),
     )
+    .child(
+        row()
+            .gap(6.)
+            .child(assume)
+            .child(
+                button("rename-access-set", "Rename", Command::EditAccessSet, c)
+                    .label("Rename access set"),
+            )
+            .child(
+                button("delete-access-set", "Delete", Command::DeleteAccessSet, c)
+                    .label("Delete access set"),
+            ),
+    )
+    .child(
+        row()
+            .center_y()
+            .gap(8.)
+            .child(text("Profiles").font(LABEL).color(c.text).grow(1.))
+            .child(button_with_icon(
+                "add-access-profile",
+                "Add profile",
+                Command::EditAccessProfile(None),
+                Some(&PLUS),
+                c,
+            )),
+    )
+    .child(search)
+    .child(profiles)
 }
 
 fn group_picker(
@@ -2423,6 +2493,7 @@ fn access_profile_picker(
             editor
                 .accounts
                 .iter()
+                .filter(|account| !form.access_account_in_use(&account.account_id))
                 .map(|account| {
                     let mut option = ComboboxOption::new(&account.account_id, &account.name);
                     option.detail.clone_from(&account.account_id);
@@ -2454,7 +2525,11 @@ fn access_profile_picker(
         "accountId" => (
             "Choose AWS account",
             "Search accounts by name or ID",
-            "No cached accounts. Sign in to load accounts, or enter the account ID.",
+            if editor.accounts.is_empty() {
+                "No cached accounts. Sign in to load accounts, or enter the account ID."
+            } else {
+                "No matching accounts to add."
+            },
             Some(dropdown_trigger("Browse", None, true, false, k, c).w(105.)),
         ),
         _ => (
