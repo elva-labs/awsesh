@@ -25,10 +25,8 @@ impl TryFrom<String> for TransportColor {
 #[serde(rename_all = "camelCase")]
 pub struct Palette {
     primary: TransportColor,
-    secondary: TransportColor,
     error: TransportColor,
     warning: TransportColor,
-    success: TransportColor,
     info: TransportColor,
     text: TransportColor,
     text_muted: TransportColor,
@@ -93,13 +91,13 @@ pub struct Colors {
     pub muted: Color,
     pub border: Color,
     pub accent: Color,
+    /// Text drawn on an `accent` fill, such as a primary button label.
+    pub accent_text: Color,
     pub selection: Color,
     pub selected_text: Color,
     pub warning: Color,
     pub danger: Color,
-    pub success: Color,
     pub info: Color,
-    pub secondary: Color,
 }
 
 fn color(value: &str) -> Color {
@@ -173,6 +171,7 @@ impl Appearance {
                 muted: readable_text(p.text_muted.0, background),
                 border: p.border_subtle.0.alpha(0.32),
                 accent,
+                accent_text: contrasting_text(accent),
                 selection: composite(background, accent.alpha(0.16)),
                 selected_text: if p.has_selected_list_item_text {
                     p.selected_list_item_text.0
@@ -181,27 +180,28 @@ impl Appearance {
                 },
                 warning: p.warning.0,
                 danger: p.error.0,
-                success: p.success.0,
                 info: p.info.0,
-                secondary: p.secondary.0,
             };
         }
+        // Sesh default: cool grey surfaces with a deep teal accent. `panel` is the window and
+        // sidebar, `background` the account list and inspector, `element` inputs and previews,
+        // `menu` raised controls and dialogs.
+        let accent = color(if dark { "#58bdc4" } else { "#136d77" });
         Colors {
-            background: color(if dark { "#2b2d31" } else { "#f7f7f8" }),
-            panel: color(if dark { "#292b2f" } else { "#ededf0" }),
-            element: color(if dark { "#1e2024" } else { "#ffffff" }),
-            menu: color(if dark { "#25272b" } else { "#ffffff" }),
-            text: color(if dark { "#e6e7eb" } else { "#202127" }),
-            muted: color(if dark { "#a2a6b0" } else { "#656974" }),
-            border: color(if dark { "#626671" } else { "#a0a3ad" }).alpha(0.25),
-            accent: color("#80b4ff"),
-            selection: color(if dark { "#2b4162" } else { "#dce9ff" }),
-            selected_text: color(if dark { "#e6e7eb" } else { "#172d50" }),
-            warning: color("#e9b653"),
-            danger: color("#ef7474"),
-            success: color("#79c698"),
-            info: color("#80b4ff"),
-            secondary: color("#ae91df"),
+            background: color(if dark { "#172020" } else { "#fafcfb" }),
+            panel: color(if dark { "#111716" } else { "#e6ebea" }),
+            element: color(if dark { "#131a19" } else { "#eff3f2" }),
+            menu: color(if dark { "#1f2928" } else { "#ffffff" }),
+            text: color(if dark { "#e1e9e7" } else { "#142120" }),
+            muted: color(if dark { "#95a4a1" } else { "#586765" }),
+            border: color(if dark { "#2a3533" } else { "#d2dad8" }),
+            accent,
+            accent_text: color(if dark { "#072124" } else { "#ffffff" }),
+            selection: color(if dark { "#203637" } else { "#e3eeee" }),
+            selected_text: color(if dark { "#e1e9e7" } else { "#142120" }),
+            warning: color(if dark { "#e2a84b" } else { "#a86a12" }),
+            danger: color(if dark { "#ee7b67" } else { "#bf3b2a" }),
+            info: accent,
         }
     }
 

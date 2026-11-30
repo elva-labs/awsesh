@@ -65,7 +65,9 @@ cargo run -- --scene folded --size 1200x780 --snap folded.png --chrome
 `--preview` and the named snapshot scenes use sample data, do not start the SDK
 helper, and do not save window geometry. Other scenes include `settings`,
 `credentials`, `credentials-selected`, `authenticated`, `session-form`,
-`commands` and `large` (1,000 accounts across ten groups). Headless snapshot and
+`commands`, `large` (1,000 accounts across ten groups), and `overview`,
+`overview-light` and `overview-credentials` (favorites, a group and several live
+credentials, used for the redesign screenshots). Headless snapshot and
 script tooling requires `--features rune/tooling` when building or running.
 `--chrome` checks that app controls clear the native macOS buttons.
 Rune also accepts `--script`, `--video`, `--tree` and `--trace` for deterministic

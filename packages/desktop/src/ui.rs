@@ -13,10 +13,19 @@ const HEADER: f32 = 40.;
 const CONTROL_HEIGHT: f32 = 36.;
 const SELECTED_ACCOUNT_HEIGHT: f32 = 44.;
 const CONTROL_HOVER_STRENGTH: f32 = 0.055;
-const BODY: TextStyle = TextStyle::new(14., 400.);
+const BODY: TextStyle = TextStyle::new(13., 400.);
 const SMALL: TextStyle = TextStyle::new(12., 400.);
-const LABEL: TextStyle = TextStyle::new(14., 600.);
+const LABEL: TextStyle = TextStyle::new(13., 600.);
+const CAPTION: TextStyle = TextStyle::new(12., 600.);
+const PANE_TITLE: TextStyle = TextStyle::new(15., 600.);
 const TITLE: TextStyle = TextStyle::new(20., 600.);
+const MONO: TextStyle = SMALL.mono();
+/// Account and credential rows share these columns so IDs and time left line up.
+const ID_WIDTH: f32 = 100.;
+const LEASE_WIDTH: f32 = 230.;
+const TIME_WIDTH: f32 = 52.;
+/// The longest role session IAM Identity Center issues; time-left bars are measured against it.
+const LEASE_SECONDS: f32 = 12. * 3600.;
 
 struct AccountSection {
     group: Option<String>,
@@ -64,10 +73,15 @@ static STAR_OFF: Icon = Icon {
     view: 24.,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="m10 6 2-4 3.1 6.3 6.9 1-4.5 4.4m1.1 4.7.5 2.6-7.1-3.7-7.1 3.7 1.4-7.9L2 9.3l3.3-.5M3 3l18 18"/></g>"#,
 };
-static TERMINAL: Icon = Icon {
+static KEY: Icon = Icon {
     name: "credentials",
     view: 24.,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7"><rect x="3" y="4" width="18" height="16" rx="2"/><path d="m7 8 3 3-3 3m6 0h4"/></g>"#,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round"><circle cx="8" cy="15" r="4"/><path d="m11 12 8.5-8.5M16.5 6.5 19 9M14 9l2 2"/></g>"#,
+};
+static STAR_FILLED: Icon = Icon {
+    name: "favorite-on",
+    view: 24.,
+    body: r#"<path d="m12 3 2.8 5.7 6.2.9-4.5 4.4 1.1 6.2-5.6-3-5.6 3 1.1-6.2L3 9.6l6.2-.9z" fill="currentColor" stroke="currentColor" stroke-width="1.7" stroke-linejoin="round"/>"#,
 };
 static REFRESH: Icon = Icon {
     name: "refresh",
@@ -89,17 +103,6 @@ static EXTERNAL: Icon = Icon {
     view: 24.,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7"><path d="M13 3h8v8m0-8L11 13M9 5H3v16h16v-6"/></g>"#,
 };
-static SIGNED_OUT: Icon = Icon {
-    name: "signed-out",
-    view: 24.,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="m9 9 6 6m0-6-6 6"/></g>"#,
-};
-
-static CHECK: Icon = Icon {
-    name: "authenticated",
-    view: 24.,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7"><circle cx="12" cy="12" r="9"/><path d="m7 12 3 3 7-7"/></g>"#,
-};
 static REMOVE: Icon = Icon {
     name: "remove",
     view: 24.,
@@ -109,16 +112,6 @@ static CLEAR_ALL: Icon = Icon {
     name: "clear-all",
     view: 24.,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7"><path d="M3 5h18M3 10h11M3 15h7m5 0 6 6m0-6-6 6"/></g>"#,
-};
-static SIGN_IN: Icon = Icon {
-    name: "sign-in",
-    view: 24.,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7"><path d="M14 3h7v18h-7M3 12h13m-5-5 5 5-5 5"/></g>"#,
-};
-static SIGN_OUT: Icon = Icon {
-    name: "sign-out",
-    view: 24.,
-    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7"><path d="M10 3H3v18h7m-1-9h12m-5-5 5 5-5 5"/></g>"#,
 };
 static CLOSE: Icon = Icon {
     name: "clear-selection",
@@ -161,7 +154,7 @@ fn inspector_heading(key: &str, title: &str, c: &crate::theme::Colors) -> El {
         .w_full()
         .center_y()
         .window_drag()
-        .child(copy_value(key, title, TextStyle::new(16., 600.), c).grow(1.))
+        .child(copy_value(key, title, TextStyle::new(18., 600.), c).grow(1.))
 }
 
 fn credential_toolbar(s: &Sesh, c: &crate::theme::Colors) -> El {
@@ -171,16 +164,19 @@ fn credential_toolbar(s: &Sesh, c: &crate::theme::Colors) -> El {
         .min_w(0.)
         .center_y()
         .gap(8.)
-        .child(text("Active credentials").font(LABEL).color(c.text))
+        .child(text("Credentials").font(PANE_TITLE).color(c.text))
+        .child(small(
+            count_label(s.data.credentials.len(), "profile", "profiles"),
+            c.muted,
+        ))
         .child(el().grow(1.))
-        .child(
-            small(s.data.credentials.len().to_string(), c.muted).help("Active credential profiles"),
-        )
 }
 
 fn switch(key: &str, title: &str, checked: bool, command: Command, c: &crate::theme::Colors) -> El {
     row()
         .key(key)
+        .w_full()
+        .min_h(48.)
         .gap(12.)
         .center_y()
         .role("switch")
@@ -189,21 +185,22 @@ fn switch(key: &str, title: &str, checked: bool, command: Command, c: &crate::th
         .focusable(true)
         .focus_ring(2., 2., c.accent)
         .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(command.clone(), tx))
+        .child(label(title, c.text).grow(1.).min_w(0.))
         .child(
             el().size(34., 20.)
                 .radius(10.)
-                .fill(if checked { c.accent } else { c.element })
+                .fill(if checked { c.accent } else { c.border })
                 .border(1., if checked { c.accent } else { c.border })
                 .child(
                     el().key(format!("{key}-knob"))
                         .size(14., 14.)
                         .radius(7.)
-                        .fill(if checked { Color::WHITE } else { c.muted })
+                        .fill(Color::WHITE)
+                        .shadow(1., 2., Color::BLACK.alpha(0.2))
                         .absolute(if checked { 17. } else { 3. }, 3.)
                         .motion(rune::tok::motion::SNAPPY),
                 ),
         )
-        .child(label(title, c.text))
 }
 
 fn external_link(key: &str, title: &str, url: &'static str, c: &crate::theme::Colors) -> El {
@@ -233,6 +230,300 @@ fn small(value: impl Into<String>, color: Color) -> El {
 fn divider(color: Color) -> El {
     el().w_full().h(1.).fill(color)
 }
+fn caption(value: impl Into<String>, c: &crate::theme::Colors) -> El {
+    text(value).font(CAPTION).color(c.muted).truncate()
+}
+fn count_label(count: usize, one: &str, many: &str) -> String {
+    format!("{count} {}", if count == 1 { one } else { many })
+}
+
+/// A signed-in organization gets a filled accent dot, a signed-out one an outline.
+fn status_dot(on: bool, c: &crate::theme::Colors) -> El {
+    let dot = el().size(8., 8.).radius(4.);
+    if on {
+        dot.fill(c.accent)
+    } else {
+        dot.border(1.5, c.muted.alpha(0.7))
+    }
+}
+
+/// How much of a credential's session is left, and the color that state uses.
+struct Lease {
+    left: String,
+    fraction: f32,
+    color: Color,
+    soon: bool,
+}
+
+fn lease(expiration: &str, c: &crate::theme::Colors) -> Lease {
+    let seconds = chrono::DateTime::parse_from_rfc3339(expiration)
+        .map(|expiration| {
+            (expiration.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds()
+        })
+        .unwrap_or(0);
+    Lease {
+        left: remaining(expiration),
+        fraction: (seconds as f32 / LEASE_SECONDS).clamp(0., 1.),
+        color: if seconds <= 0 {
+            c.danger
+        } else if seconds < 3600 {
+            c.warning
+        } else {
+            c.accent
+        },
+        soon: seconds < 3600,
+    }
+}
+
+fn lease_bar(width: Option<f32>, height: f32, lease: &Lease, c: &crate::theme::Colors) -> El {
+    let track = el().h(height).radius(height / 2.).fill(c.border).child(
+        el().w_frac(lease.fraction)
+            .h(height)
+            .radius(height / 2.)
+            .fill(lease.color),
+    );
+    match width {
+        Some(width) => track.w(width),
+        None => track.w_full(),
+    }
+}
+
+fn lease_time(lease: &Lease, c: &crate::theme::Colors) -> El {
+    text(&lease.left)
+        .font(SMALL)
+        .color(if lease.soon { lease.color } else { c.muted })
+        .w(TIME_WIDTH)
+        .align(rune::Align::End)
+}
+
+/// The redacted block that Set credentials writes to `~/.aws/credentials`. It keeps one height
+/// whether or not the profile exists, so the actions below never move.
+fn credential_preview(
+    profile: &str,
+    region: &str,
+    credential: Option<&crate::sdk::Credential>,
+    c: &crate::theme::Colors,
+) -> El {
+    let profile = if profile.trim().is_empty() {
+        "default"
+    } else {
+        profile.trim()
+    };
+    let written = credential.is_some();
+    let lease = credential.map(|credential| lease(&credential.expiration, c));
+    let line = |key: &str, value: &str, present: bool| {
+        row()
+            .h(20.)
+            .center_y()
+            .child(text(format!("{key:<21} = ")).font(MONO).color(c.muted))
+            .child(
+                text(value)
+                    .font(MONO)
+                    .color(if present { c.text } else { c.muted })
+                    .truncate()
+                    .min_w(0.),
+            )
+    };
+    let secret = if written {
+        "••••••••••••"
+    } else {
+        "…"
+    };
+    let (state, state_color) = match &lease {
+        None => ("Not written yet", c.muted),
+        Some(lease) if lease.fraction <= 0. => ("Expired", lease.color),
+        Some(lease) if lease.soon => ("Expires soon", lease.color),
+        Some(lease) => ("Active", lease.color),
+    };
+    let expires = credential.and_then(|credential| {
+        chrono::DateTime::parse_from_rfc3339(&credential.expiration)
+            .ok()
+            .map(|expiration| {
+                expiration
+                    .with_timezone(&chrono::Local)
+                    .format("%H:%M")
+                    .to_string()
+            })
+    });
+    let footer = match (&lease, expires) {
+        (Some(lease), Some(expires)) => row()
+            .center_y()
+            .child(
+                text(if lease.fraction > 0. {
+                    format!("{} left", lease.left)
+                } else {
+                    "Expired".into()
+                })
+                .font(LABEL)
+                .color(if lease.soon { lease.color } else { c.text }),
+            )
+            .child(el().grow(1.))
+            .child(small(
+                if lease.fraction > 0. {
+                    format!("Expires {expires}")
+                } else {
+                    format!("Expired at {expires}")
+                },
+                c.muted,
+            )),
+        _ => row().child(small("Set credentials to write this profile.", c.muted)),
+    };
+    let empty = Lease {
+        left: String::new(),
+        fraction: 0.,
+        color: c.muted,
+        soon: false,
+    };
+    col()
+        .key("credential-preview")
+        .w_full()
+        .radius(9.)
+        .fill(c.element)
+        .border(1., c.border)
+        .child(
+            row()
+                .h(32.)
+                .px(12.)
+                .gap(6.)
+                .center_y()
+                .child(
+                    text("~/.aws/credentials")
+                        .font(MONO)
+                        .color(c.muted)
+                        .grow(1.)
+                        .min_w(0.),
+                )
+                .children(written.then(|| el().size(7., 7.).radius(3.5).fill(state_color)))
+                .child(
+                    text(state)
+                        .font(TextStyle::new(12., 500.))
+                        .color(state_color),
+                ),
+        )
+        .child(el().w_full().h(1.).fill(c.border))
+        .child(
+            col()
+                .px(12.)
+                .pt(9.)
+                .pb(10.)
+                .child(
+                    row().h(20.).center_y().child(
+                        text(format!("[{profile}]"))
+                            .font(TextStyle::new(12., 500.).mono())
+                            .color(c.text)
+                            .truncate(),
+                    ),
+                )
+                .child(line("aws_access_key_id", secret, written))
+                .child(line("aws_secret_access_key", secret, written))
+                .child(line("aws_session_token", secret, written))
+                .child(if region.trim().is_empty() {
+                    line("region", "not set", false)
+                } else {
+                    line("region", region.trim(), true)
+                }),
+        )
+        .child(
+            col()
+                .px(12.)
+                .pb(12.)
+                .gap(8.)
+                .child(lease_bar(None, 4., lease.as_ref().unwrap_or(&empty), c))
+                .child(footer.h(18.)),
+        )
+}
+
+fn profile_hint(profile: &str, c: &crate::theme::Colors) -> El {
+    let profile = profile.trim();
+    text(if profile.is_empty() || profile == "default" {
+        "AWS CLI and SDK commands use the default profile when no other profile is set.".to_owned()
+    } else {
+        format!("Use it with --profile {profile} or AWS_PROFILE={profile}.")
+    })
+    .font(SMALL)
+    .color(c.muted)
+    .wrap()
+}
+
+fn primary_button(
+    key: &str,
+    title: &str,
+    command: Command,
+    disabled: bool,
+    c: &crate::theme::Colors,
+) -> El {
+    let control = row()
+        .key(key)
+        .h(CONTROL_HEIGHT)
+        .px(14.)
+        .gap(8.)
+        .center()
+        .radius(7.)
+        .fill(c.accent)
+        .hover(Color::BLACK.alpha(0.08))
+        .press(Color::BLACK.alpha(0.14))
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .focus_ring(2., 1., c.accent)
+        .child(text(title).font(LABEL).color(c.accent_text).truncate())
+        .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(command.clone(), tx));
+    if disabled {
+        control.disabled(true).inert().opacity(0.4)
+    } else {
+        control
+    }
+}
+
+fn segment(
+    key: &str,
+    title: &str,
+    selected: bool,
+    command: Command,
+    c: &crate::theme::Colors,
+) -> El {
+    row()
+        .key(key)
+        .h(28.)
+        .px(12.)
+        .center()
+        .radius(6.)
+        .fill(if selected { c.menu } else { Color::TRANSPARENT })
+        .border(
+            1.,
+            if selected {
+                c.border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
+        .hover(c.text.alpha(0.05))
+        .role("radio")
+        .label(title)
+        .checked(selected)
+        .focusable(true)
+        .focus_ring(2., 1., c.accent)
+        .child(label(title, if selected { c.text } else { c.muted }))
+        .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(command.clone(), tx))
+}
+
+fn setting_row(title: &str, detail: Option<String>, control: El, c: &crate::theme::Colors) -> El {
+    row()
+        .w_full()
+        .min_h(52.)
+        .py(8.)
+        .gap(24.)
+        .center_y()
+        .child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(2.)
+                .child(label(title, c.text))
+                .children(detail.map(|detail| text(detail).font(SMALL).color(c.muted).wrap())),
+        )
+        .child(control)
+}
 
 fn button(
     key: impl Into<String>,
@@ -257,8 +548,9 @@ fn button_with_icon(
         .px(12.)
         .gap(8.)
         .center()
-        .radius(6.)
-        .fill(c.element)
+        .radius(7.)
+        .fill(c.menu)
+        .border(1., c.border)
         .hover(Color::BLACK.alpha(CONTROL_HOVER_STRENGTH))
         .press(Color::BLACK.alpha(0.08))
         .role("button")
@@ -306,7 +598,7 @@ fn dropdown_trigger(
         .px(12.)
         .gap(8.)
         .center_y()
-        .radius(6.)
+        .radius(7.)
         .fill(c.element)
         .border(1., c.border)
         .children(leading.map(|glyph| icon(glyph, 16.).color(c.muted)))
@@ -319,7 +611,7 @@ fn dropdown_trigger(
 }
 
 fn list_row_metrics(compact: bool) -> (f32, f32) {
-    if compact { (48., 3.) } else { (74., 6.) }
+    if compact { (28., 2.) } else { (36., 2.) }
 }
 
 fn disabled_button(
@@ -330,6 +622,40 @@ fn disabled_button(
     c: &crate::theme::Colors,
 ) -> El {
     let control = button(key, title, command, c).w_full();
+    if disabled {
+        control.disabled(true).inert().opacity(0.4)
+    } else {
+        control
+    }
+}
+
+fn danger_button(
+    key: &str,
+    title: &str,
+    command: Command,
+    glyph: &'static Icon,
+    disabled: bool,
+    c: &crate::theme::Colors,
+) -> El {
+    let control = row()
+        .key(key)
+        .w_full()
+        .h(CONTROL_HEIGHT)
+        .px(12.)
+        .gap(8.)
+        .center()
+        .radius(7.)
+        .fill(c.menu)
+        .border(1., c.border)
+        .hover(c.danger.alpha(0.08))
+        .press(c.danger.alpha(0.14))
+        .role("button")
+        .label(title)
+        .focusable(true)
+        .focus_ring(2., 1., c.accent)
+        .child(icon(glyph, 15.).color(c.danger))
+        .child(label(title, c.danger))
+        .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(command.clone(), tx));
     if disabled {
         control.disabled(true).inert().opacity(0.4)
     } else {
@@ -427,35 +753,63 @@ fn toolbar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
     let mut status = row()
         .key("organization-toolbar")
         .center_y()
-        .gap(12.)
+        .gap(10.)
         .grow(1.)
         .min_w(0.);
     if s.screen == Screen::Accounts {
         status = status.child(
-            label(s.data.session.as_deref().unwrap_or("Sesh"), c.text)
-                .grow(1.)
+            text(s.data.session.as_deref().unwrap_or("Sesh"))
+                .font(PANE_TITLE)
+                .color(c.text)
+                .truncate()
                 .min_w(0.),
         );
-        if s.data.session.is_some() {
-            status = status.child(icon_button(
-                "toolbar-login",
-                if s.authenticated() {
-                    "Sign out"
-                } else {
-                    "Sign in"
-                },
-                if s.authenticated() {
-                    &SIGN_OUT
-                } else {
-                    &SIGN_IN
-                },
-                if s.authenticated() {
-                    Command::SignOut
-                } else {
-                    Command::Login
-                },
-                c,
+        if s.data.session.is_some() && !s.data.accounts.is_empty() {
+            status = status.child(small(
+                count_label(s.data.accounts.len(), "account", "accounts"),
+                c.muted,
             ));
+        }
+        status = status.child(el().grow(1.));
+        if s.data.session.is_some() {
+            let authenticated = s.authenticated();
+            status = status.child(
+                row()
+                    .key("session-state")
+                    .gap(7.)
+                    .center_y()
+                    .child(status_dot(authenticated, c))
+                    .child(small(
+                        if authenticated {
+                            "Signed in"
+                        } else {
+                            "Signed out"
+                        },
+                        c.muted,
+                    )),
+            );
+            if !authenticated {
+                status = status.child(
+                    primary_button("toolbar-login", "Sign in", Command::Login, false, c)
+                        .h(28.)
+                        .px(11.),
+                );
+            }
+        }
+    } else if s.screen == Screen::Settings {
+        status = status.child(text("Settings").font(PANE_TITLE).color(c.text));
+    } else {
+        status = credential_toolbar(s, c);
+    }
+    if s.screen == Screen::Accounts {
+        status = status.child(icon_button(
+            "toolbar-refresh",
+            "Refresh",
+            &REFRESH,
+            Command::Refresh,
+            c,
+        ));
+        if s.data.session.is_some() {
             let items = session_actions(s.data.session.as_deref().unwrap_or(""), s.authenticated());
             let point = cx
                 .window_layout("session-menu")
@@ -467,7 +821,7 @@ fn toolbar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
             status = status.child(
                 row()
                     .key("session-menu")
-                    .size(20., 26.)
+                    .size(24., 26.)
                     .center()
                     .radius(5.)
                     .role("button")
@@ -484,19 +838,6 @@ fn toolbar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
                     }),
             );
         }
-    } else if s.screen == Screen::Settings {
-        status = status.child(label("Settings", c.text));
-    } else {
-        status = credential_toolbar(s, c);
-    }
-    if s.screen == Screen::Accounts {
-        status = status.child(icon_button(
-            "toolbar-refresh",
-            "Refresh",
-            &REFRESH,
-            Command::Refresh,
-            c,
-        ));
     }
     row()
         .key("window-toolbar")
@@ -577,16 +918,24 @@ fn sidebar_item(
     row()
         .key(key)
         .w_full()
-        .h(36.)
+        .h(32.)
         .px(10.)
-        .gap(8.)
+        .gap(10.)
         .center_y()
-        .radius(6.)
+        .radius(7.)
         .fill(if selected {
-            c.element
+            c.background
         } else {
             Color::TRANSPARENT
         })
+        .border(
+            1.,
+            if selected {
+                c.border
+            } else {
+                Color::TRANSPARENT
+            },
+        )
         .hover(c.text.alpha(0.05))
         .focusable(true)
         .role("button")
@@ -596,20 +945,24 @@ fn sidebar_item(
 
 fn sidebar(s: &Sesh, c: &crate::theme::Colors) -> El {
     let width = s.appearance.sidebar_width;
-    let mut organizations = col().w_full().gap(4.).px(10.).pt(12.).child(
-        text("Organizations")
-            .font(TextStyle::new(12., 600.))
-            .color(c.muted)
-            .px(7.)
-            .py(4.),
-    );
+    let mut organizations = col()
+        .w_full()
+        .gap(2.)
+        .px(10.)
+        .pt(10.)
+        .child(caption("Organizations", c).px(10.).py(6.));
     for session in &s.data.sessions {
         let name = session.name.clone();
         let items = session_actions(&name, session.authenticated);
         let selected = s.data.session.as_ref() == Some(&name) && s.screen == Screen::Accounts;
         organizations = organizations.child(
             sidebar_item(format!("session-{name}"), &name, selected, c)
-                .child(icon(&BUILDING, 17.).color(c.muted))
+                .a11y_value(if session.authenticated {
+                    "Signed in"
+                } else {
+                    "Signed out"
+                })
+                .child(status_dot(session.authenticated, c))
                 .child(
                     label(
                         &name,
@@ -622,21 +975,6 @@ fn sidebar(s: &Sesh, c: &crate::theme::Colors) -> El {
                     .grow(1.)
                     .min_w(0.),
                 )
-                .child(
-                    icon(
-                        if session.authenticated {
-                            &CHECK
-                        } else {
-                            &SIGNED_OUT
-                        },
-                        13.,
-                    )
-                    .color(if session.authenticated {
-                        c.success
-                    } else {
-                        c.warning
-                    }),
-                )
                 .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(Command::Session(name.clone()), tx))
                 .on_secondary_press(move |s: &mut Sesh, point, _| {
                     s.context_menu = Some(ContextMenu {
@@ -648,28 +986,40 @@ fn sidebar(s: &Sesh, c: &crate::theme::Colors) -> El {
     }
     organizations = organizations.child(
         sidebar_item("new-session", "Add SSO session", false, c)
-            .child(icon(&PLUS, 17.).color(c.muted))
-            .child(label("Add SSO session", c.text))
+            .child(icon(&PLUS, 15.).color(c.muted))
+            .child(label("Add SSO session", c.muted))
             .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::NewSession, tx)),
     );
     let count = s.data.credentials.len();
+    let expiring = s
+        .data
+        .credentials
+        .iter()
+        .any(|credential| lease(&credential.expiration, c).soon);
     let credentials = sidebar_item(
         "credentials-navigation",
         &format!("Credentials ({count})"),
         s.screen == Screen::Credentials,
         c,
     )
-    .child(icon(&TERMINAL, 17.).color(c.muted))
+    .child(icon(&KEY, 16.).color(c.muted))
     .child(label("Credentials", c.text).grow(1.).min_w(0.))
-    .child(small(count.to_string(), c.muted))
-    .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::Credentials, tx));
+    .children(expiring.then(|| {
+        el().size(6., 6.)
+            .radius(3.)
+            .fill(c.warning)
+            .help("A credential has expired or expires within the hour")
+    }))
+    .child(small(count.to_string(), c.muted));
+    let credentials =
+        credentials.on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::Credentials, tx));
     let settings = sidebar_item(
         "settings-navigation",
         "Settings",
         s.screen == Screen::Settings,
         c,
     )
-    .child(icon(&SETTINGS, 17.).color(c.muted))
+    .child(icon(&SETTINGS, 16.).color(c.muted))
     .child(label("Settings", c.text))
     .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::Settings, tx));
     col()
@@ -677,7 +1027,6 @@ fn sidebar(s: &Sesh, c: &crate::theme::Colors) -> El {
         .w(width)
         .h_full()
         .pt(HEADER)
-        .fill(c.panel.alpha(0.25))
         .child(
             col()
                 .grow(1.)
@@ -690,7 +1039,7 @@ fn sidebar(s: &Sesh, c: &crate::theme::Colors) -> El {
         .child(
             col()
                 .w_full()
-                .gap(4.)
+                .gap(2.)
                 .px(10.)
                 .py(8.)
                 .child(credentials)
@@ -729,14 +1078,24 @@ fn account_row(s: &Sesh, position: usize, index: usize, c: &crate::theme::Colors
         .dragging
         .as_ref()
         .is_some_and(|drag| drag.active && drag.ids.contains(&account_id));
+    let credential = s
+        .data
+        .credentials
+        .iter()
+        .filter(|credential| {
+            credential.account_id == account.account_id
+                && Some(&credential.session_name) == s.data.session.as_ref()
+        })
+        .min_by_key(|credential| !credential.is_default);
     row()
         .key(key)
         .h(height)
         .w_full()
-        .px(12.)
-        .gap(12.)
+        .pl(4.)
+        .pr(12.)
+        .gap(10.)
         .center_y()
-        .radius(6.)
+        .radius(7.)
         .fill(if selected {
             c.selection
         } else {
@@ -750,71 +1109,58 @@ fn account_row(s: &Sesh, position: usize, index: usize, c: &crate::theme::Colors
         .focus_ring(2., -2., c.accent)
         .opacity(if dragging { 0.3 } else { 1. })
         .child(
-            icon(&BUILDING, if compact { 18. } else { 22. }).color(if selected {
-                c.accent
-            } else if s.authenticated() {
-                c.success
-            } else {
-                c.muted
-            }),
-        )
-        .child(
-            col()
-                .grow(1.)
-                .min_w(0.)
-                .gap(if compact { 2. } else { 7. })
-                .child(label(
-                    &title,
-                    if selected {
-                        c.selected_text
-                    } else if s.authenticated() {
-                        c.text
-                    } else {
-                        c.muted
-                    },
-                ))
-                .child(
-                    text(
-                        account
-                            .last_profile
-                            .as_ref()
-                            .map(|profile| format!("{} · {profile}", account.account_id))
-                            .unwrap_or_else(|| account.account_id.clone()),
-                    )
-                    .font(SMALL.mono())
-                    .color(c.muted)
-                    .truncate(),
-                ),
-        )
-        .children(
-            s.data
-                .credentials
-                .iter()
-                .filter(|credential| {
-                    credential.account_id == account.account_id
-                        && Some(&credential.session_name) == s.data.session.as_ref()
-                })
-                .min_by_key(|credential| !credential.is_default)
-                .map(|credential| {
-                    small(
-                        remaining(&credential.expiration),
-                        if credential.is_default {
-                            c.success
-                        } else {
-                            c.secondary
-                        },
-                    )
-                }),
-        )
-        .child(
             icon_button(
                 &format!("favorite-{position}"),
-                "Toggle favorite",
-                &STAR,
+                if account.pinned {
+                    "Remove from favorites"
+                } else {
+                    "Add to favorites"
+                },
+                if account.pinned { &STAR_FILLED } else { &STAR },
                 Command::AccountAction(account_id.clone(), Box::new(Command::TogglePin)),
                 c,
             )
-            .opacity(if account.pinned { 1. } else { 0.35 }),
+            .opacity(if account.pinned { 0.8 } else { 0.3 }),
+        )
+        .child(
+            text(&title)
+                .font(BODY)
+                .color(if selected { c.selected_text } else { c.text })
+                .truncate()
+                .grow(1.)
+                .min_w(0.),
+        )
+        .child(
+            text(&account.account_id)
+                .font(MONO)
+                .color(c.muted)
+                .w(ID_WIDTH),
+        )
+        .child(
+            row()
+                .w(LEASE_WIDTH)
+                .gap(8.)
+                .center_y()
+                .justify_end()
+                .children(credential.map(|credential| {
+                    let lease = lease(&credential.expiration, c);
+                    row()
+                        .w_full()
+                        .gap(8.)
+                        .center_y()
+                        .child(
+                            text(&credential.profile_name)
+                                .font(MONO)
+                                .color(c.muted)
+                                .truncate()
+                                .align(rune::Align::End)
+                                .w(0.)
+                                .grow(1.)
+                                .min_w(0.),
+                        )
+                        .child(lease_bar(Some(32.), 3., &lease, c))
+                        .child(lease_time(&lease, c))
+                })),
         )
         .on_press_tx(move |s: &mut Sesh, tx| {
             if let Some(position) = s.account_position(&selection_id) {
@@ -1027,7 +1373,7 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
             .key(format!("section-{section}"))
             .w_full()
             .radius(7.)
-            .gap(6.)
+            .gap(2.)
             .border(1., if target { c.accent } else { Color::TRANSPARENT });
         if let Some((count, collapsed)) = heading {
             let title = match group.as_deref() {
@@ -1037,13 +1383,13 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
             };
             let mut header = row()
                 .key(format!("heading-{section}"))
-                .h(32.)
+                .h(30.)
                 .px(10.)
                 .gap(8.)
                 .center_y()
                 .child(small(if collapsed { "›" } else { "⌄" }, c.muted))
-                .child(text(title).font(TextStyle::new(12., 600.)).color(c.muted))
-                .child(small(count.to_string(), c.muted));
+                .child(caption(title, c))
+                .child(small(count.to_string(), c.muted.alpha(0.7)));
             if let Some(group) = &group {
                 let toggle = group.clone();
                 header = header
@@ -1135,10 +1481,41 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
         .child(content)
 }
 
+/// Profile, account, role and time left. Each column grows by the same weights in the header
+/// and the rows, so they line up.
+const CREDENTIAL_COLUMNS: [f32; 3] = [1.3, 1.1, 1.];
+
+fn credential_columns(cells: [El; 3], time: El) -> El {
+    let [profile, account, role] = cells;
+    row()
+        .w_full()
+        .gap(14.)
+        .center_y()
+        .child(profile.w(0.).grow(CREDENTIAL_COLUMNS[0]).min_w(0.))
+        .child(account.w(0.).grow(CREDENTIAL_COLUMNS[1]).min_w(0.))
+        .child(role.w(0.).grow(CREDENTIAL_COLUMNS[2]).min_w(0.))
+        .child(time.w(128.))
+}
+
 fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
     let compact = s.appearance.compact_accounts;
-    let (height, gap) = list_row_metrics(compact);
+    let (height, gap) = if compact { (32., 2.) } else { (44., 2.) };
     let mut rows = col().w_full().gap(gap);
+    if !s.data.credentials.is_empty() {
+        rows = rows.child(
+            credential_columns(
+                [
+                    caption("Profile", c),
+                    caption("Account", c),
+                    caption("Role", c),
+                ],
+                row().justify_end().child(caption("Time left", c)),
+            )
+            .key("credential-columns")
+            .h(28.)
+            .px(12.),
+        );
+    }
     for (position, index) in s.visible().iter().copied().enumerate() {
         let credential = &s.data.credentials[index];
         let key = Sesh::credential_key(credential);
@@ -1165,56 +1542,48 @@ fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
         } else {
             s.marked_credentials.contains(&key)
         };
+        let lease = lease(&credential.expiration, c);
         rows = rows.child(
-            row()
-                .key(format!("account-{position}"))
-                .w_full()
-                .h(height)
-                .px(12.)
-                .gap(12.)
-                .center_y()
-                .radius(6.)
-                .fill(if selected {
-                    c.selection
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(c.text.alpha(0.035))
-                .role("row")
-                .label(&credential.profile_name)
-                .focus_selected(selected)
-                .focusable(true)
-                .child(icon(&TERMINAL, if compact { 18. } else { 22. }).color(c.muted))
-                .child(
+            credential_columns(
+                [
+                    text(&credential.profile_name)
+                        .font(TextStyle::new(13., 400.).mono())
+                        .color(if selected { c.selected_text } else { c.text })
+                        .truncate(),
                     col()
-                        .grow(1.)
-                        .min_w(0.)
-                        .gap(if compact { 2. } else { 7. })
-                        .child(label(&credential.profile_name, c.text))
-                        .child(small(
-                            format!("{} · {}", credential.account_name, credential.role_name),
-                            c.muted,
-                        )),
-                )
-                .child(small(
-                    if credential.is_default {
-                        "Default".into()
-                    } else {
-                        remaining(&credential.expiration)
-                    },
-                    if credential.is_default {
-                        c.success
-                    } else {
-                        c.secondary
-                    },
-                ))
-                .on_press_tx(move |s: &mut Sesh, tx| s.select_account(position, tx))
-                .on_secondary_press(move |s: &mut Sesh, point, _| {
-                    s.context_menu = Some(ContextMenu {
-                        point,
-                        items: items.clone(),
-                    })
-                }),
+                        .gap(1.)
+                        .child(label(&credential.account_name, c.text))
+                        .children((!compact).then(|| small(&credential.session_name, c.muted))),
+                    small(&credential.role_name, c.muted),
+                ],
+                row()
+                    .gap(10.)
+                    .center_y()
+                    .justify_end()
+                    .child(lease_bar(Some(56.), 4., &lease, c))
+                    .child(lease_time(&lease, c)),
+            )
+            .key(format!("account-{position}"))
+            .h(height)
+            .px(12.)
+            .radius(7.)
+            .fill(if selected {
+                c.selection
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(c.text.alpha(0.035))
+            .role("row")
+            .label(&credential.profile_name)
+            .focus_selected(selected)
+            .focusable(true)
+            .on_press_tx(move |s: &mut Sesh, tx| s.select_account(position, tx))
+            .on_secondary_press(move |s: &mut Sesh, point, _| {
+                s.context_menu = Some(ContextMenu {
+                    point,
+                    items: items.clone(),
+                })
+            }),
         );
     }
     if s.data.credentials.is_empty() {
@@ -1222,7 +1591,12 @@ fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
             col()
                 .h(200.)
                 .center()
-                .child(label("No active credentials", c.muted)),
+                .gap(6.)
+                .child(label("No credentials yet", c.text))
+                .child(small(
+                    "Pick an account and choose Set credentials to write a profile.",
+                    c.muted,
+                )),
         );
     }
     col()
@@ -1236,21 +1610,6 @@ fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
 }
 
 fn workspace(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
-    let title = row()
-        .h(30.)
-        .center_y()
-        .gap(8.)
-        .child(
-            text(if s.screen == Screen::Credentials {
-                "Active credentials"
-            } else {
-                "Accounts"
-            })
-            .font(LABEL)
-            .color(c.text),
-        )
-        .child(el().grow(1.))
-        .child(small(s.visible().len().to_string(), c.muted));
     let search = TextInput::new(&s.search)
         .width(None)
         .text_style(BODY)
@@ -1297,17 +1656,17 @@ fn workspace(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
         .grow(1.)
         .min_w(0.)
         .min_h(0.)
-        .pt(HEADER + 10.)
+        .pt(HEADER + 8.)
         .px(12.)
-        .gap(12.)
+        .gap(10.)
+        .fill(c.background)
         .focusable(true)
         .role("list")
         .label(if s.screen == Screen::Credentials {
-            "Active credentials"
+            "Credentials"
         } else {
             "Accounts"
         })
-        .children((s.screen == Screen::Accounts).then_some(title))
         .child(search)
         .child(if s.screen == Screen::Credentials {
             credentials_list(s, c)
@@ -1500,7 +1859,8 @@ fn inspector(
         .w(344.)
         .min_w(280.)
         .h_full()
-        .px(18.)
+        .px(20.)
+        .pb(20.)
         .gap(18.);
     let credential_count = if s.screen == Screen::Credentials {
         s.selected_credentials().len()
@@ -1516,12 +1876,8 @@ fn inspector(
             c,
         )
     };
-    let credential_clear_button = |key, title, command| {
-        disabled_button(key, title, command, s.busy(), c)
-            .fill(c.danger.alpha(0.18))
-            .border(1., c.danger.alpha(0.45))
-            .child(icon(&REMOVE, 15.).color(c.danger))
-    };
+    let credential_clear_button =
+        |key, title, command| danger_button(key, title, command, &REMOVE, s.busy(), c);
     if credential_count > 1 {
         panel = panel
             .child(
@@ -1547,14 +1903,39 @@ fn inspector(
             ));
     } else if s.screen == Screen::Credentials {
         if let Some(credential) = s.credential() {
-            let expiration = chrono::DateTime::parse_from_rfc3339(&credential.expiration)
-                .map(|expiration| {
-                    expiration
-                        .with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M:%S")
-                        .to_string()
-                })
-                .unwrap_or_else(|_| credential.expiration.clone());
+            let lease = lease(&credential.expiration, c);
+            let signed_in =
+                s.data.sessions.iter().any(|session| {
+                    session.name == credential.session_name && session.authenticated
+                });
+            let renew_disabled = !signed_in || s.busy();
+            let renew = if lease.soon {
+                primary_button(
+                    "renew-credential",
+                    "Renew",
+                    Command::RenewCredential,
+                    renew_disabled,
+                    c,
+                )
+            } else {
+                let control = button_with_icon(
+                    "renew-credential",
+                    "Renew",
+                    Command::RenewCredential,
+                    Some(&REFRESH),
+                    c,
+                );
+                if renew_disabled {
+                    control.disabled(true).inert().opacity(0.4)
+                } else {
+                    control
+                }
+            }
+            .help(if signed_in {
+                "Set credentials again for this account and role".to_owned()
+            } else {
+                format!("Sign in to {} to renew", credential.session_name)
+            });
             panel = panel
                 .child(
                     row()
@@ -1574,53 +1955,65 @@ fn inspector(
                         )
                         .child(clear_credential_selection()),
                 )
-                .child(detail_row(
-                    "copy-credential-name",
-                    "Account",
-                    &credential.account_name,
+                .child(credential_preview(
+                    &credential.profile_name,
+                    credential.region.as_deref().unwrap_or(""),
+                    Some(credential),
                     c,
                 ))
-                .child(detail_row(
-                    "copy-credential-account",
-                    "Account ID",
-                    &credential.account_id,
-                    c,
-                ))
-                .child(detail_row(
-                    "copy-credential-role",
-                    "Role",
-                    &credential.role_name,
-                    c,
-                ))
-                .child(detail_row(
-                    "copy-credential-session",
-                    "Organization",
-                    &credential.session_name,
-                    c,
-                ))
-                .child(detail_row(
-                    "copy-credential-region",
-                    "Region",
-                    credential.region.as_deref().unwrap_or("Default"),
-                    c,
-                ))
-                .child(detail_row(
-                    "copy-credential-expiration",
-                    "Expires",
-                    &expiration,
-                    c,
-                ))
-                .child(credential_clear_button(
-                    "remove-credential",
-                    "Clear credential",
-                    Command::RemoveCredential,
-                ));
+                .child(
+                    col()
+                        .gap(2.)
+                        .child(detail_row(
+                            "copy-credential-name",
+                            "Account",
+                            &credential.account_name,
+                            c,
+                        ))
+                        .child(detail_row(
+                            "copy-credential-account",
+                            "Account ID",
+                            &credential.account_id,
+                            c,
+                        ))
+                        .child(detail_row(
+                            "copy-credential-role",
+                            "Role",
+                            &credential.role_name,
+                            c,
+                        ))
+                        .child(detail_row(
+                            "copy-credential-session",
+                            "Organization",
+                            &credential.session_name,
+                            c,
+                        ))
+                        .child(detail_row(
+                            "copy-credential-region",
+                            "Region",
+                            credential.region.as_deref().unwrap_or("Default"),
+                            c,
+                        )),
+                )
+                .child(
+                    row().gap(8.).child(renew.w(0.).grow(1.).min_w(0.)).child(
+                        credential_clear_button(
+                            "remove-credential",
+                            "Clear",
+                            Command::RemoveCredential,
+                        )
+                        .w(0.)
+                        .grow(1.)
+                        .min_w(0.),
+                    ),
+                )
+                .child(profile_hint(&credential.profile_name, c));
         } else {
             panel = panel.child(
                 row()
                     .h(HEADER)
                     .center_y()
-                    .child(label("Select a credential profile", c.muted)),
+                    .child(label("Select a profile to see where it points", c.muted)),
             );
         }
     } else if let targets = s.targets()
@@ -1631,25 +2024,48 @@ fn inspector(
             .key("bulk-inspector")
             .child(bulk_account_actions(s, &targets, trailing, k, layers, c));
     } else if let Some(account) = &s.account {
-        panel = panel
-            .child(inspector_heading("copy-account-name", &account.name, c).pr(trailing))
-            .child(
-                row()
-                    .center_y()
-                    .gap(8.)
-                    .child(
-                        copy_value("copy-account-id", &account.account_id, SMALL.mono(), c)
-                            .grow(1.),
-                    )
-                    .child(group_picker(s, false, k, layers, c))
-                    .child(icon_button(
-                        "inspector-favorite",
-                        "Toggle favorite",
-                        &STAR,
-                        Command::TogglePin,
-                        c,
-                    )),
-            );
+        panel = panel.child(
+            col()
+                .gap(2.)
+                .child(
+                    row()
+                        .pr(trailing)
+                        .gap(4.)
+                        .center_y()
+                        .child(
+                            inspector_heading("copy-account-name", &account.name, c)
+                                .w(0.)
+                                .grow(1.)
+                                .min_w(0.),
+                        )
+                        .child(
+                            icon_button(
+                                "inspector-favorite",
+                                if account.pinned {
+                                    "Remove from favorites"
+                                } else {
+                                    "Add to favorites"
+                                },
+                                if account.pinned { &STAR_FILLED } else { &STAR },
+                                Command::TogglePin,
+                                c,
+                            )
+                            .opacity(if account.pinned {
+                                0.85
+                            } else {
+                                1.
+                            }),
+                        ),
+                )
+                .child(
+                    row()
+                        .center_y()
+                        .gap(12.)
+                        .child(copy_value("copy-account-id", &account.account_id, MONO, c))
+                        .child(group_picker(s, false, k, layers, c))
+                        .child(el().grow(1.)),
+                ),
+        );
         let authenticated = s.authenticated();
         let choose_role = authenticated && account.roles_loaded;
         let loading_roles =
@@ -1702,7 +2118,7 @@ fn inspector(
             .build(k, layers);
         let preferred = account.preferred_role == s.role && s.role.is_some();
         panel = panel.child(
-            col().gap(10.).child(label("Role", c.text)).child(
+            col().gap(8.).child(caption("Role", c)).child(
                 row()
                     .gap(8.)
                     .center_y()
@@ -1726,7 +2142,7 @@ fn inspector(
         );
         let region = TextInput::new(&s.region)
             .width(None)
-            .text_style(BODY)
+            .text_style(TextStyle::new(13., 400.).mono())
             .placeholder("eu-north-1")
             .label("Region")
             .height(CONTROL_HEIGHT)
@@ -1737,7 +2153,7 @@ fn inspector(
             .key("region");
         let profile = TextInput::new(&s.profile)
             .width(None)
-            .text_style(BODY)
+            .text_style(TextStyle::new(13., 400.).mono())
             .placeholder("default")
             .label("CLI profile")
             .height(CONTROL_HEIGHT)
@@ -1747,68 +2163,100 @@ fn inspector(
             .on_submit(|s: &mut Sesh, _| s.flush_preferences())
             .build(k)
             .key("profile");
-        let dark = s.appearance.dark(cx.system_dark());
-        // Light surfaces can already be white, so leave room for a visible hover highlight.
-        let (console_fill, console_hover) = if dark {
-            (c.element, Color::WHITE.alpha(0.02))
+        let profile_name = if s.profile.text.trim().is_empty() {
+            "default"
         } else {
-            (c.element.mix(c.text, 0.15), Color::WHITE.alpha(0.7))
+            s.profile.text.trim()
         };
+        let credential = s.data.credentials.iter().find(|credential| {
+            Some(&credential.session_name) == s.data.session.as_ref()
+                && credential.account_id == account.account_id
+                && credential.profile_name == profile_name
+        });
+        // Without a region of its own, the SDK writes the organization's default region.
+        let default_region = s
+            .data
+            .sessions
+            .iter()
+            .find(|session| Some(&session.name) == s.data.session.as_ref())
+            .map(|session| session.default_region.as_str())
+            .unwrap_or("");
         panel = panel
-            .child(col().gap(10.).child(label("Region", c.text)).child(region))
             .child(
-                col().gap(10.).child(label("CLI profile", c.text)).child(
-                    row()
-                        .gap(8.)
-                        .center_y()
-                        .child(profile.grow(1.).min_w(0.))
-                        .child(
-                            icon_button(
-                                "generate-profile",
-                                "Generate profile from account and role",
-                                &GENERATE_PROFILE,
-                                Command::GenerateProfile,
-                                c,
+                row()
+                    .gap(10.)
+                    .child(
+                        col()
+                            .w(0.)
+                            .grow(1.7)
+                            .min_w(0.)
+                            .gap(4.)
+                            .child(
+                                row()
+                                    .h(24.)
+                                    .center_y()
+                                    .child(caption("Profile", c).grow(1.).min_w(0.))
+                                    .child(
+                                        icon_button(
+                                            "generate-profile",
+                                            "Name the profile after this account and role",
+                                            &GENERATE_PROFILE,
+                                            Command::GenerateProfile,
+                                            c,
+                                        )
+                                        .disabled(!role_selected)
+                                        .opacity(if role_selected { 1. } else { 0.4 }),
+                                    ),
                             )
-                            .size(CONTROL_HEIGHT, CONTROL_HEIGHT)
-                            .fill(c.element)
-                            .disabled(!role_selected),
-                        ),
-                ),
+                            .child(profile.w_full()),
+                    )
+                    .child(
+                        col()
+                            .w(0.)
+                            .grow(1.)
+                            .min_w(0.)
+                            .gap(4.)
+                            .child(row().h(24.).center_y().child(caption("Region", c)))
+                            .child(region),
+                    ),
             )
+            .child(credential_preview(
+                &s.profile.text,
+                if s.region.text.trim().is_empty() {
+                    default_region
+                } else {
+                    &s.region.text
+                },
+                credential,
+                c,
+            ))
             .child(
                 row()
                     .gap(8.)
                     .child(
-                        disabled_button(
+                        primary_button(
                             "set-credentials",
                             "Set credentials",
                             Command::SetCredentials,
                             !authenticated || !role_selected || s.busy() || s.preferences_dirty(),
                             c,
                         )
-                        .fill(c.selection)
-                        .border(1., c.accent.alpha(0.2))
                         .grow(1.)
                         .min_w(0.),
                     )
                     .child(
-                        button("open-console", "Console", Command::Console, c)
-                            .fill(console_fill)
-                            .hover(console_hover)
-                            .disabled(!role_selected || s.busy())
-                            .child(icon(&EXTERNAL, 14.).color(c.muted)),
+                        button_with_icon(
+                            "open-console",
+                            "Console",
+                            Command::Console,
+                            Some(&EXTERNAL),
+                            c,
+                        )
+                        .help("Open AWS Console")
+                        .disabled(!role_selected || s.busy()),
                     ),
             )
-            .children((!authenticated).then(|| {
-                button(
-                    "sign-in-organization",
-                    "Sign in to this organization",
-                    Command::Login,
-                    c,
-                )
-                .w_full()
-            }));
+            .child(profile_hint(&s.profile.text, c));
     } else {
         panel = panel.child(
             row()
@@ -1818,22 +2266,20 @@ fn inspector(
         );
     }
     if s.screen == Screen::Credentials {
-        panel = panel.child(divider(c.border)).child(
-            disabled_button(
-                "clear-all-credentials",
-                "Clear all credentials",
-                Command::ClearAllCredentials,
-                s.data.credentials.is_empty() || s.busy(),
-                c,
-            )
-            .border(1., c.danger.alpha(0.45))
-            .child(icon(&CLEAR_ALL, 15.).color(c.danger)),
-        );
+        panel = panel.child(divider(c.border)).child(danger_button(
+            "clear-all-credentials",
+            "Clear all credentials",
+            Command::ClearAllCredentials,
+            &CLEAR_ALL,
+            s.data.credentials.is_empty() || s.busy(),
+            c,
+        ));
     }
     row()
         .key("inspector-pane")
         .instant_changes()
         .h_full()
+        .fill(c.background)
         .child(el().w(1.).h_full().pt(HEADER).fill(c.border))
         .child(
             col()
@@ -1847,34 +2293,28 @@ fn inspector(
 }
 
 fn settings(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -> El {
-    let mut appearance = col()
-        .w_full()
-        .gap(18.)
-        .child(text("Appearance").font(TITLE).color(c.text))
-        .child(label("Color mode", c.text));
-    let mut modes = row().gap(8.);
-    for mode in ["system", "light", "dark"] {
-        modes = modes.child(
-            button(
-                format!("appearance-{mode}"),
-                match mode {
-                    "system" => "System",
-                    "light" => "Light",
-                    _ => "Dark",
-                },
-                Command::Appearance(mode.into()),
-                c,
-            )
-            .fill(if s.appearance.mode == mode {
-                c.selection
-            } else {
-                c.element
-            }),
-        );
+    let section = |title: &str| text(title).font(PANE_TITLE).color(c.text).pt(8.);
+    let mut modes = row()
+        .key("appearance-mode")
+        .padding(2.)
+        .gap(2.)
+        .radius(8.)
+        .fill(c.element)
+        .border(1., c.border)
+        .role("radiogroup")
+        .label("Color mode");
+    for (mode, title) in [("system", "System"), ("light", "Light"), ("dark", "Dark")] {
+        modes = modes.child(segment(
+            &format!("appearance-{mode}"),
+            title,
+            s.appearance.mode == mode,
+            Command::Appearance(mode.into()),
+            c,
+        ));
     }
-    appearance = appearance
-        .child(modes)
-        .child(label("Theme", c.text))
+    let theme = row()
+        .gap(8.)
+        .center_y()
         .child(
             Combobox::new(
                 "theme-picker",
@@ -1887,7 +2327,7 @@ fn settings(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -
             .trigger(
                 dropdown_trigger(&s.appearance.theme, None, true, false, k, c)
                     .key("theme-dropdown")
-                    .w(280.)
+                    .w(200.)
                     .role("combobox")
                     .label("Theme")
                     .a11y_value(&s.appearance.theme)
@@ -1899,21 +2339,40 @@ fn settings(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -
             .build(k, layers),
         )
         .child(
-            row().child(
-                button(
-                    "theme-directory",
-                    "Theme directory",
-                    Command::OpenThemeDirectory,
-                    c,
-                )
-                .child(icon(&EXTERNAL, 14.).color(c.muted)),
-            ),
-        )
-        .child(label(
-            format!("Translucency  {:.0}%", s.appearance.translucency),
-            c.text,
+            icon_button(
+                "theme-directory",
+                "Open the theme folder",
+                &EXTERNAL,
+                Command::OpenThemeDirectory,
+                c,
+            )
+            .size(CONTROL_HEIGHT, CONTROL_HEIGHT)
+            .radius(7.)
+            .fill(c.menu)
+            .border(1., c.border),
+        );
+    let appearance = col()
+        .w_full()
+        .child(section("Appearance"))
+        .child(setting_row("Color mode", None, modes, c))
+        .child(divider(c.border))
+        .child(setting_row(
+            "Theme",
+            Some("Themes are shared with the terminal app.".into()),
+            theme,
+            c,
         ))
-        .child(translucency_slider(s, c))
+        .child(divider(c.border))
+        .child(setting_row(
+            "Translucency",
+            Some(format!(
+                "{:.0}%. Lets the desktop show through the sidebar.",
+                s.appearance.translucency
+            )),
+            translucency_slider(s, c),
+            c,
+        ))
+        .child(divider(c.border))
         .child(switch(
             "sidebar-switch",
             "Show organization sidebar",
@@ -1921,6 +2380,7 @@ fn settings(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -
             Command::ToggleSidebar,
             c,
         ))
+        .child(divider(c.border))
         .child(switch(
             "compact-accounts-switch",
             "Compact lists",
@@ -1930,27 +2390,27 @@ fn settings(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -
         ));
     let mut content = col()
         .w_full()
-        .max_w(840.)
-        .padding(28.)
-        .gap(24.)
+        .max_w(680.)
+        .px(24.)
+        .pt(4.)
+        .pb(32.)
+        .gap(20.)
         .child(appearance)
-        .child(divider(c.border))
         .child(
             row()
                 .center_y()
                 .gap(12.)
-                .child(
-                    text("Keyboard shortcuts")
-                        .font(TITLE)
-                        .color(c.text)
-                        .grow(1.),
-                )
+                .child(section("Keyboard shortcuts").grow(1.))
                 .child(button("reset-shortcuts", "Reset", Command::ResetShortcuts, c).h(28.)),
         );
-    for definition in platform::shortcuts() {
+    let mut shortcuts = col().w_full();
+    for (index, definition) in platform::shortcuts().into_iter().enumerate() {
         let Some(recorder) = s.recorders.get(definition.id) else {
             continue;
         };
+        if index > 0 {
+            shortcuts = shortcuts.child(divider(c.border));
+        }
         let id = definition.id;
         let control =
             ShortcutRecorder::new(format!("shortcut-{id}"), recorder, move |s: &mut Sesh| {
@@ -1975,9 +2435,10 @@ fn settings(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -
                 Ok(())
             })
             .build(k);
-        content = content.child(
+        shortcuts = shortcuts.child(
             row()
                 .w_full()
+                .min_h(44.)
                 .center_y()
                 .gap(12.)
                 .child(label(definition.label, c.text).grow(1.).min_w(0.))
@@ -1993,14 +2454,15 @@ fn settings(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -
                 ),
         );
     }
+    content = content.child(shortcuts);
     if cfg!(windows) {
-        content = content.child(divider(c.border)).child(text("Integration").font(TITLE).color(c.text))
+        content = content.child(section("Integration"))
             .child(switch("wsl-switch", "Use WSL workspace", s.wsl_enabled, Command::UseWslWorkspace(!s.wsl_enabled), c)
                 .disabled(!s.wsl_available || s.busy()))
             .child(text("Shares sessions, caches, preferences and AWS credentials with the CLI in your default WSL distribution.").font(SMALL).color(c.muted).wrap());
     }
     content = content
-        .child(divider(c.border))
+        .child(section("About"))
         .child(
             col()
                 .key("about-wordmark")
@@ -2042,6 +2504,7 @@ fn settings(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -
         .min_w(0.)
         .min_h(0.)
         .pt(HEADER)
+        .fill(c.background)
         .child(
             col()
                 .grow(1.)
@@ -2053,11 +2516,13 @@ fn settings(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -
         )
 }
 
+const SLIDER_WIDTH: f32 = 240.;
+
 fn translucency_slider(s: &Sesh, c: &crate::theme::Colors) -> El {
     let value = s.appearance.translucency;
     row()
         .key("translucency")
-        .w(320.)
+        .w(SLIDER_WIDTH)
         .h(24.)
         .center_y()
         .role("slider")
@@ -2077,7 +2542,7 @@ fn translucency_slider(s: &Sesh, c: &crate::theme::Colors) -> El {
             el().size(12., 12.)
                 .radius(6.)
                 .fill(c.text)
-                .absolute(value * 3.08, 6.),
+                .absolute(value / 100. * (SLIDER_WIDTH - 12.), 6.),
         )
         .on_drag(|s: &mut Sesh, drag, tx| {
             if drag.phase == Phase::Down {
@@ -2229,10 +2694,11 @@ fn login(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
                     .key("login-dialog")
                     .w(440.)
                     .padding(24.)
-                    .gap(18.)
-                    .radius(12.)
+                    .gap(16.)
+                    .radius(14.)
                     .fill(c.menu)
                     .border(1., c.border)
+                    .shadow(12., 40., Color::BLACK.alpha(0.25))
                     .role("dialog")
                     .label("Sign in")
                     .modal(false, |s: &mut Sesh| {
@@ -2272,14 +2738,28 @@ fn login(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
                         .wrap(),
                     )
                     .child(
-                        row().w_full().center().child(
-                            text(&login.code)
-                                .key("login-code")
-                                .font(TextStyle::new(24., 600.).mono())
-                                .color(c.text)
-                                .selectable(true),
-                        ),
+                        row()
+                            .w_full()
+                            .h(64.)
+                            .center()
+                            .radius(10.)
+                            .fill(c.element)
+                            .border(1., c.border)
+                            .child(
+                                text(&login.code)
+                                    .key("login-code")
+                                    .font(TextStyle::new(26., 500.).mono())
+                                    .color(c.text)
+                                    .selectable(true),
+                            ),
                     )
+                    .children((!login.code.is_empty()).then(|| {
+                        row()
+                            .gap(8.)
+                            .center_y()
+                            .child(status_dot(true, c))
+                            .child(small("Waiting for approval in your browser", c.muted))
+                    }))
                     .child(
                         row()
                             .gap(10.)
@@ -2323,10 +2803,10 @@ fn palette(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
             row()
                 .key(format!("command-{index}"))
                 .w_full()
-                .h(40.)
+                .h(36.)
                 .px(10.)
                 .center_y()
-                .radius(5.)
+                .radius(8.)
                 .fill(if s.command_selected == index {
                     c.selection
                 } else {
@@ -2336,12 +2816,7 @@ fn palette(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
                 .role("button")
                 .label(&title)
                 .focusable(true)
-                .child(
-                    text(title)
-                        .font(TextStyle::new(14., 500.))
-                        .color(c.text)
-                        .truncate(),
-                )
+                .child(text(title).font(BODY).color(c.text).truncate())
                 .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(command.clone(), tx)),
         );
     }
@@ -2387,9 +2862,9 @@ fn palette(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
             .child(
                 col()
                     .key("command-dialog")
-                    .w(560.)
-                    .h(380.)
-                    .radius(12.)
+                    .w(580.)
+                    .h(400.)
+                    .radius(14.)
                     .fill(c.menu)
                     .border(1., c.border)
                     .shadow(12., 40., Color::BLACK.alpha(0.3))
@@ -2460,13 +2935,13 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
             el().key("native-backdrop")
                 .pin(Some(0.), Some(0.), Some(0.), Some(0.))
                 .system_material(rune::SystemMaterial::Popover)
-                .fill(c.background),
+                .fill(c.panel),
         );
     }
     background = background.child(
         el().key("background-tint")
             .pin(Some(0.), Some(0.), Some(0.), Some(0.))
-            .fill(c.background.alpha(1. - s.appearance.translucency / 100.)),
+            .fill(c.panel.alpha(1. - s.appearance.translucency / 100.)),
     );
     let mut body = row()
         .key("workspace")

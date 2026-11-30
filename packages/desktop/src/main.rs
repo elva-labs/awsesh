@@ -28,6 +28,7 @@ enum Command {
     Session(String),
     Inspect,
     SetCredentials,
+    RenewCredential,
     Accounts,
     Credentials,
     Settings,
@@ -1520,6 +1521,18 @@ impl Sesh {
                 else if self.preferences_dirty() { self.error = true; self.message = "Wait for region and profile changes to finish saving.".into(); }
                 else if self.account.is_some() { self.request("assumeRole", args); }
             }
+            Command::RenewCredential => if let Some(credential) = self.credential().cloned() {
+                let signed_in = self.data.sessions.iter()
+                    .any(|session| session.name == credential.session_name && session.authenticated);
+                if signed_in {
+                    // The SDK writes the account and role's saved profile again with a fresh session.
+                    self.request("assumeRole", json!({"name": credential.session_name,
+                        "accountId": credential.account_id, "role": credential.role_name}));
+                } else {
+                    self.error = true;
+                    self.message = format!("Sign in to {} before renewing credentials.", credential.session_name);
+                }
+            },
             Command::Console => if self.role.is_some() && self.account.is_some() { self.request("consoleUrl", args); }
                 else { self.message = "Choose a role before opening the AWS Console.".into(); },
             Command::Portal => if name.is_some() { self.request("consoleUrl", json!({"name": name})); },
@@ -2060,6 +2073,38 @@ fn on_key(state: &mut Sesh, event: &KeyEvent, tx: &mut Tx) -> bool {
     false
 }
 
+/// Favorites, a group and several live credentials, for screenshots of the whole layout.
+fn overview(s: &mut Sesh) {
+    ui::preview_authenticated(s);
+    for account in &mut s.data.accounts[..2] {
+        account.pinned = true;
+    }
+    for account in &mut s.data.accounts[4..7] {
+        account.group = Some("Production".into());
+    }
+    let template = s.data.credentials[0].clone();
+    for (index, profile, minutes, default) in
+        [(0, "default", 702, true), (6, "ork-readonly", 310, false)]
+    {
+        let account = &s.data.accounts[index];
+        s.data.credentials.push(Credential {
+            profile_name: profile.into(),
+            account_id: account.account_id.clone(),
+            account_name: account.name.clone(),
+            role_name: if default {
+                template.role_name.clone()
+            } else {
+                "ReadOnlyAccess".into()
+            },
+            expiration: (chrono::Utc::now() + chrono::Duration::minutes(minutes)).to_rfc3339(),
+            is_default: default,
+            ..template.clone()
+        });
+    }
+    s.rebuild_index();
+    s.selected = s.account_position("365474014391");
+}
+
 fn main() {
     let saved = window_state::load();
     let size = saved
@@ -2133,6 +2178,17 @@ fn main() {
             }),
             ("credentials", |s| {
                 ui::preview_authenticated(s);
+                s.screen = Screen::Credentials;
+                s.account = None;
+                s.selected = Some(0);
+            }),
+            ("overview", overview),
+            ("overview-light", |s| {
+                overview(s);
+                s.appearance.mode = "light".into();
+            }),
+            ("overview-credentials", |s| {
+                overview(s);
                 s.screen = Screen::Credentials;
                 s.account = None;
                 s.selected = Some(0);
@@ -3302,10 +3358,10 @@ mod tests {
                 .map(|account| account.account_id.as_str()),
             Some("000000000000")
         );
-        assert_eq!(runtime.presented(&first).unwrap().0[3], 74.);
+        assert_eq!(runtime.presented(&first).unwrap().0[3], 36.);
         runtime.update(|state, tx| state.dispatch(Command::CompactAccounts(true), tx));
         runtime.frame(1. / 60.);
-        assert_eq!(runtime.presented(&first).unwrap().0[3], 48.);
+        assert_eq!(runtime.presented(&first).unwrap().0[3], 28.);
         assert_eq!(runtime.state.selected, Some(1));
         assert_eq!(
             runtime.state.appearance_pending["compactAccounts"],
@@ -3326,6 +3382,40 @@ mod tests {
                 .filter(|element| element.role == "row")
                 .count()
                 < 100
+        );
+    }
+
+    #[test]
+    fn renewing_a_credential_reuses_its_account_and_role() {
+        let mut state = Sesh::default();
+        ui::preview_authenticated(&mut state);
+        state.screen = Screen::Credentials;
+        state.selected = Some(0);
+        state.dispatch(Command::RenewCredential, &mut Tx::default());
+        let request = state.requests.back().expect("Renew request");
+        assert_eq!(request.operation, "assumeRole");
+        assert_eq!(
+            request.args,
+            json!({"name": "Donedev", "accountId": "365474014391", "role": "AdministratorAccess"})
+        );
+
+        let mut state = Sesh::default();
+        ui::preview(&mut state);
+        let mut credential = Sesh::default();
+        ui::preview_authenticated(&mut credential);
+        state.data.credentials = credential.data.credentials;
+        state.rebuild_index();
+        state.screen = Screen::Credentials;
+        state.selected = Some(0);
+        state.dispatch(Command::RenewCredential, &mut Tx::default());
+        assert!(
+            state.requests.is_empty(),
+            "Signed-out organizations cannot renew"
+        );
+        assert!(state.error);
+        assert_eq!(
+            state.message,
+            "Sign in to Donedev before renewing credentials."
         );
     }
 }

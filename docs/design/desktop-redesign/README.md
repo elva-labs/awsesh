@@ -1,101 +1,85 @@
-# Desktop redesign proposal
+# Desktop redesign
 
-The desktop app works, but it is slow to scan. Account rows take two lines and
-repeat the same icon, so about eight accounts fit on screen. Roles are hidden
-in a dropdown. Nothing shows what **Set credentials** writes, or which
-credentials are close to expiring until you open the Credentials screen.
+The desktop app worked, but it was slow to scan. Account rows took two lines
+and repeated the same icon, so about eight accounts fit on screen. Nothing
+showed what **Set credentials** writes, or which credentials were close to
+expiring until you opened the Credentials screen.
 
-This proposal makes the account list denser and puts credential expiry first.
-It is a mockup only. No app code changes yet.
+This redesign makes the account list denser and puts credential expiry first.
+The screenshots are real snapshots of the app (`--scene … --snap`).
 
-![Accounts, dark](screenshots/accounts-dark.png)
+| Before | After |
+|---|---|
+| ![Before](screenshots/before-accounts.png) | ![After](screenshots/accounts.png) |
 
-## What changes
+## What changed
 
-- **One-line account rows.** Name, account ID, and on the right the profile
-  and time left when the account has live credentials. Roughly twice as many
-  accounts fit.
-- **One shape for time left.** A short bar that drains as credentials age.
-  It appears in account rows, the credentials table and the profile preview.
-  It uses the theme's primary color while live, warning under an hour, and
-  error once expired.
-- **Roles as a radio list.** One click to pick a role. The default role is
-  starred, and any other role offers **Make default** on hover.
+- **One-line account rows.** Favorite, name, account ID and, when the account
+  has credentials, the profile and time left. Rows are 36 points tall (28 in
+  compact mode) instead of 74 (48).
+- **One shape for time left.** A short bar drains as a credential ages. It
+  appears in account rows, the credentials table and the profile preview, in
+  the theme's primary color while live, warning under an hour, and error once
+  expired.
 - **Profile preview.** The inspector shows the redacted block that Set
-  credentials writes to `~/.aws/credentials`, plus how to use it
-  (`--profile name`, or that `default` needs no flag).
-- **Credentials table.** Profile, account, role and time left, with the
-  soonest to expire first. A new **Renew** action rewrites a profile with the
-  same account and role.
-- **Signed-out organizations stay readable.** Cached accounts are not dimmed.
-  Sign-in sits in the header and in the inspector, where it explains why you
-  need it.
-- **Quieter chrome.** The status bar goes away and short messages become
-  toasts. Signed-out organizations use a hollow dot instead of a yellow
-  warning icon. The Credentials entry in the sidebar shows an amber dot when
-  something expires within the hour.
-- **Command bar groups.** Commands are grouped by selected account,
-  organizations and app, with shortcuts shown.
+  credentials writes to `~/.aws/credentials`, with the profile name, region and
+  expiry, and how to use it (`--profile name`, or that `default` needs no
+  flag). It keeps one height whether or not the profile exists, so the buttons
+  below never move.
+- **Credentials table.** Profile, account, role and time left. A new **Renew**
+  action sets credentials again for the same account and role, and becomes the
+  primary action when a credential expires within the hour.
+- **Organization status.** Sidebar organizations use a filled dot when signed
+  in and an outline when signed out, instead of a check or a yellow warning
+  icon. The toolbar shows the organization, its account count and whether you
+  are signed in, with a **Sign in** button when you are not. Cached accounts
+  are no longer dimmed while signed out.
+- **Credentials in the sidebar** show an amber dot when a credential has
+  expired or expires within the hour.
+- **Settings** use label-and-control rows, with a segmented control for color
+  mode.
 
 ## Theme mapping
 
-The default palette is cool grey with a deep teal accent. Every token maps onto
-an existing `Palette` slot, so all bundled themes keep working.
+The default palette is cool grey with a deep teal accent. Each surface maps
+onto an existing `Palette` slot, so bundled themes keep working.
 
-| Design token | Theme slot | Default light | Default dark |
+| Surface | Theme slot | Default light | Default dark |
 |---|---|---|---|
-| Canvas (sidebar, window) | `background` | `#E6EBEA` | `#111716` |
-| Sheet (list, inspector) | `backgroundPanel` | `#FAFCFB` | `#172020` |
-| Raised (buttons, dialogs) | `backgroundMenu` | `#FFFFFF` | `#1F2928` |
-| Sunken (inputs, preview) | `backgroundElement` | `#EFF3F2` | `#131A19` |
+| Window and sidebar | `backgroundPanel` | `#E6EBEA` | `#111716` |
+| Account list, inspector, settings | `background` | `#FAFCFB` | `#172020` |
+| Inputs and the profile preview | `backgroundElement` | `#EFF3F2` | `#131A19` |
+| Buttons, menus and dialogs | `backgroundMenu` | `#FFFFFF` | `#1F2928` |
 | Text | `text` | `#142120` | `#E1E9E7` |
 | Secondary text | `textMuted` | `#586765` | `#95A4A1` |
-| Lines | `border`, `borderSubtle` | `#D2DAD8` | `#2A3533` |
-| Accent, live, signed in | `primary` | `#136D77` | `#58BDC4` |
+| Lines | `borderSubtle` | `#D2DAD8` | `#2A3533` |
+| Accent, live credentials, signed in | `primary` | `#136D77` | `#58BDC4` |
 | Expires within the hour | `warning` | `#A86A12` | `#E2A84B` |
-| Expired, destructive | `error` | `#BF3B2A` | `#EE7B67` |
+| Expired, destructive actions | `error` | `#BF3B2A` | `#EE7B67` |
 
-## Type
+## Kept as before
 
-IBM Plex Sans for the interface and IBM Plex Mono for account IDs, profile
-names, regions and the credentials preview. Rune already embeds Plex Mono.
-Plex Sans would be bundled or named in `AppSpec::families` ahead of
-`system-ui`. Sizes: 12 for labels, 13 for body and rows, 17 for pane titles,
-21 for the inspector title.
-
-## Implementation notes
-
-- Most of the work is in `packages/desktop/src/ui.rs` (rows, inspector,
-  credentials table, sidebar, dialogs) and `theme.rs` (default palette and
-  slot mapping).
-- Keep existing element keys where tests rely on them.
-- **Renew** reuses the Set credentials request with the credential's account,
-  role, profile and region.
-- Not covered: the access sets UI from #140, and the Windows custom titlebar,
-  which needs its own pass.
-
-## Open questions
-
-- Rename **Add SSO session** to **Add organization** to match the sidebar
-  heading?
-- Add **Renew** to the Credentials screen?
-- Drop the status bar in favor of toasts?
-- Bundle Plex Sans, or keep the system font and adopt only the layout?
-
-## Prototype
-
-Open [`prototype.html`](prototype.html) in a browser. It is interactive: pick
-roles, set credentials, sign in, ⌘K for the command bar, ⌘-click or
-Shift-click for multi-select. Jump to a scene with `?scene=` (`accounts`,
-`unset`, `signedout`, `bulk`, `credentials`, `signin`, `commands`, `settings`)
-and `&mode=light` or `&mode=dark`. Account names and IDs are sample data.
+- **Roles stay in a dropdown.** A list of roles changes height when roles load
+  and pushes the buttons around. The inspector is tested to stay still while
+  roles load, and the dropdown keeps it that way.
+- **The status bar stays.** It carries progress ("Setting credentials…") and
+  errors. Moving those into toasts needs timing and dismissal rules of their
+  own.
+- **System fonts.** Rune only embeds Inter on native targets, so the app keeps
+  `system-ui` and `ui-monospace`. The snapshots were rendered on Linux, so they
+  show Inter and the Linux monospace font rather than SF Pro and SF Mono.
+- **Command bar** structure, apart from sizes.
 
 ## Screenshots
 
 | | |
 |---|---|
-| ![Accounts, light](screenshots/accounts-light.png) | ![Before credentials are set](screenshots/unset-light.png) |
-| ![Credentials, dark](screenshots/credentials-dark.png) | ![Credentials, light](screenshots/credentials-light.png) |
-| ![Signed out](screenshots/signedout-dark.png) | ![Sign-in](screenshots/signin-light.png) |
-| ![Multi-select](screenshots/bulk-light.png) | ![Command bar](screenshots/commands-dark.png) |
-| ![Settings](screenshots/settings-light.png) | |
+| ![Overview, dark](screenshots/overview-dark.png) | ![Overview, light](screenshots/overview-light.png) |
+| ![Credentials](screenshots/credentials.png) | ![Signed out](screenshots/signed-out.png) |
+| ![Settings](screenshots/settings.png) | |
+
+Regenerate them from `packages/desktop` with:
+
+```sh
+cargo run --features rune/tooling -- --scene overview --size 1200x780 --snap overview.png
+```
