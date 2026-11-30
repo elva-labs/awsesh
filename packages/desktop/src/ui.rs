@@ -324,6 +324,50 @@ fn list_row_metrics(compact: bool) -> (f32, f32) {
     if compact { (48., 3.) } else { (74., 6.) }
 }
 
+fn account_list_row(
+    compact: bool,
+    glyph: &'static Icon,
+    glyph_color: Color,
+    title: El,
+    subtitle: impl Into<String>,
+    c: &crate::theme::Colors,
+) -> El {
+    let subtitle = subtitle.into();
+    row()
+        .h(list_row_metrics(compact).0)
+        .w_full()
+        .px(12.)
+        .gap(12.)
+        .center_y()
+        .radius(6.)
+        .child(icon(glyph, if compact { 18. } else { 22. }).color(glyph_color))
+        .child(
+            col()
+                .grow(1.)
+                .min_w(0.)
+                .gap(if compact { 2. } else { 7. })
+                .child(title)
+                .child(
+                    text(&subtitle)
+                        .font(SMALL.mono())
+                        .color(c.muted)
+                        .truncate()
+                        .help_when_truncated(subtitle),
+                ),
+        )
+}
+
+fn account_row_metadata(primary: El, secondary: El) -> El {
+    col()
+        .w_frac(0.22)
+        .max_w(150.)
+        .min_w(0.)
+        .shrink()
+        .gap(2.)
+        .child(primary.align(rune::Align::End))
+        .child(secondary.align(rune::Align::End))
+}
+
 fn disabled_button(
     key: &str,
     title: &str,
@@ -755,7 +799,6 @@ fn section_target(key: &str) -> Option<String> {
 
 fn account_row(s: &Sesh, position: usize, index: usize, c: &crate::theme::Colors) -> El {
     let compact = s.appearance.compact_accounts;
-    let (height, _) = list_row_metrics(compact);
     let account = &s.data.accounts[index];
     let selected = s.selected == Some(position) || s.marked.contains(&account.account_id);
     let account_id = account.account_id.clone();
@@ -768,14 +811,35 @@ fn account_row(s: &Sesh, position: usize, index: usize, c: &crate::theme::Colors
         .dragging
         .as_ref()
         .is_some_and(|drag| drag.active && drag.ids.contains(&account_id));
-    row()
-        .key(key)
-        .h(height)
-        .w_full()
-        .px(12.)
-        .gap(12.)
-        .center_y()
-        .radius(6.)
+    let authenticated = s.authenticated();
+    let row = account_list_row(
+        compact,
+        &BUILDING,
+        if selected {
+            c.accent
+        } else if authenticated {
+            c.success
+        } else {
+            c.muted
+        },
+        label(
+            &title,
+            if selected {
+                c.selected_text
+            } else if authenticated {
+                c.text
+            } else {
+                c.muted
+            },
+        ),
+        account
+            .last_profile
+            .as_ref()
+            .map(|profile| format!("{account_id} · {profile}"))
+            .unwrap_or_else(|| account_id.clone()),
+        c,
+    );
+    row.key(key)
         .fill(if selected {
             c.selection
         } else {
@@ -788,43 +852,6 @@ fn account_row(s: &Sesh, position: usize, index: usize, c: &crate::theme::Colors
         .focusable(true)
         .focus_ring(2., -2., c.accent)
         .opacity(if dragging { 0.3 } else { 1. })
-        .child(
-            icon(&BUILDING, if compact { 18. } else { 22. }).color(if selected {
-                c.accent
-            } else if s.authenticated() {
-                c.success
-            } else {
-                c.muted
-            }),
-        )
-        .child(
-            col()
-                .grow(1.)
-                .min_w(0.)
-                .gap(if compact { 2. } else { 7. })
-                .child(label(
-                    &title,
-                    if selected {
-                        c.selected_text
-                    } else if s.authenticated() {
-                        c.text
-                    } else {
-                        c.muted
-                    },
-                ))
-                .child(
-                    text(
-                        account
-                            .last_profile
-                            .as_ref()
-                            .map(|profile| format!("{} · {profile}", account.account_id))
-                            .unwrap_or_else(|| account.account_id.clone()),
-                    )
-                    .font(SMALL.mono())
-                    .color(c.muted)
-                    .truncate(),
-                ),
-        )
         .children(
             s.data
                 .credentials
@@ -1177,7 +1204,7 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
 
 fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
     let compact = s.appearance.compact_accounts;
-    let (height, gap) = list_row_metrics(compact);
+    let (_, gap) = list_row_metrics(compact);
     let mut rows = col().w_full().gap(gap);
     for (position, index) in s.visible().iter().copied().enumerate() {
         let credential = &s.data.credentials[index];
@@ -1205,38 +1232,46 @@ fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
         } else {
             s.marked_credentials.contains(&key)
         };
+        let account_name = if credential.account_name.trim().is_empty() {
+            &credential.account_id
+        } else {
+            &credential.account_name
+        };
+        let subtitle = if account_name == &credential.account_id {
+            credential.profile_name.clone()
+        } else {
+            format!("{} · {}", credential.account_id, credential.profile_name)
+        };
         rows = rows.child(
-            row()
-                .key(format!("account-{position}"))
-                .w_full()
-                .h(height)
-                .px(12.)
-                .gap(12.)
-                .center_y()
-                .radius(6.)
-                .fill(if selected {
-                    c.selection
-                } else {
-                    Color::TRANSPARENT
-                })
-                .hover(c.text.alpha(0.035))
-                .role("row")
-                .label(&credential.profile_name)
-                .focus_selected(selected)
-                .focusable(true)
-                .child(icon(&TERMINAL, if compact { 18. } else { 22. }).color(c.muted))
-                .child(
-                    col()
-                        .grow(1.)
-                        .min_w(0.)
-                        .gap(if compact { 2. } else { 7. })
-                        .child(label(&credential.profile_name, c.text))
-                        .child(small(
-                            format!("{} · {}", credential.account_name, credential.role_name),
-                            c.muted,
-                        )),
-                )
-                .child(small(
+            account_list_row(
+                compact,
+                &TERMINAL,
+                if selected { c.accent } else { c.muted },
+                label(
+                    account_name,
+                    if selected { c.selected_text } else { c.text },
+                ),
+                subtitle,
+                c,
+            )
+            .key(format!("account-{position}"))
+            .fill(if selected {
+                c.selection
+            } else {
+                Color::TRANSPARENT
+            })
+            .hover(c.text.alpha(0.035))
+            .role("row")
+            .label(format!(
+                "{account_name}, profile {}",
+                credential.profile_name
+            ))
+            .focus_selected(selected)
+            .focusable(true)
+            .focus_ring(2., -2., c.accent)
+            .child(account_row_metadata(
+                small(&credential.role_name, c.muted).help_when_truncated(&credential.role_name),
+                small(
                     if credential.is_default {
                         "Default".into()
                     } else {
@@ -1247,14 +1282,15 @@ fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
                     } else {
                         c.secondary
                     },
-                ))
-                .on_press_tx(move |s: &mut Sesh, tx| s.select_account(position, tx))
-                .on_secondary_press(move |s: &mut Sesh, point, _| {
-                    s.context_menu = Some(ContextMenu {
-                        point,
-                        items: items.clone(),
-                    })
-                }),
+                ),
+            ))
+            .on_press_tx(move |s: &mut Sesh, tx| s.select_account(position, tx))
+            .on_secondary_press(move |s: &mut Sesh, point, _| {
+                s.context_menu = Some(ContextMenu {
+                    point,
+                    items: items.clone(),
+                })
+            }),
         );
     }
     if s.data.credentials.is_empty() {
@@ -1580,11 +1616,13 @@ fn access_set_details(s: &Sesh, cx: &Cx<Sesh>, k: &Kit, c: &crate::theme::Colors
         .key("access-profile-search");
     let mut visible = s.access_sets.visible_profiles(set).peekable();
     let no_matches = visible.peek().is_none();
+    let compact = s.appearance.compact_accounts;
+    let (_, gap) = list_row_metrics(compact);
     let mut profiles = col()
         .key("access-profile-scroll")
         .grow(1.)
         .min_h(0.)
-        .gap(4.)
+        .gap(gap)
         .w_full()
         .pb(16.)
         .scroll(ScrollSpec {
@@ -1594,52 +1632,51 @@ fn access_set_details(s: &Sesh, cx: &Cx<Sesh>, k: &Kit, c: &crate::theme::Colors
         .label("Access set profiles");
     for profile in visible {
         let account_name = profile.account_name();
-        let context = if account_name == profile.account_id {
-            format!("{} · {}", profile.role_name, profile.session_name)
+        let subtitle = if account_name == profile.account_id {
+            profile.alias.clone()
         } else {
-            format!(
-                "{} · {} · {}",
-                profile.account_id, profile.role_name, profile.session_name
-            )
+            format!("{} · {}", profile.account_id, profile.alias)
         };
         profiles = profiles.child(
-            row()
-                .key(format!("access-profile-{}", profile.alias))
-                .w_full()
-                .px(10.)
-                .py(9.)
-                .gap(8.)
-                .center_y()
-                .radius(6.)
-                .fill(c.element)
-                .child(icon(&BUILDING, 17.).color(c.muted))
-                .child(
-                    col()
-                        .grow(1.)
-                        .min_w(0.)
-                        .gap(3.)
-                        .child(text(account_name).font(LABEL).color(c.text).wrap())
-                        .child(text(&profile.alias).font(BODY).color(c.muted).wrap())
-                        .child(text(context).font(SMALL).color(c.muted).wrap()),
-                )
-                .child(
-                    button(
-                        format!("edit-access-profile-{}", profile.alias),
-                        "Edit",
-                        Command::EditAccessProfile(Some(profile.alias.clone())),
-                        c,
+            account_list_row(
+                compact,
+                &BUILDING,
+                c.muted,
+                label(account_name, c.text),
+                subtitle,
+                c,
+            )
+            .key(format!("access-profile-{}", profile.alias))
+            .role("listitem")
+            .label(format!("{account_name}, profile {}", profile.alias))
+            .child(account_row_metadata(
+                small(&profile.role_name, c.muted).help_when_truncated(&profile.role_name),
+                small(&profile.session_name, c.muted).help_when_truncated(&profile.session_name),
+            ))
+            .child(
+                row()
+                    .gap(6.)
+                    .child(
+                        button(
+                            format!("edit-access-profile-{}", profile.alias),
+                            "Edit",
+                            Command::EditAccessProfile(Some(profile.alias.clone())),
+                            c,
+                        )
+                        .px(8.)
+                        .label(format!("Edit profile {}", profile.alias)),
                     )
-                    .label(format!("Edit profile {}", profile.alias)),
-                )
-                .children(can_remove.then(|| {
-                    button(
-                        format!("remove-access-profile-{}", profile.alias),
-                        "Remove",
-                        Command::RemoveAccessProfile(profile.alias.clone()),
-                        c,
-                    )
-                    .label(format!("Remove profile {}", profile.alias))
-                })),
+                    .children(can_remove.then(|| {
+                        button(
+                            format!("remove-access-profile-{}", profile.alias),
+                            "Remove",
+                            Command::RemoveAccessProfile(profile.alias.clone()),
+                            c,
+                        )
+                        .px(8.)
+                        .label(format!("Remove profile {}", profile.alias))
+                    })),
+            ),
         );
     }
     let profiles = profiles
