@@ -1,8 +1,8 @@
 use super::{
     ACCESS_SET_LIST_WIDTH, BODY, BUILDING, CONTROL_HEIGHT, Combobox, ComboboxEffect, ComboboxEvent,
     ComboboxOption, Cx, El, FOLDER, HEADER, Key, Kit, LABEL, PLUS, SMALL, ScrollSpec, TITLE,
-    TextInput, button, col, disabled_button, dropdown_trigger, el, icon, icon_button, label, row,
-    switch, text,
+    TextInput, account_list_row, button, col, disabled_button, dropdown_trigger, el, icon,
+    icon_button, label, row, switch, text,
 };
 use crate::{
     Command, Sesh,
@@ -286,6 +286,7 @@ fn details(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &Colors) -> El {
             review,
             description.map_or(folder.as_str(), |description| &description.root),
             busy || editing,
+            s.appearance.compact_accounts,
             c,
         ));
     }
@@ -302,6 +303,7 @@ fn details(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &Colors) -> El {
                     &profile.account_id,
                     &profile.alias,
                     &[&profile.role_name, &scope],
+                    s.appearance.compact_accounts,
                     c,
                 ));
             }
@@ -324,57 +326,56 @@ fn alert(message: &str, c: &Colors) -> El {
         .role("alert")
 }
 
-fn profile_row(name: Option<&str>, id: &str, profile: &str, details: &[&str], c: &Colors) -> El {
+fn profile_row(
+    name: Option<&str>,
+    id: &str,
+    profile: &str,
+    details: &[&str],
+    compact: bool,
+    c: &Colors,
+) -> El {
     let title = name.unwrap_or(id);
     let subtitle = if title != id {
         format!("{id} · {profile}")
     } else {
         profile.to_owned()
     };
-    row()
-        .key(format!("workspace-profile-{profile}"))
-        .role("listitem")
-        .label(format!("{title}, profile {profile}"))
-        .h(48.)
-        .w_full()
-        .px(12.)
-        .gap(12.)
-        .center_y()
-        .radius(6.)
-        .hover(c.text.alpha(0.035))
-        .child(icon(&BUILDING, 18.).color(c.muted))
-        .child(
-            col()
-                .grow(1.)
-                .min_w(0.)
-                .gap(2.)
-                .child(label(title, c.text).help_when_truncated(title))
-                .child(
-                    text(&subtitle)
-                        .font(SMALL.mono())
-                        .color(c.muted)
-                        .truncate()
-                        .help_when_truncated(subtitle),
-                ),
-        )
-        .child(
-            col()
-                .w_frac(0.45)
-                .max_w(230.)
-                .min_w(0.)
-                .shrink()
-                .children(details.iter().map(|detail| {
-                    text(*detail)
-                        .font(SMALL)
-                        .color(c.muted)
-                        .truncate()
-                        .help_when_truncated(*detail)
-                        .align(rune::Align::End)
-                })),
-        )
+    account_list_row(
+        compact,
+        &BUILDING,
+        c.muted,
+        label(title, c.text).help_when_truncated(title),
+        subtitle,
+        c,
+    )
+    .key(format!("workspace-profile-{profile}"))
+    .role("listitem")
+    .label(format!("{title}, profile {profile}"))
+    .hover(c.text.alpha(0.035))
+    .child(
+        col()
+            .w_frac(0.45)
+            .max_w(230.)
+            .min_w(0.)
+            .shrink()
+            .children(details.iter().map(|detail| {
+                text(*detail)
+                    .font(SMALL)
+                    .color(c.muted)
+                    .truncate()
+                    .help_when_truncated(*detail)
+                    .align(rune::Align::End)
+            })),
+    )
 }
 
-fn review_details(review: &Review, expected_root: &str, disabled: bool, c: &Colors) -> El {
+fn review_details(
+    review: &Review,
+    expected_root: &str,
+    disabled: bool,
+    compact: bool,
+    c: &Colors,
+) -> El {
     let mut profiles = col().role("list").label("AWS targets");
     for target in &review.targets {
         profiles = profiles.child(profile_row(
@@ -386,6 +387,7 @@ fn review_details(review: &Review, expected_root: &str, disabled: bool, c: &Colo
                 &format!("{} · SSO {}", target.session_name, target.sso_region),
                 &target.start_url,
             ],
+            compact,
             c,
         ));
     }
