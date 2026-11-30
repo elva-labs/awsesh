@@ -1403,6 +1403,7 @@ impl Sesh {
     }
 
     fn open_session(&mut self, name: String, tx: &mut Tx) {
+        tx.instant();
         if self.data.session.as_ref() == Some(&name)
             && self.initialized
             && !self.data.accounts.is_empty()
@@ -1628,12 +1629,14 @@ impl Sesh {
             Command::Session(name) => self.open_session(name, tx),
             Command::Inspect => { if self.selected.is_none() { self.selected = Some(0); } self.inspect(); tx.focus("role-trigger", true); }
             Command::Accounts | Command::Credentials | Command::Settings => {
+                tx.instant();
                 self.reset_search(tx); self.account = None;
                 self.screen = match command { Command::Credentials => Screen::Credentials, Command::Settings => Screen::Settings, _ => Screen::Accounts };
                 self.request("snapshot", json!({"name": name}));
                 if self.screen == Screen::Settings { self.request("getAppearance", json!({})); self.request("wslStatus", json!({})); }
             }
             Command::AccessSets => {
+                tx.instant();
                 self.reset_search(tx);
                 self.account = None;
                 self.screen = Screen::AccessSets;
@@ -1641,6 +1644,7 @@ impl Sesh {
                 self.focus_search(tx);
             }
             Command::SelectAccessSet(name) => {
+                tx.instant();
                 if self.access_sets.selected.as_ref() != Some(&name) {
                     self.access_sets.profile_search.clear();
                     tx.scroll_to_instant("access-profile-scroll", 0., 0.);
@@ -2794,6 +2798,8 @@ mod tests {
         runtime.frame(1. / 60.);
         assert!(runtime.state.screen == Screen::Settings);
         assert!(!runtime.state.palette);
+        assert_eq!(runtime.presented("settings").expect("Settings screen").1, 1.);
+        assert!(runtime.presented("account-list").is_none());
     }
 
     #[test]
