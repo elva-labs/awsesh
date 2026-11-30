@@ -2,7 +2,7 @@ import type { LastSetCredential } from "@awsesh/core"
 import { cmd } from "./cmd"
 import { UI } from "../ui"
 import { getAwsesh } from "@/instance"
-import { printSessionInfo } from "@/util/styled-output"
+import { printSessionInfo, printSessionList } from "@/util/styled-output"
 
 export const whoami = cmd<{ json: boolean }>({
   command: "whoami",
@@ -51,10 +51,9 @@ export const whoami = cmd<{ json: boolean }>({
       const result = current.kind === "access-set" ? { accessSet: current.name, profiles } : { profiles }
       UI.println(JSON.stringify(result, null, 2))
     } else {
-      UI.println(current.kind === "access-set" ? `Access set: ${current.name}` : "Active AWS profiles:")
-      for (const profile of profiles) {
-        UI.println(`  ${profile.profileName}  ${profile.sessionName} / ${profile.accountName} (${profile.accountId}) / ${profile.roleName} / ${profile.region}`)
-      }
+      printSessionList(profiles, current.kind === "access-set"
+        ? { label: "Access set", value: current.name }
+        : { label: "Active profiles", value: String(profiles.length) })
     }
   },
 })
