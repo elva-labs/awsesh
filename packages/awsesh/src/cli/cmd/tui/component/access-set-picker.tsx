@@ -57,6 +57,7 @@ export function useAccessSetPicker() {
   }
 
   async function pickBinding(
+    profiles: readonly ProfileBinding[],
     current: ProfileBinding | undefined,
     setStatus: (status: string) => void,
   ): Promise<Omit<ProfileBinding, "alias"> | undefined> {
@@ -78,11 +79,12 @@ export function useAccessSetPicker() {
       accounts = (await workflow.refreshAccounts(session.name)).accounts
     }
     if (!accounts.length) await refreshAccounts()
+    const occupiedAccounts = new Set(profiles.filter(({ alias }) => alias !== current?.alias).map(({ accountId }) => accountId))
     const previousAccount = current?.sessionName === session.name ? current.accountId : undefined
     const account = await selectWithRefresh<Account>(
       "Choose AWS account",
       "accounts",
-      () => accounts.map((account) => ({
+      () => accounts.filter(({ accountId }) => !occupiedAccounts.has(accountId)).map((account) => ({
         title: account.name,
         footer: account.accountId,
         value: account,

@@ -1,11 +1,12 @@
 import { TextAttributes } from "@opentui/core"
-import { useRenderer, useTerminalDimensions } from "@opentui/solid"
-import { createMemo, createSignal, onMount, Show } from "solid-js"
-import type { ProfileBinding, ProfileGroup } from "@awsesh/core"
-import { executeAccessSet } from "../../access-sets"
+import { useTerminalDimensions } from "@opentui/solid"
+import { createMemo, createResource, createSignal, onMount, Show } from "solid-js"
+import { createWorkflow, type ProfileBinding, type ProfileGroup } from "@awsesh/core"
 import { useAccessSetPicker } from "../component/access-set-picker"
+import { useAWS } from "../context/aws"
 import { useAwsesh } from "../context/awsesh"
 import { useCommand } from "../context/command"
+import { useCredentials } from "../context/credentials"
 import { useKeybind } from "../context/keybind"
 import { useRoute } from "../context/route"
 import { useTheme } from "../context/theme"
@@ -25,11 +26,14 @@ export function AccessSetsScreen() {
   const command = useCommand()
   const keybind = useKeybind()
   const { theme } = useTheme()
-  const { profileGroups, profileSets } = useAwsesh()
+  const awsesh = useAwsesh()
+  const { accounts, profileGroups, profileSets } = awsesh
+  const aws = useAWS()
+  const credentials = useCredentials()
+  const workflow = createWorkflow(awsesh)
   const dialog = useDialog()
   const toast = useToast()
   const picker = useAccessSetPicker()
-  const renderer = useRenderer()
   const dimensions = useTerminalDimensions()
 
   const [sets, setSets] = createSignal<ProfileGroup[]>([])
@@ -38,14 +42,25 @@ export function AccessSetsScreen() {
   const [selectedAlias, setSelectedAlias] = createSignal<string>()
   const [status, setStatus] = createSignal("Loading access sets…")
   const [loadError, setLoadError] = createSignal<string>()
+  const [assumeError, setAssumeError] = createSignal<string>()
   const [busy, setBusy] = createSignal(false)
   const detail = createMemo(() => sets().find(({ name }) => name === detailName()))
+  const [accountNames] = createResource(detail, async (set) => {
+    const sessions = new Set(set.profiles.map(({ sessionName }) => sessionName))
+    const entries = await Promise.all([...sessions].map(async (name) => {
+      const cache = await accounts.get(name).catch(() => undefined)
+      const names = new Map(cache?.accounts.map(({ accountId, name }) => [accountId, name]))
+      return { name, names }
+    }))
+    return new Map(entries.map(({ name, names }) => [name, names]))
+  })
   const selectedSet = () => detail() ?? sets().find(({ name }) => name === selectedName())
   const compact = () => dimensions().width < 58
 
   async function run(action: () => Promise<void>) {
     if (busy()) return
     setBusy(true)
+    setAssumeError(undefined)
     try {
       await action()
     } catch (error) {
@@ -75,10 +90,12 @@ export function AccessSetsScreen() {
     setSelectedName(name)
     setSelectedAlias(undefined)
     setDetailName(name)
+    setAssumeError(undefined)
   }
 
   function back() {
     if (busy()) return
+    setAssumeError(undefined)
     if (detail()) setDetailName(undefined)
     else route.navigate({ type: "sso-select" })
   }
@@ -107,7 +124,7 @@ export function AccessSetsScreen() {
   }
 
   async function pickMember(profiles: readonly ProfileBinding[]): Promise<ProfileBinding | undefined> {
-    const binding = await picker.pickBinding(undefined, setStatus)
+    const binding = await picker.pickBinding(profiles, undefined, setStatus)
     if (!binding) return
     const alias = await promptAlias(binding, profiles)
     if (alias !== null) return { alias, ...binding }
@@ -160,7 +177,7 @@ export function AccessSetsScreen() {
       if (alias === null || alias === member.alias) return
       replacement = { ...member, alias }
     } else if (action === "change") {
-      const binding = await picker.pickBinding(member, setStatus)
+      const binding = await picker.pickBinding(set.profiles, member, setStatus)
       if (!binding) return
       replacement = { alias: member.alias, ...binding }
     } else {
@@ -201,16 +218,19 @@ export function AccessSetsScreen() {
     toast.show({ variant: "success", message: "Access set deleted" })
   }
 
-  async function openShell(set: ProfileGroup) {
-    await renderer.suspend()
-    let code: number
+  async function assumeSet(set: ProfileGroup) {
+    setStatus(`Assuming ${set.name}…`)
     try {
-      process.stderr.write(`Access set: ${set.name}. Choose an AWS profile with --profile <alias>.\n`)
-      code = await executeAccessSet(set.name)
-    } finally {
-      await renderer.resume()
+      const active = await workflow.assumeAccessSet(set.name)
+      await aws.refreshActiveCredentials()
+      const latest = active.toSorted((left, right) => Date.parse(right.expiration) - Date.parse(left.expiration))[0]
+      if (latest) {
+        credentials.set({ ...latest, region: latest.region ?? "" })
+      }
+      toast.show({ variant: "success", message: `Assumed access set "${set.name}"` })
+    } catch (error) {
+      setAssumeError(error instanceof Error ? error.message : String(error))
     }
-    if (code !== 0) throw new Error(`Scoped shell exited with status ${code}.`)
   }
 
   command.register(() => {
@@ -245,12 +265,12 @@ export function AccessSetsScreen() {
         onSelect: () => { if (current && member && available) void run(() => editMember(current, member)) },
       },
       {
-        id: "access-set.shell",
-        title: "Open Scoped Shell",
+        id: "access-set.assume",
+        title: "Assume Access Set",
         category,
         keybind: "access_set_open",
         disabled: !set || !available,
-        onSelect: () => { if (set && available) void run(() => openShell(set)) },
+        onSelect: () => { if (set && available) void run(() => assumeSet(set)) },
       },
       {
         id: "access-set.delete",
@@ -279,19 +299,27 @@ export function AccessSetsScreen() {
     subtitle: set.profiles.map(({ alias }) => alias).join("  ·  "),
   })))
   const memberItems = createMemo((): FilterableListItem<ProfileBinding>[] => (detail()?.profiles ?? []).map((member) => {
-    const roleInFooter = member.roleName.length <= Math.floor(dimensions().width / 3)
+    const name = accountNames()?.get(member.sessionName)?.get(member.accountId)
+    const subtitle = [member.alias]
+    if (name) subtitle.push(member.accountId)
+    subtitle.push(member.roleName, member.sessionName)
     return {
       id: member.alias,
-      title: member.alias,
+      title: name || `Account ${member.accountId}`,
       value: member,
-      footer: roleInFooter ? member.roleName : undefined,
-      subtitle: `${member.accountId}  ·  ${member.sessionName}${roleInFooter ? "" : `  ·  ${member.roleName}`}`,
+      subtitle: subtitle.join(" · "),
     }
   }))
 
   return (
     <Layout
-      header={<Header title="Access sets" subtitle={sets().length === 1 ? "1 set" : `${sets().length} sets`} showVersion={!compact()} />}
+      header={
+        <Show when={detail()} fallback={
+          <Header title="Access sets" subtitle={sets().length === 1 ? "1 set" : `${sets().length} sets`} showVersion={!compact()} />
+        }>
+          {(set) => <Header title={`Access sets - ${set().name}`} subtitle={memberCount(set().profiles)} showVersion={!compact()} />}
+        </Show>
+      }
       footer={
         <Footer showCredentials={false} right={
           <KeybindHint keybind={keybind.print("command_list")} label="More" onClick={() => command.show()} />
@@ -309,7 +337,7 @@ export function AccessSetsScreen() {
             </Show>
             <KeybindHint keybind={keybind.print("access_set_add")} label={detail() ? (compact() ? "Add" : "Add profile") : "Create"} onClick={() => command.trigger("access-set.add")} />
             <Show when={selectedSet() && dimensions().width >= 42}>
-              <KeybindHint keybind={keybind.print("access_set_open")} label="Shell" onClick={() => command.trigger("access-set.shell")} />
+              <KeybindHint keybind={keybind.print("access_set_open")} label="Assume" onClick={() => command.trigger("access-set.assume")} />
             </Show>
           </Show>
         </Footer>
@@ -325,7 +353,7 @@ export function AccessSetsScreen() {
             <Show when={sets().length > 0} fallback={
               <box paddingLeft={1} paddingTop={1} paddingRight={1} gap={1}>
                 <text fg={theme.text} attributes={TextAttributes.BOLD}>No access sets yet</text>
-                <text fg={theme.textMuted}>Group named AWS profiles for use in a scoped shell.</text>
+                <text fg={theme.textMuted}>Group named AWS profiles to assume together.</text>
                 <KeybindHint keybind={keybind.print("access_set_add")} label="Create your first access set" onClick={() => command.trigger("access-set.add")} />
               </box>
             }>
@@ -340,24 +368,26 @@ export function AccessSetsScreen() {
               />
             </Show>
           }>
-            {(set) => <>
-              <box paddingLeft={1} paddingRight={1} paddingTop={1} flexShrink={0}>
-                <text fg={theme.accent} attributes={TextAttributes.BOLD} wrapMode="none">{set().name}</text>
-                <text fg={theme.textMuted}>{memberCount(set().profiles)} · Shell: --profile &lt;alias&gt;</text>
-              </box>
+            {(set) => (
               <FilterableList
                 items={memberItems()}
                 onMove={(item) => setSelectedAlias(item.id)}
                 onEmpty={() => setSelectedAlias(undefined)}
                 onSelect={(item) => run(() => editMember(set(), item.value))}
-                showFilter={false}
+                filterPlaceholder="Search accounts, profiles or roles…"
+                emptyMessage="No profiles match your search."
               />
-            </>}
+            )}
           </Show>
         </Show>
         <Show when={status()}>
           <box paddingLeft={1} paddingRight={1} flexShrink={0}>
             <text fg={theme.textMuted}>{status()}</text>
+          </box>
+        </Show>
+        <Show when={assumeError()}>
+          <box paddingLeft={1} paddingRight={1} flexShrink={0}>
+            <text fg={theme.error} wrapMode="word">{assumeError()}</text>
           </box>
         </Show>
       </Show>
