@@ -96,11 +96,11 @@ export function createProfileSets(access: ProfileSessionAccess) {
     return session
   }
 
-  async function resolveTargets(profiles: readonly ProfileBinding[]) {
+  async function resolveTargets(profiles: readonly ProfileBinding[], regions?: ReadonlyMap<string, string>) {
     const bindings = readProfileBindings(profiles)
     return Promise.all(bindings.map(async (profile) => {
       const session = await sessionFor(profile)
-      const region = session.defaultRegion
+      const region = regions?.get(profile.alias) ?? session.defaultRegion
       if (!/^[a-z]{2}(?:-[a-z]+)+-\d+$/.test(region)) {
         throw new Error(`Invalid default region for SSO session ${JSON.stringify(session.name)}`)
       }

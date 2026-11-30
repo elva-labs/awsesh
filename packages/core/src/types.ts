@@ -85,6 +85,29 @@ export interface WorkspaceTarget extends ProfileBinding {
   ssoRegion: string
 }
 
+export interface WorkspaceOrganization {
+  startUrl: string
+  ssoRegion: string
+}
+
+export interface WorkspaceProfile {
+  alias: string
+  accountId: string
+  roleName: string
+  org: string
+  /** A region pinned by the shared declaration, when present. */
+  region?: string
+}
+
+export interface WorkspaceDescription {
+  root: string
+  name: string
+  kind: "personal" | "shared"
+  profiles: WorkspaceProfile[]
+  /** Portable SSO identities; empty for personal and legacy shared bindings. */
+  organizations: Record<string, WorkspaceOrganization>
+}
+
 export interface WorkspaceBinding {
   root: string
   /** Pass this revision to trust() when approving targets shown in a client. */

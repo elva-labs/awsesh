@@ -133,26 +133,54 @@ returns their `ActiveCredential` records. It leaves the default profile alone.
 
 ### Workspace Bindings
 
-`awsesh.workspaces.bind(directory, name)` binds a directory to a saved access
-set; `unbind(directory)` removes that personal binding. For a shared
-[`.sesh/workspace.json`](../../README.md#workspace-bindings), use
-`mapOrganization(org, sessionName)` to map a portable organization name to a
-local SSO session. The nearest personal binding takes precedence over any shared
-declaration within the current Git checkout (or among ancestors outside Git).
+`awsesh.workspaces` is also available as `createWorkflow(awsesh).workspaces`.
+Lookups use real paths and walk from the supplied directory toward the root of
+the current Git checkout (or the filesystem root outside Git). The nearest
+personal binding takes precedence over shared declarations; otherwise the
+nearest shared declaration wins.
 
-`inspect(directory)` returns the effective `WorkspaceBinding` (including its
-source, resolved targets, and trust status), or `undefined` if no binding exists.
-Call `trust(directory)` to record local approval after reviewing the targets.
-`withEnvironment(directory, { credentialCommand }, run)` rejects unapproved or
-changed grants; it uses the same isolated environment and credential helper
-contract as `profileSets.withEnvironment`.
+| Method | Contract |
+| --- | --- |
+| `bind(folder, setName): Promise<void>` | Explicitly bind this exact folder to an existing local access set and approve its current targets. Rebinding replaces the local binding. The workspace follows edits to that set, but changed targets require approval. |
+| `unbind(folder): Promise<void>` | Remove the personal binding at this exact folder. A shared or inherited binding may become effective. |
+| `share(folder, setName): Promise<void>` | Write or replace this exact folder’s `.sesh/workspace.json` with a portable snapshot of an existing access set. Removes a personal override at the same folder. It rejects unrelated content and symlinks at the declaration path and does not approve the shared snapshot. To edit the snapshot from an access set, edit the set and share it again. |
+| `describe(folder): Promise<WorkspaceDescription \| undefined>` | Return `{ root, name, kind, profiles, organizations }` for discovery without requiring a local SSO session or mapping. Each profile has `{ alias, accountId, roleName, org, region? }`; `kind` is `"personal"` or `"shared"`. For personal bindings, `org` is the local session name. `organizations` is empty for personal and legacy shared bindings. |
+| `inspect(folder): Promise<WorkspaceBinding \| undefined>` | Return `{ root, revision, source, targets, trust }` with resolved local sessions and regions. `trust` is `"untrusted"`, `"changed"`, or `"trusted"`. Resolution errors, including missing or ambiguous mappings and invalid definitions, are reported as rejections. |
+| `mapOrganization(org, sessionName): Promise<void>` | Record an explicit mapping to an existing local SSO session. When a portable identity is present, resolution requires that the mapped session match it. |
+| `trust(folder, revision?): Promise<WorkspaceBinding>` | Approve the resolved workspace and return it with `trust: "trusted"`. Pass the revision from `inspect` to reject a stale review. |
+| `withEnvironment(folder, { credentialCommand, env? }, run): Promise<T>` | Run `run(env)` with only the approved, pinned profiles in an isolated AWS environment, using the same credential helper contract as `profileSets.withEnvironment`. Rejects unapproved or changed grants. |
+| `createWorkflow(awsesh).assumeWorkspace(folder): Promise<ActiveCredential[]>` | Explicitly assume an approved workspace and persist its named profiles. Uses the same all-member credential write and selection tracking as `assumeAccessSet`; `whoami` reports the set name and the default profile is left alone. Rejects unapproved or changed grants. |
+
+`describe` and `inspect` return `undefined` when no binding exists. Discovery,
+inspection, sharing and approval do not authenticate, request credentials, or
+modify AWS credential files.
+
+Sharing writes a version 2 declaration with the set `name`, `organizations`
+(portable IDs mapped to `{ startUrl, ssoRegion }`), and `profiles` (full account
+IDs, aliases, roles, organization IDs and pinned regions). A pinned region
+comes from the author’s account-region preference, falling back to the
+author’s session default. Both workspace assume and scoped execution use that
+region regardless of the consumer’s defaults or preferences. The file contains
+no local session names, tokens, or credentials. With no explicit mapping, a
+portable identity resolves automatically when exactly one local session matches
+the SSO region and HTTPS start URL (ignoring trailing slashes). A matching name
+alone does not resolve an organization.
+
+Version 1 declarations still require explicit organization mappings and use
+the folder’s name for discovery and selection tracking. They can omit per-profile
+regions, in which case workspace activation and scoped execution use the mapped
+session’s default. Existing approvals remain valid for unchanged targets.
+
+Persistent activation uses the same profile ownership checks as a saved access
+set. If an edited workspace points an alias at a different account, role, or
+local SSO session, clear the previously tracked profile before assuming it.
 
 ### Editor and desktop integrations
 
-`createWorkflow(awsesh).workspaces` exposes the same API. Pass the folder the
-user is working in: an editor's selected workspace folder, the TUI's launch
-directory, or a directory chosen in the desktop app. For multi-root editors,
-resolve each folder separately. Inspection does not log in or change AWS files.
+Pass the folder the user is working in: an editor's selected workspace folder,
+the TUI's launch directory, or a directory chosen in the desktop app. For
+multi-root editors, resolve each folder separately. Use `describe` to recommend
+the configured set before the user maps organizations or signs in.
 
 ```ts
 const binding = await workflow.workspaces.inspect(folder)
