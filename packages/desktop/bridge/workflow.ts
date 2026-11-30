@@ -1,5 +1,6 @@
 import { homedir } from "node:os"
 import path from "node:path"
+import fs from "node:fs/promises"
 import { createAwsesh, createWorkflow, type ProfileBinding, type ProfileGroup } from "@awsesh/core"
 
 export const configDir = path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), ".config"), "awsesh")
@@ -19,6 +20,35 @@ function string(value: unknown): string {
 
 function optional(value: unknown): string | undefined {
   return value === undefined || value === null ? undefined : string(value)
+}
+
+function workspaceFolder(value: unknown): string {
+  const folder = string(value)
+  if (process.platform === "win32") {
+    if (/^[\\/]{2}(wsl\$|wsl\.localhost)[\\/]/i.test(folder)) {
+      throw new Error("Enable Use WSL workspace in Settings and enter an absolute Linux path for the default distribution.")
+    }
+    if (/^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i.test(folder)) return folder
+    throw new Error("Enter a full Windows folder path, including the drive or network share.")
+  }
+  if (path.isAbsolute(folder)) return folder
+  throw new Error("Enter an absolute folder path beginning with /.")
+}
+
+async function canonicalFolder(value: unknown) {
+  const folder = await fs.realpath(workspaceFolder(value))
+  if (!(await fs.stat(folder)).isDirectory()) throw new Error(`Not a folder: ${folder}`)
+  return folder
+}
+
+async function browseWorkspaceFolders(value: unknown) {
+  const folder = await canonicalFolder(value ?? homedir())
+  const parent = path.dirname(folder)
+  const folders = (await fs.readdir(folder, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory() && !entry.name.startsWith("."))
+    .sort((first, second) => first.name.localeCompare(second.name))
+    .map((entry) => ({ name: entry.name, path: path.join(folder, entry.name) }))
+  return { folder, parent: folder === parent ? null : parent, folders }
 }
 
 function profiles(value: unknown): ProfileBinding[] {
@@ -96,6 +126,27 @@ export async function dispatchWorkflow(operation: string, args: Record<string, u
   const role = optional(args.role)
   switch (operation) {
     case "snapshot": return workflow.snapshot(name)
+    case "browseWorkspaceFolders": return browseWorkspaceFolders(args.folder)
+    case "describeWorkspace": {
+      const folder = await canonicalFolder(args.folder)
+      try {
+        return { folder, description: await awsesh.workspaces.describe(folder) }
+      } catch (error) {
+        if (!(error instanceof Error)) throw error
+        return { folder, descriptionError: error.message }
+      }
+    }
+    case "inspectWorkspace": return awsesh.workspaces.inspect(workspaceFolder(args.folder))
+    case "trustWorkspace": return awsesh.workspaces.trust(workspaceFolder(args.folder), string(args.revision))
+    case "mapWorkspaceOrganization": return awsesh.workspaces.mapOrganization(string(args.org), string(args.sessionName))
+    case "attachWorkspace": {
+      const folder = workspaceFolder(args.folder)
+      const setName = string(name)
+      if (args.kind === "personal") return awsesh.workspaces.bind(folder, setName)
+      if (args.kind === "shared") return awsesh.workspaces.share(folder, setName)
+      throw new Error("Expected a personal or shared binding")
+    }
+    case "assumeWorkspace": return workflow.assumeWorkspace(workspaceFolder(args.folder))
     case "listAccessSets": return withAccountNames(await awsesh.profileGroups.list())
     case "saveAccessSet": return updateAccessSet(string(name), args, false)
     case "removeAccessSet": return updateAccessSet(string(name), args, true)

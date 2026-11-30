@@ -267,6 +267,12 @@ Use a workspace binding to recommend the named AWS profiles needed to work
 in a directory. Opening the folder suggests the set; it does not change
 credentials until you choose **Assume**.
 
+In the **TUI**, launch Sesh in the project (or a subfolder) and press `w` from
+Sessions to review its recommendation. In the **desktop app**, open
+**Workspaces**, choose the project folder, and select **Use folder**. Both
+interfaces let you create or edit the binding, choose its visibility, and
+attach a saved access set or create one as part of the flow.
+
 - **Personal:** `awsesh workspace bind delivery` links this folder to your
   saved `delivery` access set without modifying the repo.
 - **Shared:** `awsesh workspace bind delivery --shared` writes the access set
