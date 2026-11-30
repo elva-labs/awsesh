@@ -54,7 +54,7 @@ async function inspectNamedProfiles(awsDir: string, targets: ReadonlyMap<string,
       throw new Error(`AWS config profile ${profile} already exists`)
     }
   }
-  return { credentialsFile, content, sections }
+  return content
 }
 
 function serializeProfile({ profileName, credentials, region }: NamedProfile, newline: string): string {
@@ -101,69 +101,71 @@ async function resolveCredentialsFile(file: string, content: string | undefined)
   return file
 }
 
+async function commitProfileChange(
+  credentialsFile: string,
+  original: string | undefined,
+  updated: string,
+  commit: () => Promise<void>,
+): Promise<void> {
+  const file = await resolveCredentialsFile(credentialsFile, original)
+  if (await readIfPresent(file) !== original) throw new Error("AWS credentials file changed during the operation")
+  await writePrivateFileAtomically(file, updated)
+  try {
+    await commit()
+  } catch (error) {
+    try {
+      if (await readIfPresent(file) !== updated) throw new Error("AWS credentials file changed after the write")
+      if (original === undefined) await fs.unlink(file)
+      else await writePrivateFileAtomically(file, original)
+    } catch (rollbackError) {
+      throw new AggregateError([error, rollbackError], "Could not commit credential tracking or restore the AWS credentials file")
+    }
+    throw error
+  }
+}
+
 export namespace Credentials {
   /** @internal Check for collisions with profiles outside the requested bindings. */
   export async function checkNamedProfiles(awsDir: string, targets: ReadonlyMap<string, boolean>): Promise<void> {
     await inspectNamedProfiles(awsDir, targets)
   }
 
-  /** @internal Replace only the named sections and restore the original file if tracking fails. */
-  export async function writeNamedProfiles(
+  /** @internal Write profiles and restore the original file if tracking fails. */
+  export async function writeProfiles(
     awsDir: string,
     profiles: readonly NamedProfile[],
-    targets: ReadonlyMap<string, boolean>,
     commit: () => Promise<void>,
+    targets?: ReadonlyMap<string, boolean>,
   ): Promise<void> {
-    const { credentialsFile, content, sections } = await inspectNamedProfiles(awsDir, targets)
+    const credentialsFile = path.join(awsDir, "credentials")
+    const content = targets ? await inspectNamedProfiles(awsDir, targets) : await readIfPresent(credentialsFile)
     const original = content ?? ""
     const newline = original.includes("\r\n") ? "\r\n" : "\n"
     const replacements = new Map(profiles.map((profile) => [profile.profileName, serializeProfile(profile, newline)]))
-    const updated = replaceProfileSections(original, sections, replacements, newline)
+    const updated = replaceProfileSections(original, profileSections(original), replacements, newline)
 
     await fs.mkdir(awsDir, { recursive: true })
-    const file = await resolveCredentialsFile(credentialsFile, content)
-    if (await readIfPresent(file) !== content) throw new Error("AWS credentials file changed during access set activation")
-    await writePrivateFileAtomically(file, updated)
-    try {
-      await commit()
-    } catch (error) {
-      try {
-        if (await readIfPresent(file) !== updated) throw new Error("AWS credentials file changed after access set activation")
-        if (content === undefined) await fs.unlink(file)
-        else await writePrivateFileAtomically(file, content)
-      } catch (rollbackError) {
-        throw new AggregateError([error, rollbackError], "Could not track access set credentials or restore the AWS credentials file")
-      }
-      throw error
-    }
+    await commitProfileChange(credentialsFile, content, updated, commit)
   }
 
   export async function write(options: WriteCredentialsOptions): Promise<void> {
-    const { awsDir, profileName } = options
-    const credentialsPath = path.join(awsDir, "credentials")
-
-    await fs.mkdir(awsDir, { recursive: true })
-    const content = await readIfPresent(credentialsPath)
-    const original = content ?? ""
-    const newline = original.includes("\r\n") ? "\r\n" : "\n"
-    const replacements = new Map([[profileName, serializeProfile(options, newline)]])
-    const updated = replaceProfileSections(original, profileSections(original), replacements, newline)
-    await writePrivateFileAtomically(await resolveCredentialsFile(credentialsPath, content), updated)
+    await writeProfiles(options.awsDir, [options], async () => {})
   }
 
   export async function removeProfile(options: RemoveProfileOptions): Promise<void> {
     await removeProfiles({ awsDir: options.awsDir, profileNames: [options.profileName] })
   }
 
-  export async function removeProfiles(options: RemoveProfilesOptions): Promise<void> {
+  export async function removeProfiles(options: RemoveProfilesOptions, commit: () => Promise<void> = async () => {}): Promise<void> {
     const { awsDir } = options
     const replacements = new Map(Array.from(options.profileNames, (name) => [name, ""]))
-    if (replacements.size === 0) return
+    if (replacements.size === 0) return commit()
     const credentialsPath = path.join(awsDir, "credentials")
     const content = await readIfPresent(credentialsPath)
-    if (content === undefined) return
+    if (content === undefined) return commit()
     const updated = replaceProfileSections(content, profileSections(content), replacements, "\n")
-    if (updated !== content) await writePrivateFileAtomically(await fs.realpath(credentialsPath), updated)
+    if (updated === content) return commit()
+    await commitProfileChange(credentialsPath, content, updated, commit)
   }
 
   export async function listProfiles(awsDir: string): Promise<string[]> {

@@ -140,14 +140,14 @@ export function createWorkflow(awsesh: Awsesh) {
   }
 
   async function snapshot(name?: string) {
-    const [sessions, selected, credentials, previous, lastSelected, lastSession] = await Promise.all([
+    const [sessions, selected, credentials, selection, lastSelected, lastSession] = await Promise.all([
       awsesh.sessions.list().then((sessions) => Promise.all(sessions.map(async (value) => ({
         ...value,
         authenticated: !!await awsesh.tokens.get(value.startUrl),
       })))),
       name ? session(name) : undefined,
       awsesh.activeCredentials.list(),
-      awsesh.lastSetCredential.get(),
+      awsesh.currentSelection.get(),
       awsesh.lastSelected.get(),
       awsesh.lastSession.get(),
     ])
@@ -161,6 +161,7 @@ export function createWorkflow(awsesh: Awsesh) {
       awsesh.lastAccountPerSession.get(selected.name),
     ])
     const [cache, roles, regions, profiles, layout, profileNames, lastAccount] = preferences ?? []
+    const previous = selection?.kind === "single" ? selection.credential : undefined
     const pinned = new Set(layout?.pinned)
     const credentialProfiles = new Map<string, string>()
     for (const credential of credentials) {
@@ -349,8 +350,10 @@ export function createWorkflow(awsesh: Awsesh) {
     async assumeRole(name: string, accountId: string, role: string) {
       const { value, token, accountName, region } = await prepareRole(name, accountId, role)
       const credentials = await awsesh.sso.getCredentials(value, token.token, accountId, role)
-      await awsesh.setCredential({ credentials, sessionName: name, accountId, accountName, roleName: role, region })
-      await awsesh.lastAccountPerSession.save(name, accountId)
+      await awsesh.setCredential({ credentials, sessionName: name, accountId, accountName, roleName: role, region }, {
+        validate: () => verifySignIn(value, roleScope(value, token), "role assumption"),
+        rememberAccount: true,
+      })
       return snapshot(name)
     },
     /** Write the saved set's named profiles and return their tracking metadata. */
@@ -375,7 +378,7 @@ export function createWorkflow(awsesh: Awsesh) {
           return { ...profile, credentials: credential, accountName, region }
         })
       ))
-      return awsesh.writeAccessSetCredentials(directory, credentials, async () => {
+      return awsesh.writeAccessSetCredentials(name, directory, credentials, async () => {
         const current = await awsesh.profileGroups.get(name)
         if (!current || JSON.stringify(current.profiles) !== JSON.stringify(group.profiles)) {
           throw new Error(`Access set ${name} changed during activation; try again`)

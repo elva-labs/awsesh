@@ -468,7 +468,7 @@ describe("createAwsesh", () => {
       expect(result).toBeUndefined();
     });
 
-    test("saves and retrieves last set credential", async () => {
+    test("saves and retrieves a tracked last set credential", async () => {
       const credential = {
         profileName: "dev",
         accountId: "123",
@@ -480,23 +480,49 @@ describe("createAwsesh", () => {
       };
 
       await awsesh.lastSetCredential.save(credential);
+      expect(await awsesh.lastSetCredential.get()).toBeUndefined();
+      await awsesh.activeCredentials.save({ ...credential, expiration: sampleCreds.expiration.toISOString(), isDefault: false });
+      await awsesh.lastSetCredential.save(credential);
       const result = await awsesh.lastSetCredential.get();
       expect(result).toEqual(credential);
     });
 
     test("clear removes last set credential", async () => {
-      await awsesh.lastSetCredential.save({
-        profileName: "dev",
+      await awsesh.setCredential({
+        credentials: sampleCreds,
         accountId: "123",
         accountName: "Dev",
         roleName: "Admin",
         sessionName: "session",
-        setAt: new Date().toISOString(),
       });
 
+      expect(await awsesh.lastSetCredential.get()).toBeDefined();
       await awsesh.lastSetCredential.clear();
       const result = await awsesh.lastSetCredential.get();
       expect(result).toBeUndefined();
+    });
+
+    test("reads valid legacy singles and reports anonymous tracked profiles after legacy expiry", async () => {
+      const directory = path.join(tempDataDir, "storage", "credentials");
+      await fs.mkdir(directory, { recursive: true });
+      const legacy = {
+        profileName: "default", accountId: "123", accountName: "Dev", roleName: "Admin", sessionName: "session",
+        setAt: new Date().toISOString(),
+      };
+      const original = { ...legacy, expiration: sampleCreds.expiration.toISOString(), isDefault: true };
+      const member = { ...original, profileName: "shared", accountId: "456", isDefault: false };
+      const activeFile = path.join(directory, "active.json");
+      await fs.writeFile(path.join(directory, "last-set.json"), JSON.stringify(legacy));
+      await fs.writeFile(activeFile, JSON.stringify([original, member]));
+      expect(await awsesh.currentSelection.get()).toEqual({ kind: "single", credential: legacy });
+
+      await fs.writeFile(activeFile, JSON.stringify([{ ...original, expiration: new Date(0).toISOString() }, member]));
+      expect(await awsesh.lastSetCredential.get()).toBeUndefined();
+      expect(await awsesh.currentSelection.get()).toEqual({ kind: "profiles", activeProfiles: [member] });
+      await awsesh.activeCredentials.save(original);
+      expect(await awsesh.lastSetCredential.get()).toBeUndefined();
+      await awsesh.clearAllCredentials();
+      expect(await awsesh.currentSelection.get()).toBeUndefined();
     });
   });
 

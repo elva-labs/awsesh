@@ -1,4 +1,4 @@
-import { describe, expect, test, beforeEach, afterEach } from "bun:test";
+import { describe, expect, test, beforeEach, afterEach, spyOn } from "bun:test";
 import path from "node:path";
 import fs from "node:fs/promises";
 import { createAwsesh, createWorkflow } from "@awsesh/core";
@@ -110,6 +110,149 @@ describe("Full Workflow", () => {
     expect(signedOut.credentials).toEqual([]);
     expect(signedOut.sessions[0].authenticated).toBe(false);
     expect(await awsesh.credentials.listProfiles()).toEqual([]);
+  });
+
+  test("current selection follows activations and retains the set snapshot through partial expiry, rename and sign-out", async () => {
+    const now = Date.now();
+    const workflow = createWorkflow(awsesh);
+    const secondary = { ...sampleSession, name: "secondary", startUrl: "https://secondary.awsapps.com/start" };
+    for (const value of [sampleSession, secondary]) {
+      await workflow.saveSession(value, true);
+      await awsesh.tokens.save(value.startUrl, "mock-token", new Date(now + 3600000));
+    }
+    const first = { alias: "primary-admin", sessionName: sampleSession.name, accountId: "123456789012", roleName: "Admin" };
+    const second = { alias: "secondary-admin", sessionName: secondary.name, accountId: "234567890123", roleName: "Admin" };
+    awsesh.sso.listAccounts = async (value) => {
+      const profile = value.name === sampleSession.name ? first : second;
+      return [{ accountId: profile.accountId, name: profile.alias, roles: [], rolesLoaded: false }];
+    };
+    awsesh.sso.listRoles = async () => ["Admin"];
+    awsesh.sso.getCredentials = async () => sampleCreds;
+    await workflow.selectSession(first.sessionName);
+    await workflow.loadRoles(first.sessionName, first.accountId);
+    await workflow.assumeRole(first.sessionName, first.accountId, first.roleName);
+    const single = await awsesh.currentSelection.get();
+    expect(single).toMatchObject({ kind: "single", credential: { profileName: "default" } });
+    const singleExpiryClock = spyOn(Date, "now").mockReturnValue(now + 7200000);
+    try {
+      expect(await awsesh.currentSelection.get()).toBeUndefined();
+    } finally {
+      singleExpiryClock.mockRestore();
+    }
+
+    await awsesh.profileGroups.save("team", [first, second]);
+    await awsesh.profileGroups.save("primary", [first]);
+    awsesh.sso.getCredentials = async (_, __, accountId) => ({
+      ...sampleCreds, expiration: new Date(now + (accountId === first.accountId ? 10000 : 3600000)),
+    });
+    expect((await workflow.assumeAccessSet("team")).map(({ profileName }) => profileName)).toEqual([first.alias, second.alias]);
+    expect(await awsesh.lastSetCredential.get()).toBeUndefined();
+    await workflow.clearCredential(second.accountId, second.roleName, second.alias);
+    expect(await awsesh.currentSelection.get()).toMatchObject({
+      kind: "access-set", name: "team", profiles: [{ profileName: first.alias }, { profileName: second.alias }],
+      activeProfiles: [{ profileName: first.alias }],
+    });
+    await workflow.assumeAccessSet("primary");
+    expect(await awsesh.currentSelection.get()).toMatchObject({
+      kind: "access-set", name: "primary", activeProfiles: [{ profileName: first.alias }],
+    });
+    await workflow.assumeRole(first.sessionName, first.accountId, first.roleName);
+    expect((await awsesh.currentSelection.get())?.kind).toBe("single");
+    await awsesh.clearCredential(first.accountId, first.roleName, "default");
+    expect(await awsesh.currentSelection.get()).toBeUndefined();
+
+    await awsesh.setCredential({
+      credentials: sampleCreds, sessionName: first.sessionName, accountId: first.accountId,
+      accountName: "Primary", roleName: "ReadOnly",
+    });
+    const profiles = await workflow.assumeAccessSet("team");
+    await awsesh.profileGroups.remove("team");
+    const restarted = createAwsesh({ configDir: tempConfigDir, dataDir: tempDataDir, awsDir: tempAwsDir });
+    const clock = spyOn(Date, "now").mockReturnValue(now + 20000);
+    try {
+      expect(await restarted.currentSelection.get()).toMatchObject({
+        kind: "access-set", name: "team", profiles, activeProfiles: [profiles[1]],
+      });
+      clock.mockReturnValue(now + 7200000);
+      expect(await restarted.currentSelection.get()).toBeUndefined();
+      clock.mockReturnValue(now + 20000);
+      await awsesh.clearCredential(first.accountId, first.roleName, first.alias);
+      await awsesh.activeCredentials.save({ ...profiles[0], expiration: sampleCreds.expiration.toISOString() });
+      expect(await restarted.currentSelection.get()).toMatchObject({ activeProfiles: [profiles[1]] });
+
+      await workflow.saveSession({ ...secondary, name: "renamed" }, false, secondary.name);
+      expect(await restarted.currentSelection.get()).toMatchObject({
+        profiles, activeProfiles: [{ ...profiles[1], sessionName: "renamed" }],
+      });
+      await workflow.signOut("renamed");
+      expect(await restarted.currentSelection.get()).toBeUndefined();
+      expect((await restarted.activeCredentials.list()).some(({ profileName }) => profileName === "default")).toBe(true);
+      await workflow.clearAllCredentials();
+      expect(await restarted.currentSelection.get()).toBeUndefined();
+      expect(await restarted.activeCredentials.list()).toEqual([]);
+    } finally {
+      clock.mockRestore();
+    }
+  });
+
+  test("failed set and single activations roll back credentials and preserve the current selection", async () => {
+    const workflow = createWorkflow(awsesh);
+    const accountId = "123456789012";
+    const roleName = "Admin";
+    const sessionName = sampleSession.name;
+    await workflow.saveSession(sampleSession, true);
+    await awsesh.tokens.save(sampleSession.startUrl, "mock-token", new Date(Date.now() + 3600000));
+    awsesh.sso.listAccounts = async () => [{ accountId, name: "Main", roles: [], rolesLoaded: false }];
+    awsesh.sso.listRoles = async () => [roleName];
+    awsesh.sso.getCredentials = async () => sampleCreds;
+    await workflow.selectSession(sessionName);
+    await workflow.loadRoles(sessionName, accountId);
+    await workflow.assumeRole(sessionName, accountId, roleName);
+    await awsesh.profileGroups.save("team", [{ alias: "team-admin", sessionName, accountId, roleName }]);
+    const file = path.join(tempAwsDir, "credentials");
+    const previousFile = await fs.readFile(file, "utf8");
+    const previous = await awsesh.currentSelection.get();
+    awsesh.sso.getCredentials = async () => { throw new Error("Credential request failed"); };
+    await expect(workflow.assumeAccessSet("team")).rejects.toThrow("Credential request failed");
+    expect(await awsesh.currentSelection.get()).toEqual(previous);
+    expect(await fs.readFile(file, "utf8")).toBe(previousFile);
+
+    awsesh.sso.getCredentials = async () => sampleCreds;
+    const trackingFile = path.join(tempDataDir, "storage", "credentials", "active.json");
+    const rename = fs.rename.bind(fs);
+    const failure = spyOn(fs, "rename").mockImplementation(async (source, target) => {
+      if (target === trackingFile) throw new Error("Credential tracking unavailable");
+      await rename(source, target);
+    });
+    try {
+      await expect(workflow.assumeAccessSet("team")).rejects.toThrow("Credential tracking unavailable");
+      expect(await awsesh.currentSelection.get()).toEqual(previous);
+      expect(await fs.readFile(file, "utf8")).toBe(previousFile);
+    } finally {
+      failure.mockRestore();
+    }
+
+    await workflow.assumeAccessSet("team");
+    const activeSet = await awsesh.currentSelection.get();
+    const setFile = await fs.readFile(file, "utf8");
+    const profiles = await awsesh.lastProfiles.getAll(sessionName);
+    const selected = await awsesh.lastSelected.get();
+    const singleFailure = spyOn(fs, "rename").mockImplementation(async (source, target) => {
+      if (target === trackingFile) throw new Error("Credential tracking unavailable");
+      await rename(source, target);
+    });
+    try {
+      await expect(awsesh.setCredential({
+        credentials: { ...sampleCreds, accessKeyId: "replacement" },
+        sessionName, accountId, accountName: "Replacement", roleName, profileName: "other",
+      })).rejects.toThrow("Credential tracking unavailable");
+      expect(await awsesh.currentSelection.get()).toEqual(activeSet);
+      expect(await fs.readFile(file, "utf8")).toBe(setFile);
+      expect(await awsesh.lastProfiles.getAll(sessionName)).toEqual(profiles);
+      expect(await awsesh.lastSelected.get()).toEqual(selected);
+    } finally {
+      singleFailure.mockRestore();
+    }
   });
 
   test("account revalidation replaces the cached list without discarding roles or clearing it on failure", async () => {

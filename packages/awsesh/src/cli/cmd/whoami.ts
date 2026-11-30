@@ -1,9 +1,10 @@
+import type { LastSetCredential } from "@awsesh/core"
 import { cmd } from "./cmd"
 import { UI } from "../ui"
 import { getAwsesh } from "@/instance"
 import { printSessionInfo } from "@/util/styled-output"
 
-export const whoami = cmd({
+export const whoami = cmd<{ json: boolean }>({
   command: "whoami",
   describe: "Show current AWS identity",
   builder: (yargs) =>
@@ -13,12 +14,11 @@ export const whoami = cmd({
       describe: "Output as JSON",
       default: false,
     }),
-  handler: async (args) => {
-    const { json } = args as { json: boolean }
+  handler: async ({ json }) => {
     const awsesh = getAwsesh()
-    const lastSet = await awsesh.lastSetCredential.get()
+    const current = await awsesh.currentSelection.get()
 
-    if (!lastSet) {
+    if (!current) {
       if (json) {
         UI.println(JSON.stringify(null))
       } else {
@@ -28,34 +28,33 @@ export const whoami = cmd({
       return
     }
 
-    const session = await awsesh.sessions.get(lastSet.sessionName)
-    const region = lastSet.region ?? session?.defaultRegion ?? "unknown"
+    async function identity({ sessionName, accountName, accountId, roleName, profileName, region }: Omit<LastSetCredential, "setAt">) {
+      return {
+        sessionName, accountName, accountId, roleName,
+        region: region ?? (await awsesh.sessions.get(sessionName))?.defaultRegion ?? "unknown",
+        profileName,
+      }
+    }
 
-    if (json) {
-      UI.println(
-        JSON.stringify(
-          {
-            sessionName: lastSet.sessionName,
-            accountName: lastSet.accountName,
-            accountId: lastSet.accountId,
-            roleName: lastSet.roleName,
-            region,
-            profileName: lastSet.profileName,
-          },
-          null,
-          2
-        )
-      )
+    if (current.kind === "single") {
+      const info = await identity(current.credential)
+      if (json) UI.println(JSON.stringify(info, null, 2))
+      else printSessionInfo(info)
       return
     }
 
-    printSessionInfo({
-      sessionName: lastSet.sessionName,
-      accountName: lastSet.accountName,
-      accountId: lastSet.accountId,
-      roleName: lastSet.roleName,
-      region,
-      profileName: lastSet.profileName,
-    })
+    const profiles = await Promise.all(current.activeProfiles.map(async (profile) => ({
+      ...await identity(profile),
+      expiration: profile.expiration,
+    })))
+    if (json) {
+      const result = current.kind === "access-set" ? { accessSet: current.name, profiles } : { profiles }
+      UI.println(JSON.stringify(result, null, 2))
+    } else {
+      UI.println(current.kind === "access-set" ? `Access set: ${current.name}` : "Active AWS profiles:")
+      for (const profile of profiles) {
+        UI.println(`  ${profile.profileName}  ${profile.sessionName} / ${profile.accountName} (${profile.accountId}) / ${profile.roleName} / ${profile.region}`)
+      }
+    }
   },
 })
