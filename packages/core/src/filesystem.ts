@@ -34,6 +34,11 @@ export async function writeJsonFile(filePath: string, value: unknown): Promise<v
   await fs.writeFile(filePath, JSON.stringify(value, null, 2))
 }
 
+export async function replaceJsonFile(filePath: string, value: unknown): Promise<void> {
+  await fs.mkdir(path.dirname(filePath), { recursive: true })
+  await writePrivateFileAtomically(filePath, `${JSON.stringify(value, null, 2)}\n`)
+}
+
 export async function fileExists(filePath: string): Promise<boolean> {
   try {
     await fs.access(filePath)

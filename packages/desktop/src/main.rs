@@ -7,6 +7,7 @@ mod select;
 mod theme;
 mod ui;
 mod window_state;
+mod workspaces;
 
 use rune::{App, AppSpec, Key, KeyEvent, TextEdit, Tx, Waker};
 use rune_kit::{ComboboxState, ShortcutRecorderState};
@@ -22,6 +23,7 @@ enum Screen {
     Accounts,
     Credentials,
     AccessSets,
+    Workspaces,
     Settings,
 }
 
@@ -40,6 +42,8 @@ enum Command {
     EditAccessProfile(Option<String>),
     RemoveAccessProfile(String),
     AssumeAccessSet(String),
+    Workspaces,
+    Workspace(workspaces::Action),
     Settings,
     Refresh,
     LoadRoles,
@@ -273,6 +277,7 @@ struct Sesh {
     initialized: bool,
     screen: Screen,
     access_sets: access_sets::AccessSets,
+    workspaces: workspaces::Workspaces,
     appearance: theme::Appearance,
     selected: Option<usize>,
     marked: BTreeSet<String>,
@@ -328,6 +333,7 @@ impl Default for Sesh {
             initialized: false,
             screen: Screen::Accounts,
             access_sets: access_sets::AccessSets::default(),
+            workspaces: workspaces::Workspaces::default(),
             appearance: theme::Appearance::default(),
             selected: None,
             marked: BTreeSet::new(),
@@ -520,6 +526,14 @@ impl Sesh {
             }
         };
         if sender.send(request.clone()).is_err() {
+            if workspaces::is_request(request.operation) {
+                self.workspace_failure(
+                    request.operation,
+                    "SDK worker stopped. Restart Sesh.".into(),
+                );
+                self.start_request();
+                return;
+            }
             if access_sets::is_choice_request(request.operation) {
                 self.access_sets.member.fail_load(
                     request.operation,
@@ -533,6 +547,7 @@ impl Sesh {
             return;
         }
         if !access_sets::is_choice_request(request.operation)
+            && !workspaces::is_request(request.operation)
             && !matches!(
                 request.operation,
                 "snapshot" | "getAppearance" | "wslStatus" | "pollLogin" | "listAccessSets"
@@ -553,6 +568,11 @@ impl Sesh {
 
     fn receive(&mut self, response: Response, tx: &mut Tx) {
         self.active = None;
+        if workspaces::is_request(response.request.operation) {
+            self.receive_workspace(response, tx);
+            self.start_request();
+            return;
+        }
         if access_sets::is_choice_request(response.request.operation) {
             self.receive_access_choices(response);
             self.start_request();
@@ -634,6 +654,13 @@ impl Sesh {
                         tx.scroll_to_instant("access-profile-scroll", 0., 0.);
                     }
                     self.access_sets.selected = Some(set.name.clone());
+                    if submitted
+                        && previous.is_none()
+                        && self.screen == Screen::Workspaces
+                        && let Some(attachment) = &mut self.workspaces.attachment
+                    {
+                        attachment.set_name = Some(set.name.clone());
+                    }
                     let sets = self.access_sets.sets.get_or_insert_with(Vec::new);
                     sets.retain(|item| {
                         Some(item.name.as_str()) != previous && item.name != set.name
@@ -743,6 +770,7 @@ impl Sesh {
                     self.account_refreshes.clear();
                     self.data = Snapshot::default();
                     self.access_sets = access_sets::AccessSets::default();
+                    self.workspaces = workspaces::Workspaces::default();
                     self.initialized = false;
                     self.reset_search(tx);
                     self.account = None;
@@ -801,6 +829,8 @@ impl Sesh {
             self.access_sets.member = Default::default();
             if self.screen == Screen::AccessSets {
                 self.focus_access_sets(tx);
+            } else if self.screen == Screen::Workspaces {
+                self.focus_workspace(tx);
             } else {
                 tx.focus("account-list", false);
             }
@@ -922,10 +952,10 @@ impl Sesh {
                         .map(|session| session.name.clone())
                 });
             if let Some(name) = name {
-                let access_sets_open = self.screen == Screen::AccessSets;
+                let screen = self.screen;
                 self.open_session(name, tx);
-                if access_sets_open {
-                    self.screen = Screen::AccessSets;
+                if matches!(screen, Screen::AccessSets | Screen::Workspaces) {
+                    self.screen = screen;
                     self.focus_search(tx);
                 }
             }
@@ -1102,7 +1132,7 @@ impl Sesh {
             let search: &[String] = match self.screen {
                 Screen::Accounts => &self.index.account_search,
                 Screen::Credentials => &self.index.credential_search,
-                Screen::AccessSets | Screen::Settings => &[],
+                Screen::AccessSets | Screen::Workspaces | Screen::Settings => &[],
             };
             let matches: Vec<_> = if words.is_empty() {
                 (0..search.len()).collect()
@@ -1520,10 +1550,10 @@ impl Sesh {
 
     fn focus_search(&self, tx: &mut Tx) {
         tx.focus(
-            if self.screen == Screen::AccessSets {
-                "access-set-search"
-            } else {
-                "account-search"
+            match self.screen {
+                Screen::AccessSets => "access-set-search",
+                Screen::Workspaces => "workspace-path",
+                _ => "account-search",
             },
             true,
         );
@@ -1558,6 +1588,11 @@ impl Sesh {
             }
             if self.screen == Screen::AccessSets {
                 self.focus_access_sets(tx);
+            } else if self.screen == Screen::Workspaces {
+                if !dismissed {
+                    self.workspace_action(workspaces::Action::Cancel, tx);
+                }
+                self.focus_workspace(tx);
             } else {
                 tx.focus("account-list", false);
             }
@@ -1666,10 +1701,14 @@ impl Sesh {
                     self.request("assumeAccessSet", json!({"name": set, "sessionName": name}));
                 }
             }
+            Command::Workspaces => self.open_workspaces(tx),
+            Command::Workspace(action) => self.workspace_action(action, tx),
             Command::Refresh => {
                 if self.screen == Screen::AccessSets {
                     self.request("listAccessSets", json!({}));
                     self.request("snapshot", json!({"name": name}));
+                } else if self.screen == Screen::Workspaces {
+                    self.refresh_workspaces(tx);
                 } else if self.screen == Screen::Accounts && self.authenticated() && let Some(name) = name {
                     self.refresh_accounts(name, true);
                 } else {
@@ -1916,6 +1955,7 @@ impl Sesh {
             ("Show accounts".into(), Command::Accounts),
             ("Show active credentials".into(), Command::Credentials),
             ("Show access sets".into(), Command::AccessSets),
+            ("Choose a workspace folder…".into(), Command::Workspaces),
             (
                 "Clear all active credentials…".into(),
                 Command::ClearAllCredentials,
@@ -2180,7 +2220,7 @@ fn poll(state: &mut Sesh, clock: f64, tx: &mut Tx) -> bool {
         state.refresh_due = clock + 30.;
         if !state.busy() && !state.modal() {
             state.request("snapshot", json!({"name": state.data.session}));
-            if state.screen == Screen::AccessSets {
+            if matches!(state.screen, Screen::AccessSets | Screen::Workspaces) {
                 state.request("listAccessSets", json!({}));
             }
         }
@@ -2303,6 +2343,13 @@ fn main() {
         on_key: Some(on_key),
         scenes: &[
             ("expanded", ui::preview),
+            ("workspaces", |s| workspaces::preview(s, None)),
+            ("workspace-review", |s| {
+                workspaces::preview(s, Some(workspaces::Trust::Untrusted))
+            }),
+            ("workspace-trusted", |s| {
+                workspaces::preview(s, Some(workspaces::Trust::Trusted))
+            }),
             ("authenticated", ui::preview_authenticated),
             ("large", |s| {
                 ui::preview_authenticated(s);
@@ -2575,6 +2622,64 @@ mod tests {
                 .submission
                 .is_none()
         );
+    }
+
+    #[test]
+    fn creating_an_access_set_resumes_attachment_at_the_reviewed_folder() {
+        for editing in [false, true] {
+            let mut state = Sesh::default();
+            workspaces::preview(&mut state, None);
+            let mut tx = Tx::default();
+            state.dispatch(
+                Command::Workspace(workspaces::Action::Attach { editing }),
+                &mut tx,
+            );
+            state.dispatch(
+                Command::Workspace(workspaces::Action::SelectKind(workspaces::Kind::Shared)),
+                &mut tx,
+            );
+            state.dispatch(Command::Workspace(workspaces::Action::CreateSet), &mut tx);
+            let form = state.form.as_mut().expect("Access set editor opens");
+            form.fields[0].1 = TextEdit::new("release");
+            state.dispatch(Command::Confirm, &mut tx);
+            let request = state.requests.pop_front().expect("Access set submission");
+            assert_eq!(request.operation, "saveAccessSet");
+
+            state.receive(
+                Response {
+                    request,
+                    result: Ok(json!({
+                        "name": "release",
+                        "profiles": [{
+                            "alias": "release-read-only",
+                            "sessionName": "Engineering",
+                            "accountId": "123456789012",
+                            "roleName": "ReadOnlyAccess",
+                        }],
+                    })),
+                },
+                &mut tx,
+            );
+
+            assert!(state.form.is_none());
+            assert!(state.requests.is_empty());
+            state.dispatch(
+                Command::Workspace(workspaces::Action::SaveAttachment),
+                &mut tx,
+            );
+            let request = state.requests.pop_front().expect("Binding submission");
+            assert_eq!(request.operation, "attachWorkspace");
+            assert_eq!(request.args["name"], "release");
+            assert_eq!(request.args["kind"], "shared");
+            assert_eq!(
+                request.args["folder"],
+                if editing {
+                    "/home/demo/projects/catalog"
+                } else {
+                    "/home/demo/projects/catalog/service"
+                }
+            );
+        }
     }
 
     #[test]

@@ -4,6 +4,18 @@ The native awsesh client is written in Rust and uses [Anomaly’s Rune](https://
 for its interface. The workspace includes an organization sidebar, searchable
 account list, account inspector and credential management.
 
+Open **Workspaces** in the sidebar and select a known workspace. To open another
+folder, choose **Browse** or enter its absolute path and press Enter. Sesh lists
+known bindings and folders opened in the current desktop session. For shared bindings,
+map organizations to local SSO sessions when needed. Choose **Review targets**
+to check the resolved identities, then trust the reviewed targets and choose
+**Assume workspace** to write named profiles to your AWS credentials file.
+
+Use **+** to create a binding in the selected folder, or **Edit binding** to
+edit the current binding at its root. Leave **Shared** off to link a personal
+access set, or turn it on to write a portable snapshot to `.sesh/workspace.json`.
+The access set dropdown lets you pick a saved set or create one.
+
 ## Installation and support
 
 | Platform | Target | Distribution |
@@ -65,7 +77,8 @@ cargo run -- --scene folded --size 1200x780 --snap folded.png --chrome
 `--preview` and the named snapshot scenes use sample data, do not start the SDK
 helper, and do not save window geometry. Other scenes include `settings`,
 `credentials`, `credentials-selected`, `authenticated`, `session-form`,
-`commands` and `large` (1,000 accounts across ten groups). Headless snapshot and
+`commands`, `workspaces`, `workspace-review`, `workspace-trusted` and `large`
+(1,000 accounts across ten groups). Headless snapshot and
 script tooling requires `--features rune/tooling` when building or running.
 `--chrome` checks that app controls clear the native macOS buttons.
 Rune also accepts `--script`, `--video`, `--tree` and `--trace` for deterministic
@@ -149,6 +162,9 @@ helper runs through `sh -lc`, so the Linux login environment's `XDG_CONFIG_HOME`
 and `XDG_DATA_HOME` overrides apply. Exports only made in an interactive shell
 are not necessarily available to the helper.
 
+In WSL mode, select a known workspace or enter an absolute Linux path such as
+`/home/name/project` or `/mnt/c/Projects/project`.
+
 Desktop appearance, shortcuts, themes and window geometry stay on Windows.
 **Settings > Appearance > Compact account list** fits more accounts on screen while
 still showing the account ID and last-used profile. The
@@ -188,6 +204,8 @@ AWS authorization.
   SDK requests on a background worker that wakes Rune when responses arrive.
 - `src/ui.rs`: Rune workspace, virtualized account sections, inspectors, settings,
   dialogs and the animated titlebar island.
+- `src/workspaces.rs` and `src/ui/workspace.rs`: folder selection, binding review,
+  organization mapping and access-set attachment.
 - `src/platform.rs`: platform shortcuts, application menus and Windows acrylic.
 - `src/select.rs`: searchable Rune component options.
 - `src/theme.rs`: resolved palette transport types and the Rune/rune-kit adapter.

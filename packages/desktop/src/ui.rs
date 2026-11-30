@@ -1,3 +1,5 @@
+mod workspace;
+
 use crate::{
     AccountDrag, Command, ContextMenu, Entry, Screen, Sesh, platform, select, shared_group,
 };
@@ -532,10 +534,12 @@ fn toolbar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
         status = status.child(label("Settings", c.text));
     } else if s.screen == Screen::AccessSets {
         status = status.child(label("Access sets", c.text));
+    } else if s.screen == Screen::Workspaces {
+        status = status.child(label("Workspaces", c.text));
     } else {
         status = credential_toolbar(s, c);
     }
-    if s.screen == Screen::Accounts {
+    if matches!(s.screen, Screen::Accounts | Screen::Workspaces) {
         status = status.child(icon_button(
             "toolbar-refresh",
             "Refresh",
@@ -548,7 +552,7 @@ fn toolbar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
         .key("window-toolbar")
         .motion(rune::tok::motion::SNAPPY);
     let toolbar = match s.screen {
-        Screen::AccessSets => {
+        Screen::AccessSets | Screen::Workspaces => {
             let sidebar_width = if open {
                 s.appearance.sidebar_width + 1.
             } else {
@@ -730,6 +734,16 @@ fn sidebar(s: &Sesh, c: &crate::theme::Colors) -> El {
             .map(|sets| small(sets.len().to_string(), c.muted)),
     )
     .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::AccessSets, tx));
+    let workspaces = sidebar_item(
+        "workspaces-navigation",
+        "Workspaces",
+        s.screen == Screen::Workspaces,
+        c,
+    )
+    .child(icon(&FOLDER, 17.).color(c.muted))
+    .focus_ring(2., 1., c.accent)
+    .child(label("Workspaces", c.text))
+    .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::Workspaces, tx));
     let settings = sidebar_item(
         "settings-navigation",
         "Settings",
@@ -762,6 +776,7 @@ fn sidebar(s: &Sesh, c: &crate::theme::Colors) -> El {
                 .py(8.)
                 .child(credentials)
                 .child(access_sets)
+                .child(workspaces)
                 .child(settings),
         )
 }
@@ -3182,6 +3197,8 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
         body = body.child(settings(s, &k, &mut layers, &c));
     } else if s.screen == Screen::AccessSets {
         body = body.child(access_set_workspace(s, cx, &k, &c));
+    } else if s.screen == Screen::Workspaces {
+        body = body.child(workspace::view(s, cx, &k, &mut layers, &c));
     } else {
         body = body
             .child(workspace(s, &k, &c))

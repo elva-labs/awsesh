@@ -14,6 +14,7 @@ import { Storage } from "./storage"
 import { legacySessionKey, readJsonFile, sessionStorageKey } from "./filesystem"
 import { createProfileSets, readProfileBindings, validateUniqueProfileAccounts } from "./profile-sets"
 import { createProfileGroups } from "./profile-groups"
+import { createWorkspaces } from "./workspaces"
 import {
   activateCredentials,
   createCredentialState,
@@ -129,8 +130,18 @@ export function createAwsesh(options: AwseshOptions) {
     return clientForRegion(session.ssoRegion).getRoleCredentials(token, accountId, roleName)
   }
 
-  const profileSets = createProfileSets({ getSession: sessions.load, getToken, getRoleCredentials })
+  const { resolveTargets, withResolvedEnvironment, ...profileSets } = createProfileSets({
+    getSession: sessions.load, getToken, getRoleCredentials,
+  })
   const profileGroups = createProfileGroups(path.join(configDir, "profile-groups"), profileSets.resolve)
+  const { requireApproved: resolveApprovedWorkspace, ...workspaces } = createWorkspaces(
+    path.join(configDir, "workspaces"), profileGroups, { resolveTargets, withResolvedEnvironment }, sessions, preferredRegion,
+  )
+
+  async function preferredRegion(sessionName: string, accountId: string): Promise<string | undefined> {
+    const data = await storage.read<Record<string, Record<string, string>>>("preference/preferred-regions")
+    return own(own(data, sessionName), accountId)
+  }
 
   async function profileNamesForSession(sessionName: string): Promise<AccountProfileNames> {
     return own(await storage.read<SessionProfileNames>("preference/profile-names"), sessionName) ?? {}
@@ -259,6 +270,7 @@ export function createAwsesh(options: AwseshOptions) {
   return {
     profileSets,
     profileGroups,
+    workspaces,
 
     sessions: {
       list: () => sessions.list(),
@@ -444,10 +456,7 @@ export function createAwsesh(options: AwseshOptions) {
     },
 
     preferredRegions: {
-      get: async (sessionName: string, accountId: string): Promise<string | undefined> => {
-        const data = await storage.read<Record<string, Record<string, string>>>("preference/preferred-regions")
-        return own(own(data, sessionName), accountId)
-      },
+      get: preferredRegion,
       save: async (sessionName: string, accountId: string, region: string): Promise<void> => {
         await storage.update<Record<string, Record<string, string>>>("preference/preferred-regions", (draft) => {
           return { ...draft, [sessionName]: { ...own(draft, sessionName), [accountId]: region } }
@@ -518,6 +527,9 @@ export function createAwsesh(options: AwseshOptions) {
         return directory
       })
     },
+
+    /** @internal Resolve one approved workspace snapshot for activation. */
+    resolveApprovedWorkspace,
 
     /** @internal Activate an entire access set without updating the default profile or single-role preferences. */
     writeAccessSetCredentials(

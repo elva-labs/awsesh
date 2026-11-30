@@ -27,6 +27,12 @@ export interface KeybindsConfig {
   access_set_edit: string[]
   access_set_delete: string[]
   access_set_open: string[]
+  workspace: string[]
+  workspace_create: string[]
+  workspace_edit: string[]
+  workspace_assume: string[]
+  workspace_map: string[]
+  workspace_trust: string[]
   credentials: string[]
   session_kill: string[]
   credentials_cleanup: string[]
@@ -98,6 +104,12 @@ const defaultKeybinds: KeybindsConfig = {
   access_set_edit: ["e"],
   access_set_delete: ["d"],
   access_set_open: ["o"],
+  workspace: ["w"],
+  workspace_create: ["a"],
+  workspace_edit: ["e"],
+  workspace_assume: ["o"],
+  workspace_map: ["m"],
+  workspace_trust: ["t"],
   credentials: ["c"],
   session_kill: ["<leader>+k"],
   credentials_cleanup: ["<leader>+K"],

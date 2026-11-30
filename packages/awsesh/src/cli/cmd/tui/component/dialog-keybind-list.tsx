@@ -39,6 +39,12 @@ const keybindDefinitions: KeybindInfo[] = [
   { key: "access_set_edit", label: "Profile Actions", category: "Access Sets" },
   { key: "access_set_delete", label: "Remove Selected Profile or Access Set", category: "Access Sets" },
   { key: "access_set_open", label: "Assume Access Set", category: "Access Sets" },
+  { key: "workspace", label: "Workspace", category: "Workspace" },
+  { key: "workspace_create", label: "Create Workspace Binding", category: "Workspace" },
+  { key: "workspace_edit", label: "Edit Workspace Binding", category: "Workspace" },
+  { key: "workspace_assume", label: "Assume Workspace", category: "Workspace" },
+  { key: "workspace_map", label: "Map Shared Organization", category: "Workspace" },
+  { key: "workspace_trust", label: "Trust Workspace", category: "Workspace" },
   { key: "session_edit", label: "Edit SSO Session", category: "Sessions" },
   { key: "session_delete", label: "Delete SSO Session", category: "Sessions" },
 

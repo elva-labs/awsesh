@@ -16,7 +16,7 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphic
 
 [dependencies]
 anyhow = "1"
-rune = { git = "https://github.com/anomalyco/rune", rev = "4c4abf5d6d2b47892b3b01c519341b943f5cebcf", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "svg"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "4c4abf5d6d2b47892b3b01c519341b943f5cebcf", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend", "native-file-dialog", "svg"] }
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4c4abf5d6d2b47892b3b01c519341b943f5cebcf", default-features = false }
 chrono = "0.4"
 raw-window-handle = "0.6"

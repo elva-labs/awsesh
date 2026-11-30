@@ -82,15 +82,15 @@ export function Header(props: HeaderProps) {
       justifyContent="space-between"
       alignItems="center"
     >
-      <box flexDirection="row" gap={2} alignItems="center">
-        <text fg={theme.text} attributes={TextAttributes.BOLD}>
+      <box flexDirection="row" gap={2} alignItems="center" flexShrink={1} minWidth={0}>
+        <text fg={theme.text} attributes={TextAttributes.BOLD} flexShrink={1} wrapMode="none" overflow="hidden">
           {props.title}
         </text>
         <Show when={props.subtitle}>
-          <text fg={theme.textMuted}>{props.subtitle}</text>
+          <text fg={theme.textMuted} flexShrink={0} wrapMode="none">{props.subtitle}</text>
         </Show>
       </box>
-      <box flexDirection="row" gap={2} alignItems="center">
+      <box flexDirection="row" gap={2} alignItems="center" flexShrink={0}>
         <Show when={props.right}>
           {props.right}
         </Show>
@@ -103,6 +103,7 @@ export function Header(props: HeaderProps) {
 }
 
 export interface FooterProps {
+  aboveCredentials?: JSX.Element
   left?: JSX.Element
   right?: JSX.Element
   showCredentials?: boolean
@@ -115,6 +116,7 @@ export function Footer(props: ParentProps<FooterProps>) {
 
   return (
     <box flexDirection="column">
+      {props.aboveCredentials}
       <box
         visible={props.showCredentials !== false}
         paddingLeft={1}

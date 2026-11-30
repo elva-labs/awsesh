@@ -1,6 +1,7 @@
 import { homedir } from "node:os"
 import path from "node:path"
-import { createAwsesh, createWorkflow, type ProfileBinding, type ProfileGroup } from "@awsesh/core"
+import fs from "node:fs/promises"
+import { createAwsesh, createWorkflow, type ProfileBinding, type ProfileGroup, type WorkspaceBinding, type WorkspaceDescription } from "@awsesh/core"
 
 export const configDir = path.join(process.env.XDG_CONFIG_HOME || path.join(homedir(), ".config"), "awsesh")
 export const dataDir = path.join(process.env.XDG_DATA_HOME || path.join(homedir(), ".local", "share"), "awsesh")
@@ -21,6 +22,25 @@ function optional(value: unknown): string | undefined {
   return value === undefined || value === null ? undefined : string(value)
 }
 
+function workspaceFolder(value: unknown): string {
+  const folder = string(value)
+  if (process.platform === "win32") {
+    if (/^[\\/]{2}(wsl\$|wsl\.localhost)[\\/]/i.test(folder)) {
+      throw new Error("Enable Use WSL workspace in Settings and enter an absolute Linux path for the default distribution.")
+    }
+    if (/^(?:[a-z]:[\\/]|[\\/]{2}[^\\/]+[\\/][^\\/]+)/i.test(folder)) return folder
+    throw new Error("Enter a full Windows folder path, including the drive or network share.")
+  }
+  if (path.isAbsolute(folder)) return folder
+  throw new Error("Enter an absolute folder path beginning with /.")
+}
+
+async function canonicalFolder(value: unknown) {
+  const folder = await fs.realpath(workspaceFolder(value))
+  if (!(await fs.stat(folder)).isDirectory()) throw new Error(`Not a folder: ${folder}`)
+  return folder
+}
+
 function profiles(value: unknown): ProfileBinding[] {
   if (!Array.isArray(value)) throw new Error("Expected a list of profiles")
   return value.map((item: unknown) => {
@@ -34,9 +54,8 @@ function profiles(value: unknown): ProfileBinding[] {
   })
 }
 
-async function withAccountNames(sets: ProfileGroup[]) {
-  const sessions = new Set(sets.flatMap((set) => set.profiles.map((profile) => profile.sessionName)))
-  const accountNames = new Map(await Promise.all([...sessions].map(async (sessionName) => {
+async function accountNamesFor(sessions: Iterable<string>) {
+  return new Map(await Promise.all([...new Set(sessions)].map(async (sessionName) => {
     const cache = await awsesh.accounts.get(sessionName)
     const names = new Map<string, string>()
     if (Array.isArray(cache?.accounts)) {
@@ -48,6 +67,10 @@ async function withAccountNames(sets: ProfileGroup[]) {
     }
     return [sessionName, names] satisfies [string, Map<string, string>]
   })))
+}
+
+async function withAccountNames(sets: ProfileGroup[]) {
+  const accountNames = await accountNamesFor(sets.flatMap((set) => set.profiles.map((profile) => profile.sessionName)))
   return sets.map((set) => ({
     ...set,
     profiles: set.profiles.map((profile) => ({
@@ -55,6 +78,49 @@ async function withAccountNames(sets: ProfileGroup[]) {
       accountName: accountNames.get(profile.sessionName)?.get(profile.accountId),
     })),
   }))
+}
+
+async function describeWorkspace(folder: string) {
+  const description = await awsesh.workspaces.describe(folder)
+  if (!description) return undefined
+  const names = await workspaceAccountNames(description).catch(() => undefined)
+  return {
+    ...description,
+    profiles: description.profiles.map((profile) => ({
+      ...profile,
+      accountName: names?.get(profile.org)?.get(profile.accountId),
+    })),
+  }
+}
+
+async function workspaceAccountNames(description: WorkspaceDescription) {
+  const organizations = new Set(description.profiles.map((profile) => profile.org))
+  if (description.kind === "personal") return accountNamesFor(organizations)
+
+  const sessions = await awsesh.sessions.list()
+  const matched = new Map<string, string>()
+  for (const org of organizations) {
+    if (!Object.hasOwn(description.organizations, org)) continue
+    const identity = description.organizations[org]
+    const matches = sessions.filter((session) =>
+      session.ssoRegion === identity.ssoRegion &&
+      URL.parse(session.startUrl)?.href.replace(/\/+$/, "") === identity.startUrl)
+    if (matches.length === 1) matched.set(org, matches[0].name)
+  }
+  const names = await accountNamesFor(matched.values())
+  return new Map([...matched].map(([org, session]) => [org, names.get(session)]))
+}
+
+async function withTargetAccountNames(binding: WorkspaceBinding | undefined) {
+  if (!binding) return undefined
+  const names = await accountNamesFor(binding.targets.map((target) => target.sessionName)).catch(() => undefined)
+  return {
+    ...binding,
+    targets: binding.targets.map((target) => ({
+      ...target,
+      accountName: names?.get(target.sessionName)?.get(target.accountId),
+    })),
+  }
 }
 
 async function updateAccessSet(name: string, args: Record<string, unknown>, remove: boolean) {
@@ -96,6 +162,27 @@ export async function dispatchWorkflow(operation: string, args: Record<string, u
   const role = optional(args.role)
   switch (operation) {
     case "snapshot": return workflow.snapshot(name)
+    case "listWorkspaces": return awsesh.workspaces.list()
+    case "describeWorkspace": {
+      const folder = await canonicalFolder(args.folder)
+      try {
+        return { folder, description: await describeWorkspace(folder) }
+      } catch (error) {
+        if (!(error instanceof Error)) throw error
+        return { folder, descriptionError: error.message }
+      }
+    }
+    case "inspectWorkspace": return withTargetAccountNames(await awsesh.workspaces.inspect(workspaceFolder(args.folder)))
+    case "trustWorkspace": return withTargetAccountNames(await awsesh.workspaces.trust(workspaceFolder(args.folder), string(args.revision)))
+    case "mapWorkspaceOrganization": return awsesh.workspaces.mapOrganization(string(args.org), string(args.sessionName))
+    case "attachWorkspace": {
+      const folder = workspaceFolder(args.folder)
+      const setName = string(name)
+      if (args.kind === "personal") return awsesh.workspaces.bind(folder, setName)
+      if (args.kind === "shared") return awsesh.workspaces.share(folder, setName)
+      throw new Error("Expected a personal or shared binding")
+    }
+    case "assumeWorkspace": return workflow.assumeWorkspace(workspaceFolder(args.folder))
     case "listAccessSets": return withAccountNames(await awsesh.profileGroups.list())
     case "saveAccessSet": return updateAccessSet(string(name), args, false)
     case "removeAccessSet": return updateAccessSet(string(name), args, true)

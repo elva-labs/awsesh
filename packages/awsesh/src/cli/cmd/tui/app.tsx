@@ -21,6 +21,7 @@ import { SessionListScreen } from "./routes/session-list";
 import { AccountListScreen } from "./routes/account-list";
 import { CredentialsScreen } from "./routes/credentials";
 import { AccessSetsScreen } from "./routes/access-sets";
+import { WorkspaceScreen } from "./routes/workspace";
 import { getAwsesh } from "@/instance";
 import { printSessionInfo } from "@/util/styled-output";
 import { wereCredentialsSet, getCapturedEvalEnvironment } from "./context/session-state";
@@ -81,6 +82,9 @@ function App() {
         </Match>
         <Match when={route.data.type === "access-sets"}>
           <AccessSetsScreen />
+        </Match>
+        <Match when={route.data.type === "workspace"}>
+          <WorkspaceScreen />
         </Match>
       </Switch>
     </box>

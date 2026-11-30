@@ -16,6 +16,7 @@ import { credentials } from "./cli/cmd/credentials.js"
 import { set } from "./cli/cmd/set.js"
 import { session } from "./cli/cmd/session.js"
 import { accessSets } from "./cli/cmd/access-sets.js"
+import { workspace } from "./cli/cmd/workspace.js"
 
 import { Installation } from "./installation"
 
@@ -77,6 +78,7 @@ const cli = yargs(args)
   .command(data)
   .command(session)
   .command(accessSets)
+  .command(workspace)
   .demandCommand(0, 1, "")
   .fail((msg, err) => {
     throw err ?? new Error(msg)

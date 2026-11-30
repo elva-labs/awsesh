@@ -1,6 +1,6 @@
 import fs from "node:fs/promises"
 import path from "node:path"
-import { isMissingFile, listJsonFiles, readJsonFile, writePrivateFileAtomically } from "./filesystem"
+import { isMissingFile, listJsonFiles, readJsonFile, replaceJsonFile } from "./filesystem"
 import { readProfileBindings, validateUniqueProfileAccounts } from "./profile-sets"
 import type { ProfileBinding, ProfileGroup } from "./types"
 
@@ -63,8 +63,7 @@ export function createProfileGroups(
         const previous = await get(name)
         validateUniqueProfileAccounts(bindings, previous?.profiles)
         await resolve(bindings)
-        await fs.mkdir(directory, { recursive: true })
-        await writePrivateFileAtomically(target, `${JSON.stringify({ name, profiles: bindings }, null, 2)}\n`)
+        await replaceJsonFile(target, { name, profiles: bindings })
       })
     },
 
