@@ -1094,8 +1094,9 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
                 },
             );
         block = block.child(rows);
-        block = block.on_drawn_layout(move |s: &mut Sesh, rect| {
+        block = block.on_drawn_layout_tx(move |s: &mut Sesh, rect, tx| {
             s.section_bounds.insert(section.clone(), rect);
+            tx.live_only();
         });
         content = content.child(block);
     }
