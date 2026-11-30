@@ -36,6 +36,9 @@ The screenshots are real snapshots of the app (`--scene … --snap`).
   are no longer dimmed while signed out.
 - **Credentials in the sidebar** show an amber dot when a credential has
   expired or expires within the hour.
+- **Sign-in** shows the one-time code in its own box, with a line saying the
+  app is waiting for approval in the browser, and **Open browser** as the
+  accent button.
 - **Settings** use label-and-control rows, with a segmented control for color
   mode.
 
@@ -76,7 +79,7 @@ onto an existing `Palette` slot, so bundled themes keep working.
 |---|---|
 | ![Overview, dark](screenshots/overview-dark.png) | ![Overview, light](screenshots/overview-light.png) |
 | ![Credentials](screenshots/credentials.png) | ![Signed out](screenshots/signed-out.png) |
-| ![Settings](screenshots/settings.png) | |
+| ![Sign-in with the one-time code](screenshots/sign-in.png) | ![Settings](screenshots/settings.png) |
 
 Regenerate them from `packages/desktop` with:
 

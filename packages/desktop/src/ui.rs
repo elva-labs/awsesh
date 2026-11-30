@@ -2778,14 +2778,14 @@ fn login(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
                                     .key("copy-login-link"),
                             )
                             .child(
-                                Button::new("Open browser")
-                                    .control_size(ControlSize::ExtraLarge)
-                                    .help("Open in the system default browser")
-                                    .variant(ButtonVariant::Contrast)
-                                    .disabled(login.url.is_empty())
-                                    .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::OpenLogin, tx))
-                                    .build(k)
-                                    .key("open-login"),
+                                primary_button(
+                                    "open-login",
+                                    "Open browser",
+                                    Command::OpenLogin,
+                                    login.url.is_empty(),
+                                    c,
+                                )
+                                .help("Open in the system default browser"),
                             ),
                     ),
             ),

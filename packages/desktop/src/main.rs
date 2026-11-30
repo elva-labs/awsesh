@@ -2193,6 +2193,15 @@ fn main() {
                 s.account = None;
                 s.selected = Some(0);
             }),
+            ("sign-in", |s| {
+                ui::preview(s);
+                s.login = Some(Login {
+                    name: "Donedev".into(),
+                    url: "https://example.awsapps.com/start/#/device?user_code=WDJB-MJHT".into(),
+                    code: "WDJB-MJHT".into(),
+                    link_copied: false,
+                });
+            }),
         ],
         families: ("system-ui, Inter", "ui-monospace"),
         ..AppSpec::new("Sesh", size, Sesh::default, ui::view)
