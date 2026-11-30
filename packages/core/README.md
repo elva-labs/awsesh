@@ -147,6 +147,36 @@ Call `trust(directory)` to record local approval after reviewing the targets.
 changed grants; it uses the same isolated environment and credential helper
 contract as `profileSets.withEnvironment`.
 
+### Editor and desktop integrations
+
+`createWorkflow(awsesh).workspaces` exposes the same API. Pass the folder the
+user is working in: an editor's selected workspace folder, the TUI's launch
+directory, or a directory chosen in the desktop app. For multi-root editors,
+resolve each folder separately. Inspection does not log in or change AWS files.
+
+```ts
+const binding = await workflow.workspaces.inspect(folder)
+if (binding && binding.trust !== "trusted" && await confirmTargets(binding)) {
+  await workflow.workspaces.trust(folder, binding.revision)
+}
+```
+
+Here `confirmTargets` is your UI: show the source and each alias, session,
+account ID and role. Passing the inspected revision prevents a grant edited
+while the prompt was open from being approved unseen. Respect the host
+editor's workspace trust before offering approval or execution.
+
+For a **workspace terminal**, call `withEnvironment(folder, options, run)`.
+Use a trusted installed CLI or bundled helper as `options.credentialCommand`
+(for this CLI: `[absoluteAwseshPath, "access-set", "credential-process"]`).
+The helper must use the same Sesh directories as the extension. Create the
+terminal with the returned environment instead of merging it over inherited
+AWS credentials. For VS Code, use `createTerminal({ cwd: folder, env,
+strictEnv: true, name: "Sesh workspace" })` and keep `run` pending until **that
+terminal** closes; returning early removes its config. Do not set a window-wide
+`AWS_PROFILE`. Each command chooses its own alias. This applies when launching
+a terminal, not retroactively to an existing shell.
+
 ### `profileNames.getAll(sessionName)`
 
 Reads the configured CLI profile names for a session in one call. The result is

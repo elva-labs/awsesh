@@ -87,6 +87,8 @@ export interface WorkspaceTarget extends ProfileBinding {
 
 export interface WorkspaceBinding {
   root: string
+  /** Pass this revision to trust() when approving targets shown in a client. */
+  revision: string
   source: { kind: "personal"; group: string } | { kind: "shared"; file: string }
   targets: WorkspaceTarget[]
   trust: "untrusted" | "changed" | "trusted"

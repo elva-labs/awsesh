@@ -134,7 +134,7 @@ export function createWorkspaces(
     const { targets, fingerprint, trustFile } = await resolveSource(root, source)
     const approved = await readRecord(trustFile)
     const trust = approved === fingerprint ? "trusted" : approved === undefined ? "untrusted" : "changed"
-    const binding: WorkspaceBinding = { root, source, targets, trust }
+    const binding: WorkspaceBinding = { root, revision: fingerprint, source, targets, trust }
     return { binding, fingerprint, trustFile }
   }
 
@@ -174,8 +174,11 @@ export function createWorkspaces(
     },
 
     /** Approve the currently resolved binding in local configuration. */
-    async trust(directory: string): Promise<WorkspaceBinding> {
+    async trust(directory: string, reviewedRevision?: string): Promise<WorkspaceBinding> {
       const { binding, fingerprint, trustFile } = await requireBinding(directory)
+      if (reviewedRevision !== undefined && reviewedRevision !== fingerprint) {
+        throw new Error("Workspace targets changed during review. Inspect the binding again before approving.")
+      }
       await replaceJsonFile(trustFile, fingerprint)
       return { ...binding, trust: "trusted" }
     },

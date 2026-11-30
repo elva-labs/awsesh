@@ -244,6 +244,7 @@ export function createWorkflow(awsesh: Awsesh) {
 
   return {
     snapshot,
+    workspaces: awsesh.workspaces,
     layout,
     refreshAccounts,
     cachedAccounts,
