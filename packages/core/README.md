@@ -126,6 +126,11 @@ access set, `get(name)` to load it, `list()` to enumerate sets, and `remove(name
 to remove a set. Removing an already absent set succeeds. Profile set resolution
 and execution also accept bindings directly, without a saved set.
 
+To assume a saved set, call `await createWorkflow(awsesh).assumeAccessSet(name)`.
+Each account ID may appear only once in the set. The operation obtains all
+members' role credentials before writing them under the named aliases and
+returns their `ActiveCredential` records. It leaves the default profile alone.
+
 ### `profileNames.getAll(sessionName)`
 
 Reads the configured CLI profile names for a session in one call. The result is

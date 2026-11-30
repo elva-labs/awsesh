@@ -191,12 +191,15 @@ Options:
 
 - **Desktop:** Choose **Access sets** in the sidebar, then **Create set** or select
   an existing set. Use **Add profile**, **Edit**, or **Remove** to manage its
-  aliases. **Open shell** starts a terminal with the selected set.
+  aliases. **Assume set** obtains credentials for each member under its alias.
 - **TUI:** Press `s` on the sessions screen. Press `a` to create a set, or
   `Enter` to inspect one. Inside a set, `a` adds a profile and `Enter` on a
-  profile opens its actions. Press `o` to open a shell; exit it to return.
+  profile opens its actions. Press `o` to assume the set without leaving the TUI.
 
-Save an access set of named profiles for work across AWS accounts or roles.
+An access set contains one named profile per AWS account. Assuming the set
+updates its named credentials like assuming an individual role. Use
+`aws --profile <alias> …` in an existing terminal; the default stays unchanged.
+For temporary profiles scoped to a single process, use the CLI's `exec` command.
 Each `--profile` takes an alias, an existing local SSO session name, a 12-digit
 account ID, and an IAM role name.
 
