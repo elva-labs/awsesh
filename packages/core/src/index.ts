@@ -12,7 +12,7 @@ import { Credentials } from "./credentials"
 import { Sessions } from "./sessions"
 import { Storage } from "./storage"
 import { legacySessionKey, readJsonFile, sessionStorageKey } from "./filesystem"
-import { createProfileSets } from "./profile-sets"
+import { createProfileSets, readProfileBindings, validateUniqueProfileAccounts } from "./profile-sets"
 import { createProfileGroups } from "./profile-groups"
 import type {
   AwseshOptions,
@@ -28,6 +28,7 @@ import type {
   LastSetCredential,
   SetCredentialOptions,
   SetCredentialResult,
+  ProfileBinding,
 } from "./types"
 
 interface TokenCacheStored {
@@ -39,6 +40,34 @@ interface TokenCacheStored {
 
 type AccountProfileNames = Record<string, Record<string, string>>
 type SessionProfileNames = Record<string, AccountProfileNames>
+type AccessSetCredential = ProfileBinding & Pick<SetCredentialOptions, "credentials" | "accountName" | "region">
+
+// Coordinate SDK instances sharing either the AWS credentials file or the tracking data.
+let credentialStateAccess = Promise.resolve()
+
+function withCredentialState<T>(operation: () => Promise<T>): Promise<T> {
+  const result = credentialStateAccess.then(operation)
+  credentialStateAccess = result.then(() => {}, () => {})
+  return result
+}
+
+function trackCredential(options: SetCredentialOptions, profileName: string, isDefault: boolean): ActiveCredential {
+  const { credentials, sessionName, accountId, accountName, roleName, region } = options
+  return { profileName, accountId, accountName, roleName, sessionName, expiration: credentials.expiration.toISOString(), isDefault, region }
+}
+
+function namedProfileTargets(bindings: readonly ProfileBinding[], active: readonly ActiveCredential[]) {
+  const profiles = readProfileBindings(bindings)
+  validateUniqueProfileAccounts(profiles)
+  return new Map(profiles.map(({ alias, sessionName, accountId, roleName }) => {
+    const tracked = active.filter((credential) => credential.profileName === alias)
+    if (tracked.some((credential) => credential.isDefault || credential.sessionName !== sessionName
+      || credential.accountId !== accountId || credential.roleName !== roleName)) {
+      throw new Error(`AWS credentials profile ${alias} is tracked for a different account, role, or SSO session`)
+    }
+    return [alias, tracked.length > 0]
+  }))
+}
 
 function hashUrl(url: string): string {
   return createHash("sha256").update(url).digest("hex").slice(0, 16)
@@ -158,11 +187,13 @@ export function createAwsesh(options: AwseshOptions) {
           const value = await storage.read<LastSelected>(`preference/${key}`)
           if (value?.session === originalName) await storage.write(`preference/${key}`, { ...value, session: session.name })
         }
-        const active = await storage.read<ActiveCredential[]>("credentials/active")
-        if (active) await storage.write("credentials/active", active.map((value) => value.sessionName === originalName ? { ...value, sessionName: session.name } : value))
-        const previous = await storage.read<LastSetCredential>("credentials/last-set")
-        if (previous?.sessionName === originalName) await storage.write("credentials/last-set", { ...previous, sessionName: session.name })
-        await sessions.remove(originalName)
+        await withCredentialState(async () => {
+          const active = await storage.read<ActiveCredential[]>("credentials/active")
+          if (active) await storage.write("credentials/active", active.map((value) => value.sessionName === originalName ? { ...value, sessionName: session.name } : value))
+          const previous = await storage.read<LastSetCredential>("credentials/last-set")
+          if (previous?.sessionName === originalName) await storage.write("credentials/last-set", { ...previous, sessionName: session.name })
+          await sessions.remove(originalName)
+        })
         await storage.remove(`accounts/${sessionStorageKey(originalName)}`)
       },
       remove: (name: string) => sessions.remove(name),
@@ -345,20 +376,20 @@ export function createAwsesh(options: AwseshOptions) {
 
     /** @internal Low-level primitive. Prefer `setCredential()` for most use cases. */
     credentials: {
-      write: async (profileName: string, creds: RoleCredentials, region?: string) => {
+      write: (profileName: string, creds: RoleCredentials, region?: string) => withCredentialState(async () => {
         await Credentials.write({
           awsDir: await getAwsDir(),
           profileName,
           credentials: creds,
           region,
         })
-      },
-      removeProfile: async (profileName: string) => {
+      }),
+      removeProfile: (profileName: string) => withCredentialState(async () => {
         await Credentials.removeProfile({
           awsDir: await getAwsDir(),
           profileName,
         })
-      },
+      }),
       listProfiles: async () => {
         return Credentials.listProfiles(await getAwsDir())
       },
@@ -372,7 +403,7 @@ export function createAwsesh(options: AwseshOptions) {
         const now = new Date()
         return data.filter((c) => new Date(c.expiration) > now)
       },
-      save: async (credential: ActiveCredential): Promise<void> => {
+      save: (credential: ActiveCredential) => withCredentialState(async () => {
         await storage.update<ActiveCredential[]>("credentials/active", (existing) => {
           const list = Array.isArray(existing) ? existing : []
           const now = new Date()
@@ -383,26 +414,62 @@ export function createAwsesh(options: AwseshOptions) {
             .filter((c) => c.isDefault || c.profileName !== "default")
           return [...filtered, credential]
         })
-      },
+      }),
       getForAccount: async (accountId: string): Promise<ActiveCredential[]> => {
         const data = await storage.read<ActiveCredential[]>("credentials/active")
         if (!data || !Array.isArray(data)) return []
         const now = new Date()
         return data.filter((c) => c.accountId === accountId && new Date(c.expiration) > now)
       },
-      cleanup: async (): Promise<void> => {
+      cleanup: () => withCredentialState(async () => {
         await storage.update<ActiveCredential[]>("credentials/active", (existing) => {
           if (!existing || !Array.isArray(existing)) return []
           const now = new Date()
           return existing.filter((c) => new Date(c.expiration) > now)
         })
-      },
-      remove: async (accountId: string, roleName: string): Promise<void> => {
+      }),
+      remove: (accountId: string, roleName: string) => withCredentialState(async () => {
         await storage.update<ActiveCredential[]>("credentials/active", (existing) => {
           if (!existing || !Array.isArray(existing)) return []
           return existing.filter((c) => !(c.accountId === accountId && c.roleName === roleName))
         })
-      },
+      }),
+    },
+
+    /** @internal Check named profile ownership before the workflow requests role credentials. */
+    checkAccessSetProfiles(bindings: readonly ProfileBinding[]): Promise<string> {
+      return withCredentialState(async () => {
+        const directory = await getAwsDir()
+        const active = await storage.readIfPresent<ActiveCredential[]>("credentials/active") ?? []
+        await Credentials.checkNamedProfiles(directory, namedProfileTargets(bindings, active))
+        return directory
+      })
+    },
+
+    /** @internal Store an entire access set without updating the default profile or selection preferences. */
+    writeAccessSetCredentials(
+      directory: string,
+      profiles: readonly AccessSetCredential[],
+      validate: () => Promise<void>,
+    ): Promise<ActiveCredential[]> {
+      return withCredentialState(async () => {
+        if (directory !== await getAwsDir()) throw new Error("AWS credentials directory changed during access set activation")
+        await validate()
+        const active = await storage.readIfPresent<ActiveCredential[]>("credentials/active") ?? []
+        const targets = namedProfileTargets(profiles, active)
+        const records = profiles.map((profile) => trackCredential(profile, profile.alias, false))
+        if (records.some(({ expiration }) => Date.parse(expiration) <= Date.now())) {
+          throw new Error("Role credentials expired during access set activation")
+        }
+        const updated = [...active.filter(({ profileName }) => !targets.has(profileName)), ...records]
+        await Credentials.writeNamedProfiles(
+          directory,
+          profiles.map(({ alias, credentials, region }) => ({ profileName: alias, credentials, region })),
+          targets,
+          () => storage.writeAtomically("credentials/active", updated),
+        )
+        return records
+      })
     },
 
     /** @internal Low-level primitive. Prefer `setCredential()` / `clearCredential()` for most use cases. */
@@ -423,7 +490,7 @@ export function createAwsesh(options: AwseshOptions) {
      * Writes to ~/.aws/credentials, updates activeCredentials, lastSetCredential, and lastSelected.
      * If no profileName is provided, looks up the configured profile for this session/account/role.
      */
-    async setCredential(options: SetCredentialOptions): Promise<SetCredentialResult> {
+    setCredential: (options: SetCredentialOptions): Promise<SetCredentialResult> => withCredentialState(async () => {
       const {
         credentials,
         sessionName,
@@ -454,24 +521,13 @@ export function createAwsesh(options: AwseshOptions) {
       // 2. Track active credential
       await storage.update<ActiveCredential[]>("credentials/active", (existing) => {
         const list = Array.isArray(existing) ? existing : []
-        const now = new Date()
         const filtered = list
-          .filter((c) => new Date(c.expiration) > now)
-          .filter((c) => !(c.accountId === accountId && c.roleName === roleName))
+          .filter((c) => c.profileName !== profileName)
           .map((c) => (isDefault ? { ...c, isDefault: false } : c))
           .filter((c) => c.isDefault || c.profileName !== "default")
         return [
           ...filtered,
-          {
-            profileName,
-            accountId,
-            accountName,
-            roleName,
-            sessionName,
-            expiration: credentials.expiration.toISOString(),
-            isDefault,
-            region,
-          },
+          trackCredential(options, profileName, isDefault),
         ]
       })
 
@@ -503,22 +559,28 @@ export function createAwsesh(options: AwseshOptions) {
         expiration: credentials.expiration,
         isDefault,
       }
-    },
+    }),
 
     /**
      * High-level API: Clear a specific credential.
      * Removes from activeCredentials and clears lastSetCredential if it matches.
      */
-    async clearCredential(accountId: string, roleName: string, removeProfile?: string): Promise<void> {
+    clearCredential: (accountId: string, roleName: string, removeProfile?: string): Promise<void> => withCredentialState(async () => {
+      const matches = (credential: ActiveCredential | LastSetCredential) =>
+        credential.accountId === accountId && credential.roleName === roleName
+        && (!removeProfile || credential.profileName === removeProfile)
       // 1. Remove from active credentials tracking
       await storage.update<ActiveCredential[]>("credentials/active", (existing) => {
         if (!existing || !Array.isArray(existing)) return []
-        return existing.filter((c) => !(c.accountId === accountId && c.roleName === roleName))
+        if (removeProfile && existing.some((credential) => credential.profileName === removeProfile && !matches(credential))) {
+          throw new Error(`AWS credentials profile ${removeProfile} is tracked for a different account or role`)
+        }
+        return existing.filter((c) => !matches(c))
       })
 
       // 2. Clear lastSetCredential if it matches
       const lastSet = await storage.read<LastSetCredential>("credentials/last-set")
-      if (lastSet && lastSet.accountId === accountId && lastSet.roleName === roleName) {
+      if (lastSet && matches(lastSet)) {
         await storage.remove("credentials/last-set")
       }
 
@@ -526,13 +588,13 @@ export function createAwsesh(options: AwseshOptions) {
       if (removeProfile) {
         await Credentials.removeProfile({ awsDir: await getAwsDir(), profileName: removeProfile })
       }
-    },
+    }),
 
     /**
      * High-level API: Clear all credentials for a session.
      * Removes all matching credentials and clears lastSetCredential if it matches.
      */
-    async clearSessionCredentials(sessionName: string, removeProfiles?: boolean): Promise<void> {
+    clearSessionCredentials: (sessionName: string, removeProfiles?: boolean): Promise<void> => withCredentialState(async () => {
       const active = await storage.read<ActiveCredential[]>("credentials/active")
       const sessionCreds = (active || []).filter((c) => c.sessionName === sessionName)
 
@@ -555,13 +617,13 @@ export function createAwsesh(options: AwseshOptions) {
       if (lastSet && lastSet.sessionName === sessionName) {
         await storage.remove("credentials/last-set")
       }
-    },
+    }),
 
     /**
      * High-level API: Clear all credentials.
      * Removes all tracked credentials and clears lastSetCredential.
      */
-    async clearAllCredentials(removeProfiles?: boolean): Promise<void> {
+    clearAllCredentials: (removeProfiles?: boolean): Promise<void> => withCredentialState(async () => {
       // 1. Remove profiles from ~/.aws/credentials if requested
       if (removeProfiles) {
         const active = await storage.read<ActiveCredential[]>("credentials/active")
@@ -578,7 +640,7 @@ export function createAwsesh(options: AwseshOptions) {
 
       // 3. Clear lastSetCredential
       await storage.remove("credentials/last-set")
-    },
+    }),
   }
 }
 

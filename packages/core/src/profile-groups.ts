@@ -1,12 +1,15 @@
-import { randomUUID } from "node:crypto"
 import fs from "node:fs/promises"
 import path from "node:path"
-import { listJsonFiles, readJsonFile } from "./filesystem"
-import { readProfileBindings } from "./profile-sets"
+import { isMissingFile, listJsonFiles, readJsonFile, writePrivateFileAtomically } from "./filesystem"
+import { readProfileBindings, validateUniqueProfileAccounts } from "./profile-sets"
 import type { ProfileBinding, ProfileGroup } from "./types"
 
-function missingFile(error: unknown): boolean {
-  return error instanceof Error && "code" in error && error.code === "ENOENT"
+let groupChanges = Promise.resolve()
+
+function changeGroup(operation: () => Promise<void>): Promise<void> {
+  const result = groupChanges.then(operation)
+  groupChanges = result.then(() => {}, () => {})
+  return result
 }
 
 export function createProfileGroups(
@@ -29,44 +32,42 @@ export function createProfileGroups(
     return { name: value.name, profiles: readProfileBindings(value.profiles) }
   }
 
+  async function get(name: string): Promise<ProfileGroup | undefined> {
+    try {
+      return await readGroup(fileName(name))
+    } catch (error) {
+      if (isMissingFile(error)) return undefined
+      throw error
+    }
+  }
+
   return {
-    async get(name: string): Promise<ProfileGroup | undefined> {
-      try {
-        return await readGroup(fileName(name))
-      } catch (error) {
-        if (missingFile(error)) return undefined
-        throw error
-      }
-    },
+    get,
 
     async list(): Promise<ProfileGroup[]> {
       let files: string[]
       try {
         files = await listJsonFiles(directory)
       } catch (error) {
-        if (missingFile(error)) return []
+        if (isMissingFile(error)) return []
         throw error
       }
       return Promise.all(files.filter((file) => file.startsWith("group-")).sort().map(readGroup))
     },
 
     /** Replace the entire definition in one write so concurrent readers see a complete group. */
-    async save(name: string, profiles: readonly ProfileBinding[]): Promise<void> {
+    save: async (name: string, profiles: readonly ProfileBinding[]): Promise<void> => {
       const target = path.join(directory, fileName(name))
       const bindings = readProfileBindings(profiles)
-      await resolve(bindings)
-      await fs.mkdir(directory, { recursive: true })
-      const temporary = `${target}.${randomUUID()}.tmp`
-      try {
-        await fs.writeFile(temporary, `${JSON.stringify({ name, profiles: bindings }, null, 2)}\n`, { mode: 0o600 })
-        await fs.rename(temporary, target)
-      } finally {
-        await fs.rm(temporary, { force: true })
-      }
+      return changeGroup(async () => {
+        const previous = await get(name)
+        validateUniqueProfileAccounts(bindings, previous?.profiles)
+        await resolve(bindings)
+        await fs.mkdir(directory, { recursive: true })
+        await writePrivateFileAtomically(target, `${JSON.stringify({ name, profiles: bindings }, null, 2)}\n`)
+      })
     },
 
-    async remove(name: string): Promise<void> {
-      await fs.rm(path.join(directory, fileName(name)), { force: true })
-    },
+    remove: (name: string): Promise<void> => changeGroup(() => fs.rm(path.join(directory, fileName(name)), { force: true })),
   }
 }

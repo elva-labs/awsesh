@@ -1,7 +1,8 @@
 import { createHash } from "node:crypto"
 import { setTimeout } from "node:timers/promises"
 import type { Awsesh } from "./index"
-import type { AccountCache, SSOLoginInfo, SSOSession, TokenCache } from "./types"
+import { validateUniqueProfileAccounts } from "./profile-sets"
+import type { AccountCache, ActiveCredential, ProfileBinding, SSOLoginInfo, SSOSession, TokenCache } from "./types"
 
 function roleScope(session: SSOSession, token: TokenCache) {
   return createHash("sha256").update(JSON.stringify([
@@ -57,11 +58,11 @@ export function createWorkflow(awsesh: Awsesh) {
     return value
   }
 
-  async function verifySignIn(value: SSOSession, scope: string) {
+  async function verifySignIn(value: SSOSession, scope: string, operation = "refresh") {
     const current = await awsesh.sessions.get(value.name)
     const token = current && await awsesh.tokens.get(current.startUrl)
     if (!current || !token || roleScope(current, token) !== scope) {
-      throw new Error("SSO session changed during refresh")
+      throw new Error(`SSO session changed during ${operation}`)
     }
   }
 
@@ -110,6 +111,32 @@ export function createWorkflow(awsesh: Awsesh) {
       }
     })
     return roles
+  }
+
+  async function prepareRole(name: string, accountId: string, role: string, refreshMissing = false) {
+    const value = await session(name)
+    const token = await authorization(value)
+    const cache = await cachedAccounts(value)
+    const selected = cache?.accounts.find((item) => item.accountId === accountId)
+      ?? (refreshMissing ? (await refreshAccounts(name)).accounts.find((item) => item.accountId === accountId) : undefined)
+    if (!selected) throw new Error("Account not found; refresh the account list")
+    const roles = refreshMissing && (!selected.rolesLoaded || !selected.roles.includes(role))
+      ? await fetchRoles(value, accountId)
+      : selected.roles
+    if (!roles.includes(role)) throw new Error("Role is not available for this account")
+    const region = await awsesh.preferredRegions.get(name, accountId) ?? value.defaultRegion
+    return { value, token, accountName: selected.name, region }
+  }
+
+  async function forMember<T>(profile: ProfileBinding, operation: () => Promise<T>): Promise<T> {
+    try {
+      return await operation()
+    } catch (error) {
+      const message = error instanceof Error && error.name === "UnauthorizedException"
+        ? "SSO login rejected; sign in to this SSO session again"
+        : error instanceof Error ? error.message : "Role assumption failed"
+      throw new Error(`Profile ${profile.alias} (SSO session ${profile.sessionName}, account ${profile.accountId}, role ${profile.roleName}): ${message}`, { cause: error })
+    }
   }
 
   async function snapshot(name?: string) {
@@ -320,15 +347,43 @@ export function createWorkflow(awsesh: Awsesh) {
       return snapshot(name)
     },
     async assumeRole(name: string, accountId: string, role: string) {
-      const value = await session(name)
-      const token = await authorization(value)
-      const selected = await account(name, accountId)
-      if (!selected.roles.includes(role)) throw new Error("Role is not available for this account")
+      const { value, token, accountName, region } = await prepareRole(name, accountId, role)
       const credentials = await awsesh.sso.getCredentials(value, token.token, accountId, role)
-      const region = await awsesh.preferredRegions.get(name, accountId) ?? value.defaultRegion
-      await awsesh.setCredential({ credentials, sessionName: name, accountId, accountName: selected.name, roleName: role, region })
+      await awsesh.setCredential({ credentials, sessionName: name, accountId, accountName, roleName: role, region })
       await awsesh.lastAccountPerSession.save(name, accountId)
       return snapshot(name)
+    },
+    /** Write the saved set's named profiles and return their tracking metadata. */
+    async assumeAccessSet(name: string): Promise<ActiveCredential[]> {
+      const group = await awsesh.profileGroups.get(name)
+      if (!group) throw new Error(`Access set not found: ${name}`)
+      validateUniqueProfileAccounts(group.profiles)
+      const directory = await awsesh.checkAccessSetProfiles(group.profiles)
+      const members = await Promise.all(group.profiles.map((profile) => forMember(profile, async () => {
+        const { value, token, accountName, region } = await prepareRole(profile.sessionName, profile.accountId, profile.roleName, true)
+        validateRegion(region)
+        return { profile, value, token, accountName, region }
+      })))
+      const credentials = await Promise.all(members.map(({ profile, value, token, accountName, region }) =>
+        forMember(profile, async () => {
+          const credential = await awsesh.sso.getCredentials(value, token.token, profile.accountId, profile.roleName)
+          const values = [credential.accessKeyId, credential.secretAccessKey, credential.sessionToken]
+          if (values.some((value) => !value || /[\r\n]/.test(value))
+            || !(credential.expiration.getTime() > Date.now())) {
+            throw new Error("SSO returned invalid or expired credentials")
+          }
+          return { ...profile, credentials: credential, accountName, region }
+        })
+      ))
+      return awsesh.writeAccessSetCredentials(directory, credentials, async () => {
+        const current = await awsesh.profileGroups.get(name)
+        if (!current || JSON.stringify(current.profiles) !== JSON.stringify(group.profiles)) {
+          throw new Error(`Access set ${name} changed during activation; try again`)
+        }
+        await Promise.all(members.map(({ profile, value, token }) => forMember(profile, () =>
+          verifySignIn(value, roleScope(value, token), "access set activation")
+        )))
+      })
     },
     async consoleUrl(name: string, accountId?: string, role?: string) {
       const value = await session(name)
@@ -353,8 +408,8 @@ export function createWorkflow(awsesh: Awsesh) {
     async signOut(name: string) {
       const value = await session(name)
       logins.delete(name)
-      await awsesh.clearSessionCredentials(name, true)
       await awsesh.tokens.remove(value.startUrl)
+      await awsesh.clearSessionCredentials(name, true)
       return snapshot(name)
     },
   }
