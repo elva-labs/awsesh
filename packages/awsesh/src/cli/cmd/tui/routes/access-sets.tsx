@@ -2,7 +2,7 @@ import { TextAttributes } from "@opentui/core"
 import { useTerminalDimensions } from "@opentui/solid"
 import { createMemo, createResource, createSignal, onMount, Show } from "solid-js"
 import { createWorkflow, type ProfileBinding, type ProfileGroup } from "@awsesh/core"
-import { useAccessSetPicker } from "../component/access-set-picker"
+import { useAccessSetEditor } from "../component/access-set-editor"
 import { useAWS } from "../context/aws"
 import { useAwsesh } from "../context/awsesh"
 import { useCommand } from "../context/command"
@@ -11,7 +11,6 @@ import { useKeybind } from "../context/keybind"
 import { useRoute } from "../context/route"
 import { useTheme } from "../context/theme"
 import { DialogConfirm } from "../ui/dialog-confirm"
-import { DialogPrompt } from "../ui/dialog-prompt"
 import { useDialog } from "../ui/dialog"
 import { FilterableList, type FilterableListItem } from "../ui/filterable-list"
 import { Footer, Header, KeybindHint, Layout } from "../ui/layout"
@@ -21,27 +20,19 @@ function memberCount(profiles: readonly ProfileBinding[]): string {
   return `${profiles.length} ${profiles.length === 1 ? "profile" : "profiles"}`
 }
 
-function suggestedAlias(accountName: string, accountId: string, roleName: string): string {
-  // Match the desktop account inspector's “Name profile” action.
-  const normalize = (name: string) => (name.match(/[A-Za-z0-9]+/g) ?? []).join("-").toLowerCase()
-  const role = (normalize(roleName) || "role").slice(0, 64)
-  const account = (normalize(accountName) || accountId).slice(0, 127 - role.length)
-  return `${account.replace(/-$/, "")}-${role.replace(/-$/, "")}`
-}
-
 export function AccessSetsScreen() {
   const route = useRoute()
   const command = useCommand()
   const keybind = useKeybind()
   const { theme } = useTheme()
   const awsesh = useAwsesh()
-  const { accounts, profileGroups, profileSets } = awsesh
+  const { accounts, profileGroups } = awsesh
   const aws = useAWS()
   const credentials = useCredentials()
   const workflow = createWorkflow(awsesh)
   const dialog = useDialog()
   const toast = useToast()
-  const picker = useAccessSetPicker()
+  const editor = useAccessSetEditor()
   const dimensions = useTerminalDimensions()
 
   const [sets, setSets] = createSignal<ProfileGroup[]>([])
@@ -110,51 +101,21 @@ export function AccessSetsScreen() {
 
   async function save(name: string, profiles: ProfileBinding[]) {
     await profileGroups.save(name, profiles)
+    updateList({ name, profiles })
+  }
+
+  function updateList(set: ProfileGroup) {
     setSets((previous) => [
-      ...previous.filter((set) => set.name !== name),
-      { name, profiles },
+      ...previous.filter(({ name }) => name !== set.name),
+      set,
     ].sort((left, right) => left.name.localeCompare(right.name)))
   }
 
-  function promptAlias(
-    binding: Omit<ProfileBinding, "alias">,
-    accountName: string,
-    profiles: readonly ProfileBinding[],
-    current?: string,
-  ) {
-    return DialogPrompt.show(dialog, current ? "Rename profile alias" : "Name profile alias", {
-      value: current,
-      defaultValue: suggestedAlias(accountName, binding.accountId, binding.roleName),
-      description: () => <text fg={theme.textMuted}>Use this alias with AWS CLI --profile.</text>,
-      validate: async (alias) => {
-        await profileSets.resolve([...profiles.filter((profile) => profile.alias !== current), { ...binding, alias }])
-      },
-    })
-  }
-
-  async function pickMember(profiles: readonly ProfileBinding[]): Promise<ProfileBinding | undefined> {
-    const selected = await picker.pickBinding(profiles, undefined, setStatus)
-    if (!selected) return
-    const alias = await promptAlias(selected.binding, selected.accountName, profiles)
-    if (alias !== null) return { alias, ...selected.binding }
-  }
-
-  async function checkName(name: string) {
-    if (await profileGroups.get(name)) throw new Error(`Access set "${name}" already exists.`)
-  }
-
   async function createSet() {
-    const name = await DialogPrompt.show(dialog, "Create access set", {
-      placeholder: "e.g. engineering",
-      description: () => <text fg={theme.textMuted}>Lowercase letters, digits, hyphens and underscores.</text>,
-      validate: checkName,
-    })
-    if (name === null) return
-    const member = await pickMember([])
-    if (!member) return
-    await checkName(name)
-    await save(name, [member])
-    showDetail(name)
+    const set = await editor.createSet(setStatus)
+    if (!set) return
+    updateList(set)
+    showDetail(set.name)
     toast.show({ variant: "success", message: "Access set created" })
   }
 
@@ -165,7 +126,7 @@ export function AccessSetsScreen() {
   }
 
   async function addMember(set: ProfileGroup) {
-    const member = await pickMember(set.profiles)
+    const member = await editor.pickMember(set.profiles, setStatus)
     if (!member) return
     const current = await readSet(set.name)
     await save(set.name, [...current.profiles, member])
@@ -173,7 +134,7 @@ export function AccessSetsScreen() {
   }
 
   async function editMember(set: ProfileGroup, member: ProfileBinding) {
-    const action = await picker.select<"rename" | "change" | "remove">("Profile actions", [
+    const action = await editor.select<"rename" | "change" | "remove">("Profile actions", [
       { title: "Rename alias", value: "rename" },
       { title: "Change SSO session, account or role", value: "change" },
       { title: "Remove profile", value: "remove" },
@@ -184,11 +145,11 @@ export function AccessSetsScreen() {
     if (action === "rename") {
       const cache = await accounts.get(member.sessionName)
       const name = cache?.accounts.find(({ accountId }) => accountId === member.accountId)?.name ?? member.accountId
-      const alias = await promptAlias(member, name, set.profiles, member.alias)
+      const alias = await editor.promptAlias(member, name, set.profiles, member.alias)
       if (alias === null || alias === member.alias) return
       replacement = { ...member, alias }
     } else if (action === "change") {
-      const selected = await picker.pickBinding(set.profiles, member, setStatus)
+      const selected = await editor.pickBinding(set.profiles, member, setStatus)
       if (!selected) return
       replacement = { alias: member.alias, ...selected.binding }
     }

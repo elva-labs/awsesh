@@ -36,10 +36,22 @@ export function SessionListScreen() {
   const [selectedSession, setSelectedSession] = createSignal<SSOSession | null>(null)
   const [tokenExpirations, setTokenExpirations] = createSignal<Record<string, Date>>({})
   const [lastSessionName, setLastSessionName] = createSignal<string | undefined>(undefined)
+  const [workspaceSuggestion, setWorkspaceSuggestion] = createSignal<string>()
 
   onMount(async () => {
     const last = await awsesh.lastSession.get()
     setLastSessionName(last)
+  })
+
+  onMount(async () => {
+    try {
+      const binding = await awsesh.workspaces.describe(process.cwd())
+      if (!binding) return
+      const kind = binding.kind === "personal" ? "Personal" : "Shared"
+      setWorkspaceSuggestion(`${kind} workspace: ${binding.name}`)
+    } catch {
+      setWorkspaceSuggestion("Workspace binding could not be read")
+    }
   })
 
   createEffect(on(() => aws.sessions, async (sessions) => {
@@ -61,6 +73,14 @@ export function SessionListScreen() {
       category: "Application",
       keybind: "access_sets",
       onSelect: () => route.navigate({ type: "access-sets" }),
+    },
+    {
+      id: "nav.workspace",
+      title: "Workspace",
+      description: "Review or configure AWS profiles for this directory",
+      category: "Application",
+      keybind: "workspace",
+      onSelect: () => route.navigate({ type: "workspace" }),
     },
     {
       id: "session.add",
@@ -251,14 +271,25 @@ export function SessionListScreen() {
             }} />
           </Show>
           <KeybindHint keybind={keybind.print("session_add")} label="Add" onClick={() => command.trigger("session.add")} />
-          <KeybindHint keybind={keybind.print("access_sets")} label="Access sets" onClick={() => command.trigger("nav.access-sets")} />
-          <Show when={dimensions().width >= 62}>
+          <KeybindHint keybind={keybind.print("workspace")} label="Workspace" onClick={() => command.trigger("nav.workspace")} />
+          <Show when={dimensions().width >= 48}>
+            <KeybindHint keybind={keybind.print("access_sets")} label="Access sets" onClick={() => command.trigger("nav.access-sets")} />
+          </Show>
+          <Show when={dimensions().width >= 72}>
             <KeybindHint keybind={keybind.print("session_edit")} label="Edit" onClick={() => command.trigger("session.edit")} />
             <KeybindHint keybind={keybind.print("quit")} label="Quit" onClick={() => command.trigger("app.quit")} />
           </Show>
         </Footer>
       }
     >
+      <Show when={workspaceSuggestion()}>
+        {(suggestion) => (
+          <box paddingLeft={1} paddingRight={1} flexShrink={0}>
+            <text fg={theme.accent} wrapMode="word">{suggestion()}</text>
+            <KeybindHint keybind={keybind.print("workspace")} label="Review workspace" onClick={() => command.trigger("nav.workspace")} />
+          </box>
+        )}
+      </Show>
       <Show
         when={items().length > 0}
         fallback={

@@ -1,12 +1,23 @@
 import { createWorkflow, type Account, type ProfileBinding, type SSOSession } from "@awsesh/core"
 import { useAwsesh } from "../context/awsesh"
+import { useTheme } from "../context/theme"
 import { DialogSSOLogin } from "./dialog-sso-login"
 import { useDialog } from "../ui/dialog"
+import { DialogPrompt } from "../ui/dialog-prompt"
 import { DialogSelect, type DialogSelectOption } from "../ui/dialog-select"
 
-export function useAccessSetPicker() {
+function suggestedAlias(accountName: string, accountId: string, roleName: string): string {
+  // Match the desktop account inspector's “Name profile” action.
+  const normalize = (name: string) => (name.match(/[A-Za-z0-9]+/g) ?? []).join("-").toLowerCase()
+  const role = (normalize(roleName) || "role").slice(0, 64)
+  const account = (normalize(accountName) || accountId).slice(0, 127 - role.length)
+  return `${account.replace(/-$/, "")}-${role.replace(/-$/, "")}`
+}
+
+export function useAccessSetEditor() {
   const awsesh = useAwsesh()
   const dialog = useDialog()
+  const { theme } = useTheme()
   const workflow = createWorkflow(awsesh)
 
   function select<T>(title: string, options: DialogSelectOption<T>[], current?: T, placeholder?: string) {
@@ -111,5 +122,50 @@ export function useAccessSetPicker() {
     return { accountName: account.name, binding: { sessionName: session.name, accountId: account.accountId, roleName } }
   }
 
-  return { select, pickBinding }
+  function promptAlias(
+    binding: Omit<ProfileBinding, "alias">,
+    accountName: string,
+    profiles: readonly ProfileBinding[],
+    current?: string,
+  ) {
+    return DialogPrompt.show(dialog, current ? "Rename profile alias" : "Name profile alias", {
+      value: current,
+      defaultValue: suggestedAlias(accountName, binding.accountId, binding.roleName),
+      description: () => <text fg={theme.textMuted}>Use this alias with AWS CLI --profile.</text>,
+      validate: async (alias) => {
+        await awsesh.profileSets.resolve([
+          ...profiles.filter((profile) => profile.alias !== current),
+          { ...binding, alias },
+        ])
+      },
+    })
+  }
+
+  async function pickMember(profiles: readonly ProfileBinding[], setStatus: (status: string) => void) {
+    const selected = await pickBinding(profiles, undefined, setStatus)
+    if (!selected) return
+    const alias = await promptAlias(selected.binding, selected.accountName, profiles)
+    if (alias !== null) return { alias, ...selected.binding }
+  }
+
+  async function checkName(name: string) {
+    if (await awsesh.profileGroups.get(name)) throw new Error(`Access set "${name}" already exists.`)
+  }
+
+  async function createSet(setStatus: (status: string) => void) {
+    const name = await DialogPrompt.show(dialog, "Create access set", {
+      placeholder: "e.g. engineering",
+      description: () => <text fg={theme.textMuted}>Lowercase letters, digits, hyphens and underscores.</text>,
+      validate: checkName,
+    })
+    if (name === null) return
+    const member = await pickMember([], setStatus)
+    if (!member) return
+    await checkName(name)
+    const set = { name, profiles: [member] }
+    await awsesh.profileGroups.save(set.name, set.profiles)
+    return set
+  }
+
+  return { select, pickBinding, pickMember, promptAlias, createSet }
 }

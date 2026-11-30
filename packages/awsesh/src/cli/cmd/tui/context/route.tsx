@@ -21,11 +21,16 @@ export type AccessSetsRoute = {
   type: "access-sets";
 };
 
+export type WorkspaceRoute = {
+  type: "workspace";
+};
+
 export type Route =
   | SSOSelectRoute
   | AccountSelectRoute
   | CredentialsRoute
-  | AccessSetsRoute;
+  | AccessSetsRoute
+  | WorkspaceRoute;
 
 /**
  * Route context provider for TUI navigation
