@@ -1,7 +1,8 @@
-import type { WorkspaceBinding } from "@awsesh/core"
+import { createWorkflow, type WorkspaceBinding } from "@awsesh/core"
 import { getAwsesh } from "@/instance"
 import { cmd } from "./cmd"
 import { commandArguments, credentialCommand, runCommand } from "./util/profile-process"
+import { printEvalProfiles } from "./util/eval-profiles"
 
 function printBinding({ root, source, targets, trust }: WorkspaceBinding) {
   const origin = source.kind === "personal" ? `personal access set ${source.group}` : `shared ${JSON.stringify(source.file)}`
@@ -14,23 +15,27 @@ function printBinding({ root, source, targets, trust }: WorkspaceBinding) {
 
 export const workspace = cmd({
   command: "workspace",
-  describe: "Inspect, approve and run with AWS profiles for this directory",
+  describe: "Recommend, review and assume the AWS access set for a directory",
   builder: (yargs) => yargs
+    .option("directory", { type: "string", default: process.cwd(), describe: "Folder to bind or start discovery from" })
     .command(
       "bind <name>",
       "Bind the current directory to a local access set",
-      (command) => command.positional("name", { type: "string", demandOption: true, describe: "Access set name" }),
-      async ({ name }) => {
-        await getAwsesh().workspaces.bind(process.cwd(), name)
-        console.log(`Bound this directory to access set ${name}. Review with awsesh workspace inspect.`)
+      (command) => command.positional("name", { type: "string", demandOption: true, describe: "Access set name" })
+        .option("shared", { type: "boolean", describe: "Write a portable recommendation to .sesh/workspace.json" }),
+      async ({ name, directory, shared }) => {
+        const { workspaces } = getAwsesh()
+        if (shared) await workspaces.share(directory, name)
+        else await workspaces.bind(directory, name)
+        console.log(`Bound ${directory} to ${shared ? "shared" : "personal"} access set ${name}.`)
       },
     )
     .command(
       "unbind",
       "Remove the personal binding at the current directory",
-      {},
-      async () => {
-        await getAwsesh().workspaces.unbind(process.cwd())
+      (command) => command,
+      async ({ directory }) => {
+        await getAwsesh().workspaces.unbind(directory)
       },
     )
     .command(
@@ -44,11 +49,27 @@ export const workspace = cmd({
       },
     )
     .command(
+      "show",
+      "Show the recommended access set without resolving SSO sessions",
+      (command) => command.option("json", { type: "boolean", describe: "Output as JSON" }),
+      async ({ directory, json }) => {
+        const recommendation = await getAwsesh().workspaces.describe(directory)
+        if (json) console.log(JSON.stringify(recommendation ?? null, null, 2))
+        else if (!recommendation) console.log("No workspace binding found.")
+        else {
+          console.log(`${recommendation.name} (${recommendation.kind}; ${recommendation.root})`)
+          for (const profile of recommendation.profiles) {
+            console.log(`  ${profile.alias}: ${profile.org} / ${profile.accountId} / ${profile.roleName}`)
+          }
+        }
+      },
+    )
+    .command(
       "inspect",
       "Show the effective workspace targets and trust status",
       (command) => command.option("json", { type: "boolean", describe: "Output as JSON" }),
-      async ({ json }) => {
-        const binding = await getAwsesh().workspaces.inspect(process.cwd())
+      async ({ json, directory }) => {
+        const binding = await getAwsesh().workspaces.inspect(directory)
         if (json) console.log(JSON.stringify(binding ?? null, null, 2))
         else if (binding) printBinding(binding)
         else console.log("No workspace binding found.")
@@ -57,24 +78,27 @@ export const workspace = cmd({
     .command(
       "trust",
       "Approve the current workspace targets in local configuration",
-      {},
-      async () => {
-        printBinding(await getAwsesh().workspaces.trust(process.cwd()))
+      (command) => command,
+      async ({ directory }) => {
+        printBinding(await getAwsesh().workspaces.trust(directory))
       },
     )
     .command(
-      "exec",
-      "Run a command with trusted workspace profiles (exec -- <command> [args…])",
-      (command) => command.parserConfiguration({ "populate--": true, "parse-positional-numbers": false }),
-      async ({ "--": argumentsAfterSeparator }) => {
-        const usage = "workspace exec -- <command> [args…]"
-        const argv = commandArguments(argumentsAfterSeparator, usage)
-        if (!argv.length) throw new Error(`Usage: awsesh ${usage}`)
-        process.exitCode = await getAwsesh().workspaces.withEnvironment(
-          process.cwd(),
-          { credentialCommand: credentialCommand() },
-          (env) => runCommand(argv, env),
-        )
+      ["assume", "exec"],
+      "Assume the recommended profiles, optionally running a command after --",
+      (command) => command.parserConfiguration({ "populate--": true, "parse-positional-numbers": false })
+        .option("eval", { type: "boolean", describe: "Output shell commands for this terminal only" }),
+      async ({ directory, eval: scoped, "--": argumentsAfterSeparator }) => {
+        const argv = commandArguments(argumentsAfterSeparator, "workspace assume [--eval | -- <command> [args…]]")
+        const awsesh = getAwsesh()
+        if (scoped) {
+          if (argv.length) throw new Error("Use either --eval or -- <command>, not both")
+          await awsesh.workspaces.withEnvironment(directory, { credentialCommand: credentialCommand() }, printEvalProfiles)
+          return
+        }
+        const active = await createWorkflow(awsesh).assumeWorkspace(directory)
+        if (argv.length) process.exitCode = await runCommand(argv)
+        else console.log(`Assumed workspace profiles: ${active.map(({ profileName }) => profileName).join(", ")}`)
       },
     )
     .demandCommand(1, 1),
