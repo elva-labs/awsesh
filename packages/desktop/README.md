@@ -4,17 +4,17 @@ The native awsesh client is written in Rust and uses [Anomaly’s Rune](https://
 for its interface. The workspace includes an organization sidebar, searchable
 account list, account inspector and credential management.
 
-Open **Workspaces** in the sidebar, browse to a project folder (or enter its
-absolute path), and choose **Use folder**. Sesh shows the suggested binding,
-where it is defined, and the AWS profiles it requests. For shared bindings,
+Open **Workspaces** in the sidebar and select a known workspace. To open another
+folder, choose **Browse** or enter its absolute path and press Enter. Sesh lists
+known bindings and folders opened in the current desktop session. For shared bindings,
 map organizations to local SSO sessions when needed. Choose **Review targets**
 to check the resolved identities, then trust the reviewed targets and choose
 **Assume workspace** to write named profiles to your AWS credentials file.
 
-Create a binding in the selected folder or edit a binding at its displayed
-root. Choose **Personal** to link a local access set, or **Shared** to write a
-portable snapshot to `.sesh/workspace.json`. You can select a saved access set
-or create one in the access set editor and return to finish the binding.
+Use **+** to create a binding in the selected folder, or **Edit binding** to
+edit the current binding at its root. Leave **Shared** off to link a personal
+access set, or turn it on to write a portable snapshot to `.sesh/workspace.json`.
+The access set dropdown lets you pick a saved set or create one.
 
 ## Installation and support
 
@@ -162,8 +162,7 @@ helper runs through `sh -lc`, so the Linux login environment's `XDG_CONFIG_HOME`
 and `XDG_DATA_HOME` overrides apply. Exports only made in an interactive shell
 are not necessarily available to the helper.
 
-The Workspaces folder browser opens the default distribution's home directory
-in WSL mode. For direct entry, use an absolute Linux path such as
+In WSL mode, select a known workspace or enter an absolute Linux path such as
 `/home/name/project` or `/mnt/c/Projects/project`.
 
 Desktop appearance, shortcuts, themes and window geometry stay on Windows.

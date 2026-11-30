@@ -1,5 +1,5 @@
 use crate::{Command, Response, Screen, Sesh, Tx, sdk::Credential};
-use rune::TextEdit;
+use rune::{FileDialogOptions, TextEdit};
 use rune_kit::ComboboxState;
 use serde::Deserialize;
 use serde_json::json;
@@ -8,7 +8,11 @@ use std::collections::{BTreeMap, BTreeSet};
 #[derive(Default)]
 pub struct Workspaces {
     pub path: TextEdit,
-    pub listing: Option<FolderListing>,
+    pub roots: BTreeSet<String>,
+    opened: BTreeSet<String>,
+    pub list_error: Option<String>,
+    pub list_loaded: bool,
+    choosing_folder: bool,
     pub folder: Option<String>,
     pub description: Option<Description>,
     pub review: Option<Review>,
@@ -19,19 +23,6 @@ pub struct Workspaces {
     pub message: Option<String>,
     pub set_picker: ComboboxState,
     pub session_picker: ComboboxState,
-}
-
-#[derive(Deserialize)]
-pub struct FolderListing {
-    pub folder: String,
-    pub parent: Option<String>,
-    pub folders: Vec<FolderEntry>,
-}
-
-#[derive(Deserialize)]
-pub struct FolderEntry {
-    pub path: String,
-    pub name: String,
 }
 
 #[derive(Deserialize)]
@@ -89,6 +80,7 @@ impl Description {
 pub struct Profile {
     pub alias: String,
     pub account_id: String,
+    pub account_name: Option<String>,
     pub role_name: String,
     pub org: String,
     pub region: Option<String>,
@@ -115,6 +107,7 @@ pub enum Trust {
 pub struct Target {
     pub alias: String,
     pub account_id: String,
+    pub account_name: Option<String>,
     pub role_name: String,
     pub session_name: String,
     pub start_url: String,
@@ -136,9 +129,9 @@ pub struct Mapping {
 
 #[derive(Clone)]
 pub enum Action {
-    Browse(Option<String>),
-    BrowsePath,
-    SelectFolder,
+    Browse,
+    OpenPath,
+    SelectFolder(String),
     Review,
     Trust,
     Assume,
@@ -157,7 +150,7 @@ pub enum Action {
 pub fn is_request(operation: &str) -> bool {
     matches!(
         operation,
-        "browseWorkspaceFolders"
+        "listWorkspaces"
             | "describeWorkspace"
             | "inspectWorkspace"
             | "trustWorkspace"
@@ -169,10 +162,12 @@ pub fn is_request(operation: &str) -> bool {
 
 impl Sesh {
     pub fn workspace_busy(&self) -> bool {
-        self.active
-            .iter()
-            .chain(&self.requests)
-            .any(|request| is_request(request.operation))
+        self.workspaces.choosing_folder
+            || self
+                .active
+                .iter()
+                .chain(&self.requests)
+                .any(|request| is_request(request.operation))
     }
 
     pub fn open_workspaces(&mut self, tx: &mut Tx) {
@@ -182,11 +177,8 @@ impl Sesh {
         self.screen = Screen::Workspaces;
         self.error = false;
         self.message.clear();
-        if self.workspaces.listing.is_none() {
-            self.workspace_action(Action::Browse(None), tx);
-        }
+        self.request("listWorkspaces", json!({}));
         self.request("listAccessSets", json!({}));
-        tx.focus_when_shown("workspace-path", false);
     }
 
     pub fn workspace_action(&mut self, action: Action, tx: &mut Tx) {
@@ -195,25 +187,44 @@ impl Sesh {
         }
         let state = &mut self.workspaces;
         match action {
-            Action::Browse(folder) => {
-                state.folder_error = None;
-                self.request("browseWorkspaceFolders", json!({ "folder": folder }));
-                tx.scroll_to_instant("workspace-folder-list", 0., 0.);
+            Action::Browse => {
+                if self.wsl_enabled {
+                    return;
+                }
+                state.choosing_folder = true;
+                tx.open_folder(
+                    FileDialogOptions {
+                        title: "Open workspace folder".into(),
+                        directory: state.folder.as_deref().map(Into::into),
+                        ..Default::default()
+                    },
+                    |s: &mut Sesh, result, tx| {
+                        if !std::mem::take(&mut s.workspaces.choosing_folder)
+                            || s.screen != Screen::Workspaces
+                        {
+                            return;
+                        }
+                        match result {
+                            Ok(Some(path)) => match path.into_os_string().into_string() {
+                                Ok(path) => s.read_workspace(&path, tx),
+                                Err(_) => {
+                                    s.workspaces.folder_error =
+                                        Some("The folder path is not valid Unicode.".into());
+                                }
+                            },
+                            Ok(None) => {}
+                            Err(error) => s.workspaces.folder_error = Some(error.to_string()),
+                        }
+                    },
+                );
             }
-            Action::BrowsePath => {
-                let path = state.path.text.to_owned();
-                if !path.is_empty() {
-                    self.workspace_action(Action::Browse(Some(path)), tx);
+            Action::OpenPath => {
+                let path = state.path.text.clone();
+                if !path.trim().is_empty() {
+                    self.read_workspace(&path, tx);
                 }
             }
-            Action::SelectFolder => {
-                let folder = state.path.text.to_owned();
-                if !folder.is_empty() {
-                    state.folder_error = None;
-                    state.message = None;
-                    self.read_workspace(&folder, tx);
-                }
-            }
+            Action::SelectFolder(folder) => self.read_workspace(&folder, tx),
             Action::Review | Action::Trust | Action::Assume => {
                 let Some(folder) = &state.folder else { return };
                 let (operation, revision) = match action {
@@ -349,10 +360,10 @@ impl Sesh {
         if self.workspace_busy() {
             return;
         }
+        self.workspaces.list_error = None;
+        self.request("listWorkspaces", json!({}));
         if let Some(folder) = self.workspaces.folder.clone() {
             self.read_workspace(&folder, tx);
-        } else {
-            self.workspace_action(Action::Browse(None), tx);
         }
         self.request("listAccessSets", json!({}));
         self.request("snapshot", json!({ "name": self.data.session }));
@@ -371,6 +382,8 @@ impl Sesh {
 
     fn read_workspace(&mut self, folder: &str, tx: &mut Tx) {
         let state = &mut self.workspaces;
+        state.folder_error = None;
+        state.message = None;
         state.review = None;
         state.folder = None;
         state.description = None;
@@ -399,17 +412,29 @@ impl Sesh {
         tx: &mut Tx,
     ) -> serde_json::Result<()> {
         match operation {
-            "browseWorkspaceFolders" => {
-                let listing: FolderListing = serde_json::from_value(value)?;
-                self.workspaces.path = TextEdit::new(&listing.folder);
-                self.workspaces.listing = Some(listing);
+            "listWorkspaces" => {
+                let descriptions: Vec<Description> = serde_json::from_value(value)?;
+                let state = &mut self.workspaces;
+                state.roots.clone_from(&state.opened);
+                state
+                    .roots
+                    .extend(descriptions.into_iter().map(|description| description.root));
+                state.list_loaded = true;
+                state.list_error = None;
             }
             "describeWorkspace" => {
                 let selection: Selection = serde_json::from_value(value)?;
-                self.workspaces.path = TextEdit::new(&selection.folder);
-                self.workspaces.folder = Some(selection.folder);
-                self.workspaces.description = selection.description;
-                self.workspaces.error = selection.description_error;
+                let state = &mut self.workspaces;
+                let root = selection.description.as_ref().map_or_else(
+                    || selection.folder.clone(),
+                    |description| description.root.clone(),
+                );
+                state.opened.insert(root.clone());
+                state.roots.insert(root);
+                state.path = TextEdit::default();
+                state.folder = Some(selection.folder);
+                state.description = selection.description;
+                state.error = selection.description_error;
             }
             "inspectWorkspace" | "trustWorkspace" => {
                 let review: Option<Review> = serde_json::from_value(value)?;
@@ -425,14 +450,6 @@ impl Sesh {
                 }
             }
             "mapWorkspaceOrganization" | "attachWorkspace" => {
-                self.workspaces.message = Some(
-                    if operation == "attachWorkspace" {
-                        "Workspace binding saved."
-                    } else {
-                        "Organization mapping saved."
-                    }
-                    .into(),
-                );
                 if let Some(folder) = self.workspaces.folder.clone() {
                     self.read_workspace(&folder, tx);
                 }
@@ -457,7 +474,8 @@ impl Sesh {
 
     pub fn workspace_failure(&mut self, operation: &str, error: String) {
         match operation {
-            "browseWorkspaceFolders" => self.workspaces.folder_error = Some(error),
+            "listWorkspaces" => self.workspaces.list_error = Some(error),
+            "describeWorkspace" => self.workspaces.folder_error = Some(error),
             "trustWorkspace" | "assumeWorkspace" => {
                 self.workspaces.review = None;
                 self.workspaces.error = Some(error);
@@ -476,6 +494,7 @@ pub fn preview(s: &mut Sesh, trust: Option<Trust>) {
     let start_url = "https://example.awsapps.com/start";
     let region = "us-east-1";
     let alias = "catalog-read-only";
+    let account_name = "Catalog production";
     let account_id = "123456789012";
     let role_name = "ReadOnlyAccess";
     let session_name = "Engineering";
@@ -493,20 +512,17 @@ pub fn preview(s: &mut Sesh, trust: Option<Trust>) {
             session_name: session_name.into(),
             account_id: account_id.into(),
             role_name: role_name.into(),
-            account_name: None,
+            account_name: Some(account_name.into()),
         }],
     }]);
     s.workspaces = Workspaces {
-        path: TextEdit::new(&folder),
-        folder: Some(folder.clone()),
-        listing: Some(FolderListing {
-            folder: folder.clone(),
-            parent: Some(root.into()),
-            folders: vec![FolderEntry {
-                path: format!("{folder}/src"),
-                name: "src".into(),
-            }],
-        }),
+        folder: Some(folder),
+        roots: BTreeSet::from([
+            root.into(),
+            "/home/demo/projects/delivery".into(),
+            "/home/demo/projects/reporting".into(),
+        ]),
+        list_loaded: true,
         description: Some(Description {
             root: root.into(),
             name: "catalog".into(),
@@ -514,6 +530,7 @@ pub fn preview(s: &mut Sesh, trust: Option<Trust>) {
             profiles: vec![Profile {
                 alias: alias.into(),
                 account_id: account_id.into(),
+                account_name: Some(account_name.into()),
                 role_name: role_name.into(),
                 org: org.into(),
                 region: Some(region.into()),
@@ -533,6 +550,7 @@ pub fn preview(s: &mut Sesh, trust: Option<Trust>) {
             targets: vec![Target {
                 alias: alias.into(),
                 account_id: account_id.into(),
+                account_name: Some(account_name.into()),
                 role_name: role_name.into(),
                 session_name: session_name.into(),
                 start_url: start_url.into(),
