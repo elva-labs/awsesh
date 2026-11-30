@@ -268,10 +268,12 @@ in a directory. Opening the folder suggests the set; it does not change
 credentials until you choose **Assume**.
 
 In the **TUI**, launch Sesh in the project (or a subfolder) and press `w` from
-Sessions to review its recommendation. In the **desktop app**, open
-**Workspaces**, choose the project folder, and select **Use folder**. Both
-interfaces let you create or edit the binding, choose its visibility, and
-attach a saved access set or create one as part of the flow.
+Sessions to review the recommendation above the active credentials bar. In
+the **desktop app**, open **Workspaces** and select a known project, or browse
+to another folder. The list remembers bindings Sesh has encountered on this
+machine; it does not scan for repositories. Both interfaces let you create
+or edit a binding, choose whether to share it, and attach an existing or new
+access set.
 
 - **Personal:** `awsesh workspace bind delivery` links this folder to your
   saved `delivery` access set without modifying the repo.
