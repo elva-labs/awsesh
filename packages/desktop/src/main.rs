@@ -1691,7 +1691,7 @@ impl Sesh {
             Command::GenerateProfile => {
                 if let (Some(account), Some(role)) = (&self.account, &self.role)
                     && account.roles_loaded {
-                    let profile = suggested_profile_name(account, role);
+                    let profile = suggested_profile_name(&account.name, &account.account_id, role);
                     if self.profile.text != profile {
                         self.profile = TextEdit::new(&profile);
                         self.schedule_preference("setProfile", tx);
@@ -1768,6 +1768,11 @@ impl Sesh {
                         self.error = true;
                         self.message = format!("AWS account {account_id} already has a profile in this access set.");
                         return;
+                    }
+                    if args["alias"].as_str() == Some("")
+                        && let Some(alias) = self.suggested_access_alias(form)
+                    {
+                        args["alias"] = json!(alias);
                     }
                     args = access_sets::submission(args);
                 }
@@ -2037,7 +2042,7 @@ impl Sesh {
     }
 }
 
-fn suggested_profile_name(account: &Account, role: &str) -> String {
+fn suggested_profile_name(account_name: &str, account_id: &str, role: &str) -> String {
     let normalize = |value: &str| {
         value
             .split(|character: char| !character.is_ascii_alphanumeric())
@@ -2046,9 +2051,9 @@ fn suggested_profile_name(account: &Account, role: &str) -> String {
             .join("-")
             .to_ascii_lowercase()
     };
-    let mut account_name = normalize(&account.name);
+    let mut account_name = normalize(account_name);
     if account_name.is_empty() {
-        account_name.clone_from(&account.account_id);
+        account_name = account_id.into();
     }
     let mut role_name = normalize(role);
     if role_name.is_empty() {

@@ -2687,12 +2687,14 @@ fn form(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -> Op
             .height(CONTROL_HEIGHT)
             .label(title)
             .placeholder(match name.as_str() {
-                "startUrl" => "Organization short name or full URL",
-                "accessSetName" => "e.g. production-support",
-                "alias" => "e.g. production-readonly",
-                "accountId" => "12-digit account ID",
-                "roleName" => "Role or permission set name",
-                _ => "",
+                "startUrl" => "Organization short name or full URL".into(),
+                "accessSetName" => "e.g. production-support".into(),
+                "alias" => s
+                    .suggested_access_alias(form)
+                    .unwrap_or_else(|| "Automatic from account and role".into()),
+                "accountId" => "12-digit account ID".into(),
+                "roleName" => "Role or permission set name".into(),
+                _ => String::new(),
             })
             .disabled(form.submission.is_some())
             .on_edit(move |s: &mut Sesh| {

@@ -1,6 +1,7 @@
 use crate::{
     Account, Form, Sesh, Tx,
     sdk::{AccessProfile, AccessSet},
+    suggested_profile_name,
 };
 use rune::TextEdit;
 use rune_kit::ComboboxState;
@@ -105,6 +106,32 @@ impl Form {
 }
 
 impl Sesh {
+    pub fn suggested_access_alias(&self, form: &Form) -> Option<String> {
+        let account_id = form.field("accountId").trim();
+        let role = form.field("roleName").trim();
+        if account_id.len() != 12
+            || !account_id.bytes().all(|byte| byte.is_ascii_digit())
+            || role.is_empty()
+        {
+            return None;
+        }
+        let snapshot_accounts = if self.data.session.as_deref() == Some(form.field("sessionName")) {
+            self.data.accounts.as_slice()
+        } else {
+            &[]
+        };
+        let account_name = self
+            .access_sets
+            .member
+            .accounts
+            .iter()
+            .chain(snapshot_accounts)
+            .find(|account| account.account_id == account_id)
+            .map(|account| account.name.as_str())
+            .unwrap_or_default();
+        Some(suggested_profile_name(account_name, account_id, role))
+    }
+
     pub fn assuming_access_set(&self) -> bool {
         self.active
             .iter()
