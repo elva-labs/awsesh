@@ -1994,6 +1994,7 @@ fn inspector(
             ));
     } else if s.screen == Screen::Credentials {
         if let Some(credential) = s.credential() {
+            let signed_in = s.session_authenticated(&credential.session_name);
             let expiration = chrono::DateTime::parse_from_rfc3339(&credential.expiration)
                 .map(|expiration| {
                     expiration
@@ -2057,11 +2058,31 @@ fn inspector(
                     &expiration,
                     c,
                 ))
-                .child(credential_clear_button(
-                    "remove-credential",
-                    "Clear credential",
-                    Command::RemoveCredential,
-                ));
+                .child(
+                    disabled_button(
+                        "renew-credential",
+                        "Renew credentials",
+                        Command::RenewCredential,
+                        s.busy() || !signed_in,
+                        c,
+                    )
+                    .fill(c.selection)
+                    .border(1., c.accent.alpha(0.2)),
+                )
+                .children((!signed_in).then(|| {
+                    text(format!("Sign in to {} to renew.", credential.session_name))
+                        .font(SMALL)
+                        .color(c.muted)
+                        .wrap()
+                }))
+                .child(
+                    credential_clear_button(
+                        "remove-credential",
+                        "Clear credential",
+                        Command::RemoveCredential,
+                    )
+                    .fill(c.element),
+                );
         } else {
             panel = panel.child(
                 row()
@@ -2559,7 +2580,7 @@ fn access_profile_picker(
     let editor = &s.access_sets.member;
     let session = form.field("sessionName");
     let account = form.field("accountId");
-    let authenticated = s.access_session_authenticated(session);
+    let authenticated = s.session_authenticated(session);
     let (field, state, mut options, access): (
         &'static str,
         _,

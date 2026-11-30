@@ -53,6 +53,7 @@ enum Command {
     EditSession,
     DeleteSession,
     SignOut,
+    RenewCredential,
     RemoveCredential,
     ClearCredential(String),
     ClearAllCredentials,
@@ -385,9 +386,17 @@ impl Sesh {
     }
 
     fn authenticated(&self) -> bool {
-        self.data.sessions.iter().any(|session| {
-            Some(&session.name) == self.data.session.as_ref() && session.authenticated
-        })
+        self.data
+            .session
+            .as_deref()
+            .is_some_and(|name| self.session_authenticated(name))
+    }
+
+    fn session_authenticated(&self, name: &str) -> bool {
+        self.data
+            .sessions
+            .iter()
+            .any(|session| session.name == name && session.authenticated)
     }
 
     fn busy(&self) -> bool {
@@ -540,6 +549,7 @@ impl Sesh {
             self.error = false;
             self.message = match request.operation {
                 "assumeRole" => "Setting credentials…",
+                "renewCredential" => "Renewing credentials…",
                 "assumeAccessSet" => "Assuming access set…",
                 "selectSession" => "Loading accounts…",
                 "loadRoles" => "Loading roles…",
@@ -822,6 +832,9 @@ impl Sesh {
         }
         if request.operation == "assumeRole" {
             self.message = "Credentials set".into();
+        }
+        if request.operation == "renewCredential" {
+            self.message = "Credentials renewed".into();
         }
         if request.operation == "signOut" {
             self.account_refreshes
@@ -1729,6 +1742,17 @@ impl Sesh {
                 self.show_form("Sign out of this organization?", "Removes its local access token and tracked AWS credential profiles. Your browser session is not signed out.",
                     vec![], "signOut", json!({"name": name}), tx);
             },
+            Command::RenewCredential => {
+                if self.busy() { return; }
+                if let Some(credential) = self.credential() {
+                    if self.session_authenticated(&credential.session_name) {
+                        self.request("renewCredential", Self::credential_args(credential));
+                    } else {
+                        self.message = format!("Sign in to {} before renewing credentials.", credential.session_name);
+                        self.error = true;
+                    }
+                }
+            }
             Command::RemoveCredential | Command::ClearCredential(_) => {
                 let credential = match command {
                     Command::ClearCredential(key) => self.data.credentials.iter().find(|c| Self::credential_key(c) == key),
@@ -2930,6 +2954,38 @@ mod tests {
                 .is_some_and(|form| form.submission.is_none())
         );
         assert!(runtime.state.error);
+    }
+
+    #[test]
+    fn renew_credential_precedes_clear_and_targets_the_selected_profile() {
+        let mut state = Sesh::default();
+        ui::preview_authenticated(&mut state);
+        state.screen = Screen::Credentials;
+        state.selected = Some(0);
+        state.data.session = Some("Elva".into());
+        state.data.credentials[0].profile_name = "team-admin".into();
+        state.rebuild_index();
+        let mut runtime =
+            rune::Runtime::new(state, ui::view, (1200., 780.), rune::Env::new(false, 1.));
+        runtime.frame(0.);
+        let renew = runtime.presented("renew-credential").unwrap().0;
+        let clear = runtime.presented("remove-credential").unwrap().0;
+        assert!(renew[1] + renew[3] <= clear[1]);
+        let (x, y) = runtime.find("renew-credential").unwrap();
+        runtime.pointer_down(x, y);
+        runtime.pointer_up(x, y);
+        runtime.frame(1. / 60.);
+        let request = runtime.state.requests.back().unwrap();
+        assert_eq!(request.operation, "renewCredential");
+        assert_eq!(
+            request.args,
+            json!({
+                "name": "Donedev",
+                "accountId": "365474014391",
+                "role": "AdministratorAccess",
+                "profile": "team-admin",
+            })
+        );
     }
 
     #[test]

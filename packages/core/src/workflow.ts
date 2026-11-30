@@ -356,6 +356,17 @@ export function createWorkflow(awsesh: Awsesh) {
       })
       return snapshot(name)
     },
+    async renewCredential(name: string, accountId: string, role: string, profileName: string) {
+      const value = await session(name)
+      const token = await authorization(value)
+      const scope = roleScope(value, token)
+      await awsesh.renewTrackedCredential(
+        { sessionName: name, accountId, roleName: role, profileName },
+        () => awsesh.sso.getCredentials(value, token.token, accountId, role),
+        () => verifySignIn(value, scope, "credential renewal"),
+      )
+      return snapshot(name)
+    },
     /** Write the saved set's named profiles and return their tracking metadata. */
     async assumeAccessSet(name: string): Promise<ActiveCredential[]> {
       const group = await awsesh.profileGroups.get(name)
