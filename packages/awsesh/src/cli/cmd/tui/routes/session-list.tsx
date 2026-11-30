@@ -17,6 +17,7 @@ import { DialogSSOLogin } from "../component/dialog-sso-login"
 import { DialogSessionForm } from "../component/dialog-session-form"
 import { DialogSessionDelete } from "../component/dialog-session-delete"
 import { DialogConfirm } from "../ui/dialog-confirm"
+import { Locale } from "../util/locale"
 import { DateUtil } from "@/util/date"
 import type { SSOSession } from "@awsesh/core"
 
@@ -260,6 +261,19 @@ export function SessionListScreen() {
       header={<Header title="AWS SSO Sessions" subtitle={`${aws.sessions.length} sessions`} showVersion={dimensions().width >= 48} />}
       footer={
         <Footer
+          aboveCredentials={
+            <Show when={workspaceSuggestion()}>
+              {(suggestion) => (
+                <box paddingLeft={1} paddingRight={1}>
+                  <KeybindHint
+                    keybind={keybind.print("workspace")}
+                    label={Locale.truncate(suggestion(), Math.max(1, dimensions().width - keybind.print("workspace").length - 3))}
+                    onClick={() => command.trigger("nav.workspace")}
+                  />
+                </box>
+              )}
+            </Show>
+          }
           right={
             <KeybindHint keybind={keybind.print("command_list")} label="More" onClick={() => command.show()} />
           }
@@ -271,7 +285,9 @@ export function SessionListScreen() {
             }} />
           </Show>
           <KeybindHint keybind={keybind.print("session_add")} label="Add" onClick={() => command.trigger("session.add")} />
-          <KeybindHint keybind={keybind.print("workspace")} label="Workspace" onClick={() => command.trigger("nav.workspace")} />
+          <Show when={!workspaceSuggestion()}>
+            <KeybindHint keybind={keybind.print("workspace")} label="Workspace" onClick={() => command.trigger("nav.workspace")} />
+          </Show>
           <Show when={dimensions().width >= 48}>
             <KeybindHint keybind={keybind.print("access_sets")} label="Access sets" onClick={() => command.trigger("nav.access-sets")} />
           </Show>
@@ -282,14 +298,6 @@ export function SessionListScreen() {
         </Footer>
       }
     >
-      <Show when={workspaceSuggestion()}>
-        {(suggestion) => (
-          <box paddingLeft={1} paddingRight={1} flexShrink={0}>
-            <text fg={theme.accent} wrapMode="word">{suggestion()}</text>
-            <KeybindHint keybind={keybind.print("workspace")} label="Review workspace" onClick={() => command.trigger("nav.workspace")} />
-          </box>
-        )}
-      </Show>
       <Show
         when={items().length > 0}
         fallback={

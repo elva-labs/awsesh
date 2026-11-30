@@ -3,6 +3,7 @@ import { useTerminalDimensions } from "@opentui/solid"
 import { createMemo, createResource, createSignal, onMount, Show } from "solid-js"
 import { createWorkflow, type ProfileBinding, type ProfileGroup } from "@awsesh/core"
 import { useAccessSetEditor } from "../component/access-set-editor"
+import { loadAccountNames, profileListItem } from "../component/profile-list-item"
 import { useAWS } from "../context/aws"
 import { useAwsesh } from "../context/awsesh"
 import { useCommand } from "../context/command"
@@ -44,15 +45,8 @@ export function AccessSetsScreen() {
   const [assumeError, setAssumeError] = createSignal<string>()
   const [busy, setBusy] = createSignal(false)
   const detail = createMemo(() => sets().find(({ name }) => name === detailName()))
-  const [accountNames] = createResource(detail, async (set) => {
-    const sessions = new Set(set.profiles.map(({ sessionName }) => sessionName))
-    const entries = await Promise.all([...sessions].map(async (name) => {
-      const cache = await accounts.get(name).catch(() => undefined)
-      const names = new Map(cache?.accounts.map(({ accountId, name }) => [accountId, name]))
-      return { name, names }
-    }))
-    return new Map(entries.map(({ name, names }) => [name, names]))
-  })
+  const [accountNames] = createResource(detail, (set) =>
+    loadAccountNames(accounts, set.profiles.map(({ sessionName }) => sessionName)))
   const selectedSet = () => detail() ?? sets().find(({ name }) => name === selectedName())
   const compact = () => dimensions().width < 58
 
@@ -279,18 +273,8 @@ export function AccessSetsScreen() {
     footer: memberCount(set.profiles),
     subtitle: set.profiles.map(({ alias }) => alias).join("  ·  "),
   })))
-  const memberItems = createMemo((): FilterableListItem<ProfileBinding>[] => (detail()?.profiles ?? []).map((member) => {
-    const name = accountNames()?.get(member.sessionName)?.get(member.accountId)
-    const subtitle = [member.alias]
-    if (name) subtitle.push(member.accountId)
-    subtitle.push(member.roleName, member.sessionName)
-    return {
-      id: member.alias,
-      title: name || `Account ${member.accountId}`,
-      value: member,
-      subtitle: subtitle.join(" · "),
-    }
-  }))
+  const memberItems = createMemo(() => (detail()?.profiles ?? []).map((member) =>
+    profileListItem(member, member.sessionName, accountNames()?.get(member.sessionName)?.get(member.accountId))))
 
   return (
     <Layout

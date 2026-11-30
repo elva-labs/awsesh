@@ -1,7 +1,8 @@
 import { createWorkflow, type WorkspaceBinding } from "@awsesh/core"
 import { useTerminalDimensions } from "@opentui/solid"
-import { batch, createMemo, createSignal, onMount, Show } from "solid-js"
+import { batch, createMemo, createResource, createSignal, Match, onMount, Show, Switch } from "solid-js"
 import { useAccessSetEditor } from "../component/access-set-editor"
+import { loadAccountNames, profileListItem } from "../component/profile-list-item"
 import { useAWS } from "../context/aws"
 import { useAwsesh } from "../context/awsesh"
 import { useCommand } from "../context/command"
@@ -41,6 +42,32 @@ export function WorkspaceScreen() {
   const [status, setStatus] = createSignal("Looking for a workspace binding…")
   const [lookupError, setLookupError] = createSignal("")
   const [actionError, setActionError] = createSignal("")
+  const [selectedAlias, setSelectedAlias] = createSignal<string>()
+  const error = () => actionError() || lookupError()
+
+  const profiles = createMemo(() => {
+    const current = description()
+    const reviewed = binding()
+    if (reviewed) {
+      return reviewed.targets.map((target) => ({
+        profile: { ...target, org: target.org ?? target.sessionName },
+        sessionName: target.sessionName,
+      }))
+    }
+    return current?.profiles.map((profile) => ({
+      profile,
+      sessionName: current.kind === "personal" ? profile.org : undefined,
+    })) ?? []
+  })
+  const [accountNames] = createResource(profiles, (profiles) =>
+    loadAccountNames(awsesh.accounts, profiles.flatMap(({ sessionName }) => sessionName ? [sessionName] : [])))
+  const items = createMemo(() => profiles().map(({ profile, sessionName }) =>
+    profileListItem<WorkspaceProfile>(
+      profile,
+      sessionName ?? profile.org,
+      sessionName ? accountNames.latest?.get(sessionName)?.get(profile.accountId) : undefined,
+    )))
+  const selectedProfile = () => items().find(({ id }) => id === selectedAlias())?.value
 
   const organizations = createMemo(() => {
     const current = description()
@@ -51,9 +78,9 @@ export function WorkspaceScreen() {
   const trustStatus = () => {
     switch (binding()?.trust) {
       case "trusted": return "Trusted"
-      case "changed": return "Targets changed · Review and trust again"
-      case "untrusted": return "Not trusted · Review targets before trusting"
-      default: return "Targets could not be resolved"
+      case "changed": return "Targets changed"
+      case "untrusted": return "Not trusted"
+      default: return "Unresolved"
     }
   }
 
@@ -198,6 +225,10 @@ export function WorkspaceScreen() {
         `SSO region: ${target.ssoRegion}`,
         `AWS region: ${target.region}`,
       )
+    } else {
+      const identity = description()?.organizations[profile.org]
+      if (identity) details.push(`SSO URL: ${identity.startUrl}`, `SSO region: ${identity.ssoRegion}`)
+      if (profile.region) details.push(`AWS region: ${profile.region}`)
     }
     return DialogAlert.show(dialog, profile.alias, details.join("\n"))
   }
@@ -205,6 +236,8 @@ export function WorkspaceScreen() {
   command.register(() => {
     const current = description()
     const reviewed = binding()
+    const profile = selectedProfile()
+    const issues = [...new Set([actionError(), lookupError()].filter(Boolean))]
     const category = "Workspace"
     const canCreate = !busy() && (current ? current.root !== folder : !lookupError())
     return [
@@ -232,6 +265,35 @@ export function WorkspaceScreen() {
         keybind: "workspace_edit",
         disabled: busy() || !current,
         onSelect: () => { if (current) void run(() => attach(current)) },
+      },
+      {
+        id: "workspace.review-profile",
+        title: "Review Selected Profile",
+        category,
+        disabled: busy() || !profile,
+        onSelect: () => { if (!busy() && profile) void showProfile(profile) },
+      },
+      {
+        id: "workspace.details",
+        title: "View Workspace Binding Details",
+        category,
+        disabled: busy() || !current,
+        onSelect: () => {
+          if (!busy() && current) {
+            void DialogAlert.show(dialog, `Workspace - ${current.name}`, [
+              `Binding: ${current.kind === "personal" ? "Personal" : "Shared"}`,
+              `Directory: ${current.root}`,
+              `Trust: ${trustStatus()}`,
+            ].join("\n"))
+          }
+        },
+      },
+      {
+        id: "workspace.error",
+        title: "View Workspace Error",
+        category,
+        disabled: !issues.length,
+        onSelect: () => { if (issues.length) void DialogAlert.show(dialog, "Workspace error", issues.join("\n")) },
       },
       {
         id: "workspace.map",
@@ -277,85 +339,78 @@ export function WorkspaceScreen() {
     ]
   })
 
-  const items = createMemo(() => {
-    const current = description()
-    const resolved = binding()
-    const profiles = resolved?.targets.map((target) => ({ ...target, org: target.org ?? target.sessionName })) ?? current?.profiles ?? []
-    return profiles.map((profile) => ({
-      id: profile.alias,
-      title: profile.alias,
-      value: profile,
-      subtitle: [profile.accountId, profile.roleName, profile.org].filter(Boolean).join(" · "),
-    }))
-  })
-
   return (
     <Layout
-      header={<Header title="Workspace" showVersion={dimensions().width >= 48} />}
+      header={
+        <Show when={description()} fallback={<Header title="Workspace" showVersion={dimensions().width >= 58} />}>
+          {(current) => (
+            <Header
+              title={`Workspace - ${current().name}`}
+              right={<text fg={binding()?.trust === "trusted" ? theme.success : theme.warning} wrapMode="none">{trustStatus()}</text>}
+              showVersion={dimensions().width >= 58}
+            />
+          )}
+        </Show>
+      }
       footer={
-        <Footer right={
+        <Footer showCredentials={false} right={
           <KeybindHint keybind={keybind.print("command_list")} label="More" onClick={() => command.show()} />
         }>
           <KeybindHint keybind={keybind.print("back")} label="Back" onClick={() => command.trigger("workspace.back")} />
-          <Show when={description()} fallback={
-            <Show when={!busy() && !lookupError()}>
-              <KeybindHint keybind={keybind.print("workspace_create")} label="Create" onClick={() => command.trigger("workspace.create")} />
+          <Show when={!busy()}>
+            <Show when={selectedProfile() && dimensions().width >= 42}>
+              <KeybindHint keybind={keybind.print("select")} label="Review" onClick={() => command.trigger("workspace.review-profile")} />
             </Show>
-          }>
-            <KeybindHint keybind={keybind.print("workspace_edit")} label="Edit" onClick={() => command.trigger("workspace.edit")} />
-            <Show when={description()?.root !== folder && dimensions().width >= 68}>
-              <KeybindHint keybind={keybind.print("workspace_create")} label="Create here" onClick={() => command.trigger("workspace.create")} />
-            </Show>
-            <Show when={binding()?.trust === "trusted"}>
-              <KeybindHint keybind={keybind.print("workspace_assume")} label="Assume" onClick={() => command.trigger("workspace.assume")} />
-            </Show>
-            <Show when={binding() && binding()?.trust !== "trusted"}>
-              <KeybindHint keybind={keybind.print("workspace_trust")} label="Trust" onClick={() => command.trigger("workspace.trust")} />
-            </Show>
-            <Show when={organizations().length && (dimensions().width >= 54 || !binding())}>
-              <KeybindHint keybind={keybind.print("workspace_map")} label="Map org" onClick={() => command.trigger("workspace.map")} />
-            </Show>
-          </Show>
-          <Show when={lookupError() && dimensions().width >= 60}>
-            <KeybindHint keybind={keybind.print("refresh")} label="Retry" onClick={() => command.trigger("workspace.refresh")} />
+            <Switch>
+              <Match when={binding()?.trust === "trusted"}>
+                <KeybindHint keybind={keybind.print("workspace_assume")} label="Assume" onClick={() => command.trigger("workspace.assume")} />
+              </Match>
+              <Match when={binding()}>
+                <KeybindHint keybind={keybind.print("workspace_trust")} label="Trust" onClick={() => command.trigger("workspace.trust")} />
+              </Match>
+              <Match when={organizations().length}>
+                <KeybindHint keybind={keybind.print("workspace_map")} label="Map org" onClick={() => command.trigger("workspace.map")} />
+              </Match>
+              <Match when={lookupError()}>
+                <KeybindHint keybind={keybind.print("refresh")} label="Retry" onClick={() => command.trigger("workspace.refresh")} />
+              </Match>
+              <Match when={!description()}>
+                <KeybindHint keybind={keybind.print("workspace_create")} label="Create" onClick={() => command.trigger("workspace.create")} />
+              </Match>
+            </Switch>
           </Show>
         </Footer>
       }
     >
-      <box paddingLeft={1} paddingRight={1} flexShrink={0}>
-        <Show when={description()} fallback={
-          <Show when={!busy() && !lookupError()}>
-            <text fg={theme.text}>No workspace binding found</text>
-            <text fg={theme.textMuted} wrapMode="word">Create a personal or shared binding for AWS profiles in this directory.</text>
-            <text fg={theme.textMuted} wrapMode="word">{folder}</text>
-          </Show>
-        }>
-          {(current) => (
-            <>
-              <text fg={theme.text} wrapMode="word">{current().kind === "personal" ? "Personal" : "Shared"} · {current().name}</text>
-              <text fg={theme.textMuted} wrapMode="word">{current().root}</text>
-              <text fg={binding()?.trust === "trusted" ? theme.success : theme.warning}>{trustStatus()}</text>
-            </>
-          )}
+      <Show when={items().length} fallback={
+        <Show when={!busy() && !error()}>
+          <box paddingLeft={1} paddingTop={1}>
+            <text fg={theme.textMuted}>{description() ? "No profiles in this workspace" : "No workspace binding found"}</text>
+          </box>
         </Show>
-        <Show when={lookupError()}>
-          <text fg={theme.error} wrapMode="word">{lookupError()}</text>
-        </Show>
-        <Show when={status()}>
-          <text fg={theme.textMuted}>{status()}</text>
-        </Show>
-        <Show when={actionError()}>
-          <text fg={theme.error} wrapMode="word">{actionError()}</text>
-        </Show>
-      </box>
-      <Show when={items().length}>
+      }>
         <FilterableList
-          title={`AWS profiles · ${keybind.print("select")} for details`}
           items={items()}
+          onMove={(item) => setSelectedAlias(item.id)}
+          onEmpty={() => setSelectedAlias(undefined)}
           onSelect={(item) => { if (!busy()) void showProfile(item.value) }}
-          filterPlaceholder="Search profiles, accounts, organizations or roles…"
+          filterPlaceholder="Search accounts, profiles or roles…"
           emptyMessage="No profiles match your search."
         />
+      </Show>
+      <Show when={status() || error()}>
+        <box paddingLeft={1} paddingRight={1} flexShrink={0}>
+          <Show when={status()}>
+            <text fg={theme.textMuted} wrapMode="none">{status()}</text>
+          </Show>
+          <Show when={error()}>
+            {(issue) => (
+              <text fg={theme.error} wrapMode="none">
+                {issue().length <= dimensions().width - 2 ? issue() : "Workspace error · see More"}
+              </text>
+            )}
+          </Show>
+        </box>
       </Show>
     </Layout>
   )
