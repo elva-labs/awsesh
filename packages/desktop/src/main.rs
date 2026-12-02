@@ -2307,6 +2307,7 @@ fn on_key(state: &mut Sesh, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    rune::fast_exit(window_state::finish);
     let saved = window_state::load();
     let size = saved
         .map(|state| (state.width.max(960.), state.height.max(620.)))
@@ -2430,7 +2431,6 @@ fn main() {
         });
     })
     .run();
-    window_state::finish();
 }
 
 #[cfg(test)]
