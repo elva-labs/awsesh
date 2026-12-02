@@ -2,6 +2,7 @@ name: Windows single-run sanity checks
 on:
   push:
     branches: [verification/windows-performance]
+    paths: [".github/workflows/windows-sanity.yml"]
 permissions:
   contents: read
 jobs:
