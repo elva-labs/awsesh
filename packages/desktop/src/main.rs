@@ -2142,7 +2142,6 @@ fn setup(state: &mut Sesh, waker: Waker) {
         }
     });
     state.request("getAppearance", json!({}));
-    state.request("wslStatus", json!({}));
     state.request("snapshot", json!({}));
 }
 
