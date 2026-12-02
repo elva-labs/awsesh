@@ -2430,6 +2430,7 @@ fn main() {
         });
     })
     .run();
+    window_state::finish();
 }
 
 #[cfg(test)]

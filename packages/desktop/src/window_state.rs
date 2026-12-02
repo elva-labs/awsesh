@@ -12,7 +12,42 @@ pub struct WindowState {
 }
 
 thread_local! {
-    static CURRENT: RefCell<Option<WindowState>> = const { RefCell::new(None) };
+    static WRITER: RefCell<PlacementWriter> = RefCell::default();
+}
+
+#[derive(Default)]
+struct PlacementWriter {
+    latest: Option<WindowState>,
+    saved: Option<WindowState>,
+    writing: Option<std::thread::JoinHandle<Option<WindowState>>>,
+}
+
+impl PlacementWriter {
+    fn collect(&mut self) {
+        if let Some(task) = self.writing.take()
+            && let Ok(Some(state)) = task.join()
+        {
+            self.saved = Some(state);
+        }
+    }
+
+    fn submit(&mut self) {
+        if self
+            .writing
+            .as_ref()
+            .is_some_and(|task| !task.is_finished())
+        {
+            return;
+        }
+        self.collect();
+        if let Some(state) = self.latest
+            && self.saved != Some(state)
+        {
+            self.writing = std::thread::Builder::new()
+                .spawn(move || persist(state))
+                .ok();
+        }
+    }
 }
 
 fn path() -> Option<PathBuf> {
@@ -29,10 +64,15 @@ fn path() -> Option<PathBuf> {
 
 pub fn load() -> Option<WindowState> {
     let state: WindowState = serde_json::from_str(&std::fs::read_to_string(path()?).ok()?).ok()?;
-    [state.x, state.y, state.width, state.height]
+    let state = [state.x, state.y, state.width, state.height]
         .iter()
         .all(|value| value.is_finite())
-        .then_some(state)
+        .then_some(state)?;
+    WRITER.with_borrow_mut(|writer| {
+        writer.latest = Some(state);
+        writer.saved = Some(state);
+    });
+    Some(state)
 }
 
 pub fn restore_visible(window: &rune::WindowHandle) {
@@ -60,8 +100,8 @@ pub fn save(window: &rune::WindowHandle) {
         return;
     }
     let next = if placement.maximized {
-        CURRENT.with(|current| {
-            current.borrow().or_else(load).map(|state| WindowState {
+        WRITER.with_borrow(|writer| {
+            writer.latest.map(|state| WindowState {
                 maximized: true,
                 ..state
             })
@@ -75,19 +115,36 @@ pub fn save(window: &rune::WindowHandle) {
             maximized: false,
         })
     };
-    let Some(state) = next else { return };
-    if CURRENT.with(|current| *current.borrow() == Some(state)) {
-        return;
-    }
-    let Some(file) = path() else { return };
+    WRITER.with_borrow_mut(|writer| {
+        writer.latest = next;
+        writer.submit();
+    });
+}
+
+pub fn finish() {
+    WRITER.with_borrow_mut(|writer| {
+        writer.collect();
+        if let Some(state) = writer.latest
+            && writer.saved != Some(state)
+        {
+            writer.saved = persist(state);
+        }
+    });
+}
+
+fn persist(state: WindowState) -> Option<WindowState> {
+    let file = path()?;
     if let Some(parent) = file.parent() {
-        let _ = std::fs::create_dir_all(parent);
+        std::fs::create_dir_all(parent).ok()?;
     }
-    let Ok(contents) = serde_json::to_string_pretty(&state) else {
-        return;
-    };
-    let temporary = file.with_extension("json.tmp");
-    if std::fs::write(&temporary, contents).is_ok() && std::fs::rename(temporary, file).is_ok() {
-        CURRENT.with(|current| *current.borrow_mut() = Some(state));
+    let contents = serde_json::to_string_pretty(&state).ok()?;
+    let temporary = file.with_extension(format!("json.{}.tmp", std::process::id()));
+    if std::fs::write(&temporary, contents)
+        .and_then(|_| std::fs::rename(&temporary, file))
+        .is_err()
+    {
+        let _ = std::fs::remove_file(temporary);
+        return None;
     }
+    Some(state)
 }
