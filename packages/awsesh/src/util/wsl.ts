@@ -1,7 +1,7 @@
 let cachedAwsDir: string | undefined | null = null // null = not resolved yet
 
 async function spawn(cmd: string[]): Promise<{ stdout: string; code: number }> {
-  const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "pipe" })
+  const proc = Bun.spawn(cmd, { stdout: "pipe", stderr: "ignore" })
   const stdout = await new Response(proc.stdout).text()
   const code = await proc.exited
   return { stdout, code }
@@ -17,9 +17,9 @@ export namespace WSL {
     if (!isWindows()) return false
     if (!Bun.which("wsl")) return false
     try {
-      const { stdout } = await spawn(["wsl", "--list", "--quiet"])
+      const { stdout, code } = await spawn(["wsl", "--list", "--quiet"])
       // wsl --list --quiet may output UTF-16LE with null bytes on some Windows versions
-      return stdout.replace(/\0/g, "").trim().length > 0
+      return code === 0 && stdout.replace(/\0/g, "").trim().length > 0
     } catch {
       return false
     }
