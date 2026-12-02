@@ -36,11 +36,9 @@ try {
   }
   $cli = 'packages\awsesh\dist\awsesh-windows-x64\bin\awsesh.exe --version'
   Compare-Commands ".\base\$cli" ".\version\$cli"
-  $bridge = 'bun packages\desktop\bridge\index.ts < requests.jsonl'
-  # Override the bridge's home only in the measured subprocesses, not Strobe's home.
-  $homeDirectory = New-Item -ItemType Directory -Path "$workspace\home"
-  $isolated = "set `"USERPROFILE=$homeDirectory`" && set `"HOME=$homeDirectory`" && set `"XDG_CONFIG_HOME=$workspace\config`" && set `"XDG_DATA_HOME=$workspace\data`""
-  Compare-Commands "cd base && $isolated && $bridge" "cd desktop && $isolated && $bridge"
+  New-Item -ItemType Directory -Path "$workspace\home" | Out-Null
+  Copy-Item "$PSScriptRoot/windows-snapshot.ts" .
+  Compare-Commands 'bun windows-snapshot.ts base' 'bun windows-snapshot.ts desktop'
 } finally {
   Pop-Location
 }
