@@ -1,0 +1,66 @@
+name: Windows single-run sanity checks
+on:
+  push:
+    branches: [verification/windows-performance]
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        pr: [148, 149, 150]
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Compare one run per variant
+        shell: pwsh
+        env:
+          PR: ${{ matrix.pr }}
+        run: |
+          git fetch origin "refs/pull/$env:PR/head:refs/remotes/origin/variant"
+          foreach ($variant in @("818037ff36d96dc541259ccb37facdc839c6c50b", "origin/variant")) {
+            git switch --detach $variant
+            if ($LASTEXITCODE) { exit 1 }
+            bun install --frozen-lockfile
+            if ($LASTEXITCODE) { exit 1 }
+            if ($env:PR -eq '148') {
+              bun run packages/awsesh/script/build.ts --single --skip-install
+              if ($LASTEXITCODE) { exit 1 }
+              $exe = 'packages/awsesh/dist/awsesh-windows-x64/bin/awsesh.exe'
+              $watch = [Diagnostics.Stopwatch]::StartNew()
+              $version = & ".\$exe" --version
+              $watch.Stop()
+              if ($LASTEXITCODE -or $version -ne (Get-Content package.json | ConvertFrom-Json).version) { throw "Unexpected version: $version" }
+              Write-Output "RESULT $variant version launch ms=$($watch.Elapsed.TotalMilliseconds)"
+              & ".\$exe" sessions --help | Out-Null
+              if ($LASTEXITCODE) { exit 1 }
+            } elseif ($env:PR -eq '149') {
+              $env:XDG_CONFIG_HOME = "$env:RUNNER_TEMP/config-$($variant.Split('/')[-1])"
+              $queue = [regex]::Match((Get-Content -Raw packages/desktop/src/main.rs), '(?s)fn setup\(.*?(?=\nfn poll\()').Value
+              $operations = [regex]::Matches($queue, 'state\.request\("(\w+)"') | ForEach-Object { $_.Groups[1].Value }
+              if ($operations[-1] -ne 'snapshot') { throw 'Unexpected startup queue' }
+              $requests = $operations | ForEach-Object { @{operation=$_} | ConvertTo-Json -Compress }
+              $watch = [Diagnostics.Stopwatch]::StartNew()
+              $responses = $requests | bun packages/desktop/bridge/index.ts
+              $watch.Stop()
+              if ($LASTEXITCODE -or $responses.Count -ne $operations.Count) { throw "Invalid responses: $responses" }
+              foreach ($line in $responses) { if (($line | ConvertFrom-Json).error) { throw $line } }
+              Write-Output "RESULT $variant WSL status requests=$(@($operations | Where-Object {$_ -eq 'wslStatus'}).Count) bridge replay ms=$($watch.Elapsed.TotalMilliseconds)"
+            } else {
+              bun -e @'
+          import { WSL } from "./packages/awsesh/src/util/wsl.ts";
+          const spawn = Bun.spawn.bind(Bun);
+          Bun.which = () => process.execPath;
+          Bun.spawn = (args, opts) => spawn([process.execPath, "-e", "console.log('distribution unavailable');process.exit(1)"], opts);
+          console.log("RESULT failed probe offered WSL:", await WSL.isAvailable());
+          '@
+              if ($LASTEXITCODE) { exit 1 }
+            }
+          }
