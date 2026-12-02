@@ -1,0 +1,26 @@
+name: Windows clipboard sanity check
+on:
+  push:
+    branches: [verification/windows-performance]
+    paths: ['benchmarks/windows-clipboard.ts', '.github/workflows/windows-clipboard.yml']
+permissions:
+  contents: read
+jobs:
+  compare:
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          fetch-depth: 0
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+      - name: Round-trip long Unicode text through the system clipboard
+        run: |
+          Copy-Item benchmarks/windows-clipboard.ts "$env:RUNNER_TEMP/clipboard.ts"
+          foreach ($variant in @("818037ff36d96dc541259ccb37facdc839c6c50b", "origin/fix/windows-clipboard-input")) {
+            git switch --detach $variant
+            if ($LASTEXITCODE) { exit 1 }
+            bun "$env:RUNNER_TEMP/clipboard.ts"
+            if ($LASTEXITCODE) { exit 1 }
+          }
