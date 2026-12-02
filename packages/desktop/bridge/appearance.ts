@@ -2,7 +2,7 @@ import path from "node:path"
 import { mkdir, rename, writeFile } from "node:fs/promises"
 import { bundledThemes, loadThemes, resolveTheme, type AppearanceMode } from "@awsesh/themes"
 
-function preferences(value: unknown): { theme: string; mode: AppearanceMode; translucency: number; sidebarVisible: boolean; sidebarWidth: number; compactAccounts: boolean; shortcuts: Record<string, string> } {
+function preferences(value: unknown) {
   if (typeof value !== "object" || value === null || !("theme" in value) || !("mode" in value)) {
     throw new Error("Appearance preferences must contain theme and mode")
   }
@@ -10,10 +10,13 @@ function preferences(value: unknown): { theme: string; mode: AppearanceMode; tra
   if (value.mode !== "system" && value.mode !== "light" && value.mode !== "dark") {
     throw new Error("Appearance must be system, light or dark")
   }
+  const mode: AppearanceMode = value.mode
   const legacy = "translucent" in value
   const translucency = "translucency" in value ? value.translucency : legacy && value.translucent === false ? 0 : 10
   const sidebarVisible = "sidebarVisible" in value ? value.sidebarVisible : true
   const sidebarWidth = "sidebarWidth" in value ? value.sidebarWidth : 216
+  const accessSetListWidth = "accessSetListWidth" in value ? value.accessSetListWidth : 286
+  const inspectorWidth = "inspectorWidth" in value ? value.inspectorWidth : null
   const compactAccounts = "compactAccounts" in value ? value.compactAccounts : false
   const shortcuts = "shortcuts" in value ? value.shortcuts : {}
   if (typeof shortcuts !== "object" || shortcuts === null || Array.isArray(shortcuts)) {
@@ -32,15 +35,23 @@ function preferences(value: unknown): { theme: string; mode: AppearanceMode; tra
   if (typeof sidebarWidth !== "number" || !Number.isFinite(sidebarWidth) || sidebarWidth < 192 || sidebarWidth > 400) {
     throw new Error("Sidebar width must be between 192 and 400")
   }
+  if (typeof accessSetListWidth !== "number" || !Number.isFinite(accessSetListWidth) || accessSetListWidth < 208 || accessSetListWidth > 380) {
+    throw new Error("Access set list width must be between 208 and 380")
+  }
+  if (inspectorWidth !== null && (typeof inspectorWidth !== "number" || !Number.isFinite(inspectorWidth) || inspectorWidth < 272 || inspectorWidth > 560)) {
+    throw new Error("Inspector width must be between 272 and 560")
+  }
   if (typeof translucency !== "number" || !Number.isFinite(translucency) || translucency < 0 || translucency > 100) {
     throw new Error("Translucency must be between 0 and 100")
   }
   return {
     theme: value.theme,
-    mode: value.mode,
+    mode,
     translucency: legacy && value.translucent === false ? 0 : translucency,
     sidebarVisible,
     sidebarWidth,
+    accessSetListWidth,
+    inspectorWidth,
     compactAccounts,
     shortcuts: bindings,
   }
@@ -75,6 +86,8 @@ export async function configureAppearance(configDir: string, dataDir: string, se
       translucency: "translucency" in selection ? selection.translucency : current.translucency,
       sidebarVisible: "sidebarVisible" in selection ? selection.sidebarVisible : current.sidebarVisible,
       sidebarWidth: "sidebarWidth" in selection ? selection.sidebarWidth : current.sidebarWidth,
+      accessSetListWidth: "accessSetListWidth" in selection ? selection.accessSetListWidth : current.accessSetListWidth,
+      inspectorWidth: "inspectorWidth" in selection ? selection.inspectorWidth : current.inspectorWidth,
       compactAccounts: "compactAccounts" in selection ? selection.compactAccounts : current.compactAccounts,
       shortcuts: "shortcuts" in selection ? selection.shortcuts : current.shortcuts,
     }

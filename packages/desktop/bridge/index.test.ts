@@ -116,6 +116,13 @@ test("foreground requests complete while AWS account revalidation is pending", a
     child.stdin.write(snapshot)
     expect(JSON.parse((await replies.next()).value ?? "null")).toMatchObject({ result: { accounts: [{ name: "Cached" }] } })
 
+    await awsesh.profileGroups.save("operations", [])
+    child.stdin.write(`${JSON.stringify({ operation: "desktopStartup" })}\n`)
+    const startup = JSON.parse((await replies.next()).value ?? "null").result
+    expect(startup.accountViews[session.name].accounts).toMatchObject([{ name: "Cached" }])
+    expect(startup.accountViews).not.toHaveProperty(uncached.name)
+    expect(startup.accessSets).toEqual([{ name: "operations", profiles: [] }])
+
     child.stdin.write(`${JSON.stringify({
       operation: "selectSession", args: { name: uncached.name, cachedOnly: true },
     })}\n`)

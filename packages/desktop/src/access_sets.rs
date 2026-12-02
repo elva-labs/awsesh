@@ -24,6 +24,7 @@ pub struct MemberEditor {
     pub role: ComboboxState,
     pub accounts: Vec<Account>,
     pub account_name: Option<String>,
+    generated_alias: Option<String>,
     pub accounts_load: ChoiceLoad,
     pub roles_load: ChoiceLoad,
 }
@@ -45,6 +46,19 @@ impl MemberEditor {
         self.accounts
             .iter()
             .find(|account| account.account_id == form.field("accountId"))
+    }
+
+    pub fn suggested_alias(&self, form: &Form) -> Option<String> {
+        let account_id = form.field("accountId").trim();
+        let role = form.field("roleName").trim();
+        if account_id.len() != 12
+            || !account_id.bytes().all(|byte| byte.is_ascii_digit())
+            || role.is_empty()
+        {
+            return None;
+        }
+        let account_name = self.account_name.as_deref().unwrap_or_default();
+        Some(suggested_profile_name(account_name, account_id, role))
     }
 
     fn load(&mut self, operation: &str) -> &mut ChoiceLoad {
@@ -116,9 +130,11 @@ pub fn submission(mut args: Value) -> Value {
     {
         args["name"] = name;
     }
+    let skip_first_profile = args.get("originalName").is_none() && args["accountId"] == "";
     if let Some(alias) = args
         .as_object_mut()
         .and_then(|args| args.remove("replaceAlias"))
+        && !skip_first_profile
     {
         let profile = json!({"alias": args["alias"], "sessionName": args["sessionName"], "accountId": args["accountId"], "roleName": args["roleName"]});
         if let Some(profiles) = args["profiles"].as_array_mut() {
@@ -137,6 +153,10 @@ fn original(set: &AccessSet) -> Value {
 }
 
 impl Form {
+    pub fn creating_access_set(&self) -> bool {
+        self.args.get("originalName").is_none() && self.args.get("replaceAlias").is_some()
+    }
+
     pub fn access_account_in_use(&self, account_id: &str) -> bool {
         let Some(replaced_alias) = self.args.get("replaceAlias") else {
             return false;
@@ -151,24 +171,6 @@ impl Form {
 }
 
 impl Sesh {
-    pub fn suggested_access_alias(&self, form: &Form) -> Option<String> {
-        let account_id = form.field("accountId").trim();
-        let role = form.field("roleName").trim();
-        if account_id.len() != 12
-            || !account_id.bytes().all(|byte| byte.is_ascii_digit())
-            || role.is_empty()
-        {
-            return None;
-        }
-        let account_name = self
-            .access_sets
-            .member
-            .account_name
-            .as_deref()
-            .unwrap_or_default();
-        Some(suggested_profile_name(account_name, account_id, role))
-    }
-
     pub fn assuming_access_set(&self) -> bool {
         self.active
             .iter()
@@ -176,12 +178,20 @@ impl Sesh {
             .any(|request| request.operation == "assumeAccessSet")
     }
 
+    pub fn can_assume_access_set(&self, name: &str) -> bool {
+        !self.assuming_access_set()
+            && self
+                .access_sets
+                .get(name)
+                .is_some_and(|set| !set.profiles.is_empty())
+    }
+
     pub fn edit_access_set(&mut self, name: &str, tx: &mut Tx) {
         let Some(set) = self.access_sets.get(name) else {
             return;
         };
         self.show_form(
-            "Rename access set",
+            "Edit access set",
             "Use lowercase letters, digits, hyphens or underscores.",
             vec![("accessSetName", set.name.clone())],
             "saveAccessSet",
@@ -230,12 +240,6 @@ impl Sesh {
             fields.push(("accessSetName", String::new()));
         }
         fields.extend([
-            (
-                "alias",
-                current
-                    .map(|profile| profile.alias.clone())
-                    .unwrap_or_default(),
-            ),
             ("sessionName", session),
             (
                 "accountId",
@@ -247,6 +251,12 @@ impl Sesh {
                 "roleName",
                 current
                     .map(|profile| profile.role_name.clone())
+                    .unwrap_or_default(),
+            ),
+            (
+                "alias",
+                current
+                    .map(|profile| profile.alias.clone())
                     .unwrap_or_default(),
             ),
         ]);
@@ -264,7 +274,7 @@ impl Sesh {
         let (title, description) = if creating {
             (
                 "Create access set",
-                "Name the set and add its first AWS profile.",
+                "Save the set by name, or add its first AWS profile now.",
             )
         } else if alias.is_some() {
             (
@@ -289,7 +299,7 @@ impl Sesh {
         let Some(set) = self.access_sets.selected() else {
             return;
         };
-        if set.profiles.len() <= 1 || !set.profiles.iter().any(|profile| profile.alias == alias) {
+        if !set.profiles.iter().any(|profile| profile.alias == alias) {
             return;
         }
         let mut args = original(set);
@@ -401,6 +411,7 @@ impl Sesh {
         if let Some(account) = selected {
             editor.account_name = Some(account.name.clone());
         }
+        self.update_access_profile_defaults();
         if loading_accounts {
             if request.args["refresh"] == false {
                 self.request_access_choices("accessSetAccounts", true);
@@ -426,7 +437,10 @@ impl Sesh {
             }
         }
         if field == "sessionName" {
-            self.access_sets.member = MemberEditor::default();
+            self.access_sets.member = MemberEditor {
+                generated_alias: self.access_sets.member.generated_alias.take(),
+                ..Default::default()
+            };
             self.load_access_accounts();
         } else if field == "accountId" {
             let editor = &mut self.access_sets.member;
@@ -438,6 +452,31 @@ impl Sesh {
             if !editor.accounts_load.loading() {
                 self.request_access_choices("accessSetRoles", true);
             }
+        }
+        self.update_access_profile_defaults();
+    }
+
+    fn update_access_profile_defaults(&mut self) {
+        let Some(form) = &mut self.form else { return };
+        let editor = &mut self.access_sets.member;
+        if form.field("roleName").is_empty()
+            && let Some(role) = editor
+                .selected_account(form)
+                .and_then(|account| account.roles.first())
+            && let Some((_, edit)) = form.fields.iter_mut().find(|(key, _)| key == "roleName")
+        {
+            *edit = TextEdit::new(role);
+        }
+        let suggested = editor.suggested_alias(form);
+        let Some((_, alias)) = form.fields.iter_mut().find(|(key, _)| key == "alias") else {
+            return;
+        };
+        if alias.text.is_empty() || editor.generated_alias.as_deref() == Some(alias.text.as_str()) {
+            let value = suggested.as_deref().unwrap_or_default();
+            if alias.text != value {
+                alias.replace_text(value);
+            }
+            editor.generated_alias = suggested;
         }
     }
 

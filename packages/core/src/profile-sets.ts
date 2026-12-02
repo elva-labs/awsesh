@@ -37,8 +37,8 @@ function readBinding(value: unknown): ProfileBinding {
   return { alias, sessionName, accountId, roleName }
 }
 
-export function readProfileBindings(value: unknown): ProfileBinding[] {
-  if (!Array.isArray(value) || !value.length) throw new Error("At least one profile is required")
+export function readProfileBindings(value: unknown, allowEmpty = false): ProfileBinding[] {
+  if (!Array.isArray(value) || (!allowEmpty && !value.length)) throw new Error("At least one profile is required")
   const profiles = Array.from(value, readBinding)
   const aliases = new Set<string>()
   for (const { alias } of profiles) {
