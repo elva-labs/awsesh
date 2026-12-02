@@ -377,7 +377,10 @@ impl Default for Sesh {
                 .into_iter()
                 .map(|definition| {
                     let shortcut = platform::normalize_shortcut(definition.default);
-                    (definition.id, ShortcutRecorderState::new(shortcut.parse().ok()))
+                    (
+                        definition.id,
+                        ShortcutRecorderState::new(shortcut.parse().ok()),
+                    )
                 })
                 .collect(),
             wsl_available: false,
@@ -584,7 +587,14 @@ impl Sesh {
         if !access_sets::is_choice_request(request.operation)
             && !matches!(
                 request.operation,
-                "snapshot" | "desktopStartup" | "selectSession" | "loadRoles" | "getAppearance" | "wslStatus" | "pollLogin" | "listAccessSets"
+                "snapshot"
+                    | "desktopStartup"
+                    | "selectSession"
+                    | "loadRoles"
+                    | "getAppearance"
+                    | "wslStatus"
+                    | "pollLogin"
+                    | "listAccessSets"
             )
         {
             self.error = false;
@@ -613,7 +623,8 @@ impl Sesh {
         let value = match response.result {
             Ok(value) => value,
             Err(error) => {
-                if request.args["navigation"] == true && self.session_navigation != Some(request.id) {
+                if request.args["navigation"] == true && self.session_navigation != Some(request.id)
+                {
                     self.start_request();
                     return;
                 }
@@ -653,7 +664,12 @@ impl Sesh {
         };
         if !matches!(
             request.operation,
-            "snapshot" | "desktopStartup" | "getAppearance" | "wslStatus" | "pollLogin" | "listAccessSets"
+            "snapshot"
+                | "desktopStartup"
+                | "getAppearance"
+                | "wslStatus"
+                | "pollLogin"
+                | "listAccessSets"
         ) {
             self.error = false;
             self.message.clear();
@@ -749,7 +765,8 @@ impl Sesh {
                             appearance.sidebar_width = self.appearance.sidebar_width;
                         }
                         if pending.contains_key("accessSetListWidth") {
-                            appearance.access_set_list_width = self.appearance.access_set_list_width;
+                            appearance.access_set_list_width =
+                                self.appearance.access_set_list_width;
                         }
                         if pending.contains_key("inspectorWidth") {
                             appearance.inspector_width = self.appearance.inspector_width;
@@ -933,7 +950,11 @@ impl Sesh {
             }
         };
         self.account_views.retain(|name, _| {
-            let previous = self.data.sessions.iter().find(|session| &session.name == name);
+            let previous = self
+                .data
+                .sessions
+                .iter()
+                .find(|session| &session.name == name);
             previous.is_some()
                 && previous == data.sessions.iter().find(|session| &session.name == name)
         });
@@ -1008,7 +1029,9 @@ impl Sesh {
         }
         if !self.initialized {
             self.initialized = true;
-            if self.screen == Screen::Accounts && let Some(name) = self.default_session() {
+            if self.screen == Screen::Accounts
+                && let Some(name) = self.default_session()
+            {
                 self.open_session(name, tx);
             }
             return;
@@ -1053,7 +1076,9 @@ impl Sesh {
             {
                 self.inspect_initial_account();
             }
-            if self.screen == Screen::Accounts && let Some(account) = &self.account {
+            if self.screen == Screen::Accounts
+                && let Some(account) = &self.account
+            {
                 let selected = self
                     .visible()
                     .iter()
@@ -1510,14 +1535,25 @@ impl Sesh {
         self.data
             .last_session
             .clone()
-            .filter(|name| self.data.sessions.iter().any(|session| session.name == *name))
-            .or_else(|| self.data.sessions.first().map(|session| session.name.clone()))
+            .filter(|name| {
+                self.data
+                    .sessions
+                    .iter()
+                    .any(|session| session.name == *name)
+            })
+            .or_else(|| {
+                self.data
+                    .sessions
+                    .first()
+                    .map(|session| session.name.clone())
+            })
     }
 
     fn cancel_navigation(&mut self) {
         self.session_navigation = None;
         self.access_set_navigation = false;
-        self.requests.retain(|request| request.args["navigation"] != true);
+        self.requests
+            .retain(|request| request.args["navigation"] != true);
     }
 
     fn inspect_initial_account(&mut self) {
@@ -1543,7 +1579,11 @@ impl Sesh {
             .map(|account| account.account_id)
             .or(self.previous_account_id.take());
         if let Some(previous) = self.data.session.replace(name)
-            && self.data.sessions.iter().any(|session| session.name == previous)
+            && self
+                .data
+                .sessions
+                .iter()
+                .any(|session| session.name == previous)
         {
             self.account_views.insert(
                 previous,
@@ -3298,7 +3338,10 @@ mod tests {
                 && element.label.as_deref() == Some("Copy Galleri")
         }));
         assert!(!runtime.elements().iter().any(|element| {
-            element.text.as_deref().is_some_and(|text| text.contains("Loading roles"))
+            element
+                .text
+                .as_deref()
+                .is_some_and(|text| text.contains("Loading roles"))
         }));
         assert_eq!(
             fields.map(|key| runtime.presented(key).expect(key).0),
@@ -3457,7 +3500,10 @@ mod tests {
             assert_eq!(runtime.state.role.as_deref(), Some("ReadOnlyAccess"));
             assert!(runtime.presented("copy-account-name").is_some());
         }
-        let requests: Vec<_> = requests.try_iter().map(|request| request.operation).collect();
+        let requests: Vec<_> = requests
+            .try_iter()
+            .map(|request| request.operation)
+            .collect();
         assert_eq!(requests, ["revalidateAccounts", "snapshot"]);
     }
 
@@ -3471,10 +3517,12 @@ mod tests {
         let sessions = json!(["First", "Second", "Uncached"].map(|name| json!({
             "name": name, "authenticated": true, "startUrl": "", "ssoRegion": "", "defaultRegion": ""
         })));
-        let account = |id, name| json!({
-            "accountId": id, "name": name, "roles": ["Admin"], "rolesLoaded": true,
-            "profiles": {}, "pinned": false,
-        });
+        let account = |id, name| {
+            json!({
+                "accountId": id, "name": name, "roles": ["Admin"], "rolesLoaded": true,
+                "profiles": {}, "pinned": false,
+            })
+        };
         runtime.update(|state, _| state.request("desktopStartup", json!({})));
         let startup = requests.try_recv().unwrap();
         runtime.update(|state, tx| state.receive(Response {
@@ -3496,10 +3544,13 @@ mod tests {
         let expect_toolbar = |runtime: &rune::Runtime<Sesh>, title, count| {
             let elements = runtime.elements();
             for value in [title, count] {
-                assert!(elements.iter().any(|element| {
-                    element.path.contains("organization-toolbar")
-                        && element.text.as_deref() == Some(value)
-                }), "Missing toolbar text: {value}");
+                assert!(
+                    elements.iter().any(|element| {
+                        element.path.contains("organization-toolbar")
+                            && element.text.as_deref() == Some(value)
+                    }),
+                    "Missing toolbar text: {value}"
+                );
             }
         };
         expect_toolbar(&runtime, "First", "1 account");
@@ -3507,7 +3558,10 @@ mod tests {
         runtime.update(|state, tx| state.dispatch(Command::Session("Second".into()), tx));
         runtime.frame(1. / 60.);
         expect_toolbar(&runtime, "Second", "2 accounts");
-        assert_eq!(runtime.state.account.as_ref().unwrap().name, "Second account");
+        assert_eq!(
+            runtime.state.account.as_ref().unwrap().name,
+            "Second account"
+        );
 
         runtime.update(|state, tx| state.dispatch(Command::Session("Uncached".into()), tx));
         runtime.frame(1. / 60.);
@@ -3515,14 +3569,17 @@ mod tests {
         let refresh = requests.try_recv().unwrap();
         assert_eq!(refresh.operation, "revalidateAccounts");
         runtime.update(|state, tx| {
-            state.receive(Response {
-                request: initial_request,
-                result: Ok(json!({
-                    "sessions": sessions, "session": "First",
-                    "accounts": [account("000000000001", "First account")],
-                    "collapsedGroups": [], "credentials": [],
-                })),
-            }, tx);
+            state.receive(
+                Response {
+                    request: initial_request,
+                    result: Ok(json!({
+                        "sessions": sessions, "session": "First",
+                        "accounts": [account("000000000001", "First account")],
+                        "collapsedGroups": [], "credentials": [],
+                    })),
+                },
+                tx,
+            );
             state.account_refresh_event(sdk::RefreshEvent::Complete(refresh.id, Ok(Value::Null)));
         });
         let second_request = requests.try_recv().unwrap();
@@ -3538,17 +3595,25 @@ mod tests {
         let switch = requests.try_recv().unwrap();
         runtime.frame(1. / 60.);
         expect_toolbar(&runtime, "Second", "2 accounts");
-        runtime.update(|state, tx| state.receive(Response {
-            request: switch,
-            result: Ok(json!({
-                "sessions": sessions, "session": "Uncached",
-                "accounts": [account("000000000004", "Fresh account")],
-                "collapsedGroups": [], "credentials": [],
-            })),
-        }, tx));
+        runtime.update(|state, tx| {
+            state.receive(
+                Response {
+                    request: switch,
+                    result: Ok(json!({
+                        "sessions": sessions, "session": "Uncached",
+                        "accounts": [account("000000000004", "Fresh account")],
+                        "collapsedGroups": [], "credentials": [],
+                    })),
+                },
+                tx,
+            )
+        });
         runtime.frame(1. / 60.);
         expect_toolbar(&runtime, "Uncached", "1 account");
-        assert_eq!(runtime.state.account.as_ref().unwrap().name, "Fresh account");
+        assert_eq!(
+            runtime.state.account.as_ref().unwrap().name,
+            "Fresh account"
+        );
     }
 
     #[test]
@@ -3563,12 +3628,18 @@ mod tests {
         assert!(state.screen == Screen::Accounts);
         let request = requests.try_recv().unwrap();
         assert_eq!(request.operation, "listAccessSets");
-        state.receive(Response {
-            request,
-            result: Ok(json!([{"name":"operations", "profiles":[]}])),
-        }, tx);
+        state.receive(
+            Response {
+                request,
+                result: Ok(json!([{"name":"operations", "profiles":[]}])),
+            },
+            tx,
+        );
         assert!(state.screen == Screen::AccessSets);
-        assert_eq!(state.access_sets.visible().next().unwrap().name, "operations");
+        assert_eq!(
+            state.access_sets.visible().next().unwrap().name,
+            "operations"
+        );
     }
 
     #[test]
@@ -3578,23 +3649,26 @@ mod tests {
         state.screen = Screen::AccessSets;
         state.access_sets.selected = Some("operations".into());
         state.appearance.sidebar_visible = false;
-        state.access_sets.sets = Some(serde_json::from_value(json!([{
-            "name": "operations",
-            "profiles": [{
-                "alias": "test-profile",
-                "sessionName": "Donedev",
-                "accountId": "123456789012",
-                "roleName": "ReadOnlyAccess",
-            }],
-        }, {
-            "name": "support",
-            "profiles": [{
-                "alias": "test-profile",
-                "sessionName": "Donedev",
-                "accountId": "123456789012",
-                "roleName": "ReadOnlyAccess",
-            }],
-        }])).unwrap());
+        state.access_sets.sets = Some(
+            serde_json::from_value(json!([{
+                "name": "operations",
+                "profiles": [{
+                    "alias": "test-profile",
+                    "sessionName": "Donedev",
+                    "accountId": "123456789012",
+                    "roleName": "ReadOnlyAccess",
+                }],
+            }, {
+                "name": "support",
+                "profiles": [{
+                    "alias": "test-profile",
+                    "sessionName": "Donedev",
+                    "accountId": "123456789012",
+                    "roleName": "ReadOnlyAccess",
+                }],
+            }]))
+            .unwrap(),
+        );
         let mut runtime =
             rune::Runtime::new(state, ui::view, (960., 620.), rune::Env::new(true, 1.));
         let mut chrome = rune::ChromeInsets::default();
@@ -3618,7 +3692,10 @@ mod tests {
         let request = runtime.state.requests.back().unwrap();
         assert_eq!(request.operation, "assumeAccessSet");
         assert_eq!(request.args["name"], "support");
-        assert_eq!(runtime.state.access_sets.selected.as_deref(), Some("operations"));
+        assert_eq!(
+            runtime.state.access_sets.selected.as_deref(),
+            Some("operations")
+        );
     }
 
     #[test]
@@ -3652,7 +3729,9 @@ mod tests {
         let mut state = Sesh::default();
         let tx = &mut Tx::default();
         state.dispatch(Command::NewAccessSet, tx);
-        state.form.as_mut().unwrap().fields[0].1.replace_text("operations");
+        state.form.as_mut().unwrap().fields[0]
+            .1
+            .replace_text("operations");
         state.dispatch(Command::Confirm, tx);
         let request = state.requests.pop_front().unwrap();
         assert_eq!(request.operation, "saveAccessSet");
@@ -3669,14 +3748,16 @@ mod tests {
         state.dispatch(Command::NewAccessSet, tx);
         let account = &state.data.accounts[0];
         let (account_id, name) = (account.account_id.clone(), account.name.clone());
-        let account_response = |roles: &[&str]| json!([{
-            "accountId": account_id,
-            "name": name,
-            "roles": roles,
-            "rolesLoaded": !roles.is_empty(),
-            "profiles": {},
-            "pinned": false,
-        }]);
+        let account_response = |roles: &[&str]| {
+            json!([{
+                "accountId": account_id,
+                "name": name,
+                "roles": roles,
+                "rolesLoaded": !roles.is_empty(),
+                "profiles": {},
+                "pinned": false,
+            }])
+        };
         let request = state.requests.pop_front().unwrap();
         state.receive_access_choices(Response {
             request,
@@ -3709,7 +3790,12 @@ mod tests {
     fn workspace_splitters_move_the_pane_and_keep_the_toolbar_aligned() {
         for (screen, handle, delta, toolbar_delta) in [
             (Screen::Settings, "sidebar-resize-handle", 32., 0.),
-            (Screen::AccessSets, "access-set-list-resize-handle", 32., 32.),
+            (
+                Screen::AccessSets,
+                "access-set-list-resize-handle",
+                32.,
+                32.,
+            ),
             (Screen::Accounts, "inspector-resize-handle", -32., -32.),
             (Screen::Credentials, "inspector-resize-handle", -32., -32.),
         ] {

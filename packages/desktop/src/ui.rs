@@ -844,7 +844,10 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
     )
     .child(icon(&TERMINAL, 17.).color(c.muted))
     .child(label("Credentials", c.text).grow(1.).min_w(0.))
-    .children(s.initialized.then(|| small(s.data.credentials.len().to_string(), c.muted)))
+    .children(
+        s.initialized
+            .then(|| small(s.data.credentials.len().to_string(), c.muted)),
+    )
     .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::Credentials, tx));
     let access_sets = sidebar_item(
         "access-sets-navigation",
@@ -1474,8 +1477,14 @@ fn workspace(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
 
 fn access_set_actions(name: &str) -> Vec<(String, Command)> {
     vec![
-        ("Edit access set…".into(), Command::EditAccessSet(name.into())),
-        ("Delete access set…".into(), Command::DeleteAccessSet(name.into())),
+        (
+            "Edit access set…".into(),
+            Command::EditAccessSet(name.into()),
+        ),
+        (
+            "Delete access set…".into(),
+            Command::DeleteAccessSet(name.into()),
+        ),
     ]
 }
 
@@ -1554,7 +1563,12 @@ fn access_set_workspace(
             .child(icon(&FOLDER, 16.).color(c.muted))
             .child(label(&name, c.text).grow(1.).min_w(0.))
             .child(small(count.to_string(), c.muted))
-            .child(assume_set_button(s, &format!("assume-row-{name}"), &name, c))
+            .child(assume_set_button(
+                s,
+                &format!("assume-row-{name}"),
+                &name,
+                c,
+            ))
             .on_press_tx(move |s: &mut Sesh, tx| {
                 s.dispatch(Command::SelectAccessSet(name.clone()), tx)
             })
@@ -1747,9 +1761,17 @@ fn access_set_details(s: &Sesh, cx: &Cx<Sesh>, k: &Kit, c: &crate::theme::Colors
             .label(format!("{account_name}, profile {}", profile.alias))
             .hover(c.text.alpha(0.035))
             .on_secondary_press(move |s: &mut Sesh, point, _| {
-                s.context_menu = Some(ContextMenu { point, items: items.clone() });
+                s.context_menu = Some(ContextMenu {
+                    point,
+                    items: items.clone(),
+                });
             })
-            .child(list_cell(&profile.role_name, SMALL, c.muted).w(58.).grow(1.).shrink())
+            .child(
+                list_cell(&profile.role_name, SMALL, c.muted)
+                    .w(58.)
+                    .grow(1.)
+                    .shrink(),
+            )
             .child(
                 list_cell(&profile.session_name, SMALL, c.muted)
                     .w(58.)
@@ -1758,41 +1780,36 @@ fn access_set_details(s: &Sesh, cx: &Cx<Sesh>, k: &Kit, c: &crate::theme::Colors
             .child(
                 row()
                     .gap(2.)
-                    .child(
-                        icon_button(
-                            &format!("edit-access-profile-{alias}"),
-                            &format!("Edit profile {alias}"),
-                            &EDIT,
-                            edit,
-                            c,
-                        ),
-                    )
-                    .child(
-                        icon_button(
-                            &format!("remove-access-profile-{alias}"),
-                            &format!("Remove profile {alias}"),
-                            &REMOVE,
-                            remove,
-                            c,
-                        ),
-                    ),
+                    .child(icon_button(
+                        &format!("edit-access-profile-{alias}"),
+                        &format!("Edit profile {alias}"),
+                        &EDIT,
+                        edit,
+                        c,
+                    ))
+                    .child(icon_button(
+                        &format!("remove-access-profile-{alias}"),
+                        &format!("Remove profile {alias}"),
+                        &REMOVE,
+                        remove,
+                        c,
+                    )),
             ),
         );
     }
-    let profiles = profiles
-        .children(no_matches.then(|| {
-            let (title, description) = if set.profiles.is_empty() {
-                ("No profiles yet", "Add a profile before assuming this set.")
-            } else {
-                ("No matching profiles", "Try a different search.")
-            };
-            col()
-                .gap(6.)
-                .padding(12.)
-                .role("status")
-                .child(label(title, c.text))
-                .child(text(description).font(SMALL).color(c.muted).wrap())
-        }));
+    let profiles = profiles.children(no_matches.then(|| {
+        let (title, description) = if set.profiles.is_empty() {
+            ("No profiles yet", "Add a profile before assuming this set.")
+        } else {
+            ("No matching profiles", "Try a different search.")
+        };
+        col()
+            .gap(6.)
+            .padding(12.)
+            .role("status")
+            .child(label(title, c.text))
+            .child(text(description).font(SMALL).color(c.muted).wrap())
+    }));
     pane.child(content.child(search).child(profiles))
 }
 
@@ -1947,7 +1964,9 @@ fn inspector(
     layers: &mut Vec<El>,
     c: &crate::theme::Colors,
 ) -> El {
-    let mut heading = trailing_toolbar_band("inspector-heading", cx).pl(14.).gap(4.);
+    let mut heading = trailing_toolbar_band("inspector-heading", cx)
+        .pl(14.)
+        .gap(4.);
     let mut panel = col().key("inspector").w_full().pt(12.).px(18.).gap(12.);
     let credential_count = if s.screen == Screen::Credentials {
         s.selected_credentials().len()
@@ -1972,8 +1991,12 @@ fn inspector(
     if credential_count > 1 {
         heading = heading
             .child(
-                list_cell(&format!("{credential_count} profiles selected"), LABEL, c.text)
-                    .grow(1.),
+                list_cell(
+                    &format!("{credential_count} profiles selected"),
+                    LABEL,
+                    c.text,
+                )
+                .grow(1.),
             )
             .child(clear_credential_selection());
         panel = panel.child(credential_clear_button(
@@ -2074,8 +2097,12 @@ fn inspector(
     {
         heading = heading
             .child(
-                list_cell(&format!("{} accounts selected", targets.len()), LABEL, c.text)
-                    .grow(1.),
+                list_cell(
+                    &format!("{} accounts selected", targets.len()),
+                    LABEL,
+                    c.text,
+                )
+                .grow(1.),
             )
             .child(icon_button(
                 "bulk-clear",
@@ -2123,12 +2150,15 @@ fn inspector(
         let role_label = if !authenticated {
             "Sign in to load roles"
         } else if !account.roles_loaded {
-            if loading_roles { "" } else { "Retry loading roles" }
+            if loading_roles {
+                ""
+            } else {
+                "Retry loading roles"
+            }
         } else {
             s.role.as_deref().unwrap_or("Select a role")
         };
-        let mut trigger =
-            dropdown_trigger(role_label, None, choose_role, false, k, c).w_full();
+        let mut trigger = dropdown_trigger(role_label, None, choose_role, false, k, c).w_full();
         if loading_roles {
             trigger = trigger.disabled(true);
         } else if choose_role {
@@ -2303,20 +2333,15 @@ fn inspector(
             c,
         ))
         .child(
-            col()
-                .w(width)
-                .h_full()
-                .min_h(0.)
-                .child(heading)
-                .child(
-                    col()
-                        .grow(1.)
-                        .min_h(0.)
-                        .scroll(ScrollSpec {
-                            stick_bottom: false,
-                        })
-                        .child(panel),
-                ),
+            col().w(width).h_full().min_h(0.).child(heading).child(
+                col()
+                    .grow(1.)
+                    .min_h(0.)
+                    .scroll(ScrollSpec {
+                        stick_bottom: false,
+                    })
+                    .child(panel),
+            ),
         )
 }
 
@@ -2778,7 +2803,11 @@ fn access_profile_picker(
                 }),
         )
         .on_choose(move |s: &mut Sesh, value, _| {
-            let value = if optional_account && value == "skip-profile" { "" } else { value };
+            let value = if optional_account && value == "skip-profile" {
+                ""
+            } else {
+                value
+            };
             s.select_access_choice(field, value);
         });
     let error = match field {
@@ -2828,15 +2857,13 @@ fn form(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -> Op
         .child(text(&form.description).font(BODY).color(c.muted).wrap());
     for (index, (name, edit)) in form.fields.iter().enumerate() {
         if creating_set && name == "sessionName" {
-            sheet = sheet
-                .child(divider(c.border))
-                .child(
-                    row()
-                        .center_y()
-                        .gap(8.)
-                        .child(label("Add first profile", c.text))
-                        .child(small("Optional", c.muted)),
-                );
+            sheet = sheet.child(divider(c.border)).child(
+                row()
+                    .center_y()
+                    .gap(8.)
+                    .child(label("Add first profile", c.text))
+                    .child(small("Optional", c.muted)),
+            );
         }
         let form_id = form.id;
         let title = match name.as_str() {
@@ -2868,7 +2895,10 @@ fn form(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -> Op
                 "accessSetName" => "e.g. production-support".into(),
                 _ => String::new(),
             })
-            .disabled(form.submission.is_some() || (name == "alias" && form.field("accountId").is_empty()))
+            .disabled(
+                form.submission.is_some()
+                    || (name == "alias" && form.field("accountId").is_empty()),
+            )
             .on_edit(move |s: &mut Sesh| {
                 if let Some(form) = &mut s.form
                     && form.id == form_id
@@ -3166,7 +3196,8 @@ fn context_menu(s: &Sesh, k: &Kit, layers: &mut Vec<El>) {
         .open(true)
         .on_close(|s: &mut Sesh| s.context_menu = None);
     for (title, command) in &context.items {
-        let disabled = matches!(command, Command::AssumeAccessSet(name) if !s.can_assume_access_set(name));
+        let disabled =
+            matches!(command, Command::AssumeAccessSet(name) if !s.can_assume_access_set(name));
         let command = command.clone();
         menu = menu.item(
             MenuItem::new(title)
@@ -3186,51 +3217,47 @@ fn pane_separator(
     command: fn(f32) -> Command,
     c: &crate::theme::Colors,
 ) -> El {
-    el().key(key)
-        .w(1.)
-        .h_full()
-        .fill(c.border)
-        .child(
-            el().key(format!("{key}-handle"))
-                .w(7.)
-                .pin(Some(-3.), Some(0.), None, Some(0.))
-                .raise()
-                .cursor(rune::Cursor::ResizeColumn)
-                .hover(c.accent.alpha(0.08))
-                .focusable(true)
-                .focus_ring(2., -2., c.accent)
-                .role("separator")
-                .label(title)
-                .on_drag(move |s: &mut Sesh, drag, tx| {
-                    if drag.phase == Phase::Down {
-                        drag.data = width;
-                        return;
-                    }
-                    let requested = if drag.cancelled() {
-                        drag.data
-                    } else {
-                        drag.data + direction * drag.dx
-                    };
-                    let requested = requested.clamp(minimum, maximum);
-                    if requested != width {
-                        tx.instant();
-                        s.dispatch(command(requested), tx);
-                    }
-                })
-                .on_key(move |s: &mut Sesh, event, tx| {
-                    let delta = match event.key {
-                        Key::Left => -8.,
-                        Key::Right => 8.,
-                        _ => return false,
-                    };
-                    let requested = (width + direction * delta).clamp(minimum, maximum);
-                    if requested != width {
-                        tx.instant();
-                        s.dispatch(command(requested), tx);
-                    }
-                    true
-                }),
-        )
+    el().key(key).w(1.).h_full().fill(c.border).child(
+        el().key(format!("{key}-handle"))
+            .w(7.)
+            .pin(Some(-3.), Some(0.), None, Some(0.))
+            .raise()
+            .cursor(rune::Cursor::ResizeColumn)
+            .hover(c.accent.alpha(0.08))
+            .focusable(true)
+            .focus_ring(2., -2., c.accent)
+            .role("separator")
+            .label(title)
+            .on_drag(move |s: &mut Sesh, drag, tx| {
+                if drag.phase == Phase::Down {
+                    drag.data = width;
+                    return;
+                }
+                let requested = if drag.cancelled() {
+                    drag.data
+                } else {
+                    drag.data + direction * drag.dx
+                };
+                let requested = requested.clamp(minimum, maximum);
+                if requested != width {
+                    tx.instant();
+                    s.dispatch(command(requested), tx);
+                }
+            })
+            .on_key(move |s: &mut Sesh, event, tx| {
+                let delta = match event.key {
+                    Key::Left => -8.,
+                    Key::Right => 8.,
+                    _ => return false,
+                };
+                let requested = (width + direction * delta).clamp(minimum, maximum);
+                if requested != width {
+                    tx.instant();
+                    s.dispatch(command(requested), tx);
+                }
+                true
+            }),
+    )
 }
 
 pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
