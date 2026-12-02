@@ -1,3 +1,4 @@
+param([switch] $Check)
 $ErrorActionPreference = 'Stop'
 $PSNativeCommandUseErrorActionPreference = $true
 $repo = git rev-parse --show-toplevel
@@ -27,12 +28,13 @@ try {
     } finally { Pop-Location }
   }
   $cli = 'packages\awsesh\dist\awsesh-windows-x64\bin\awsesh.exe --version'
-  bunx @hona/strobe@0.44.1 run --base ".\base\$cli" --head ".\version\$cli"
+  $options = if ($Check) { @('--check') } else { @() }
+  bunx @hona/strobe@0.44.1 run @options --base ".\base\$cli" --head ".\version\$cli"
   $bridge = 'bun packages\desktop\bridge\index.ts < requests.jsonl'
   # Override the bridge's home only in the measured subprocesses, not Strobe's home.
   $homeDirectory = New-Item -ItemType Directory -Path "$workspace\home"
   $isolated = "set `"USERPROFILE=$homeDirectory`" && set `"HOME=$homeDirectory`" && set `"XDG_CONFIG_HOME=$workspace\config`" && set `"XDG_DATA_HOME=$workspace\data`""
-  bunx @hona/strobe@0.44.1 run --base "cd base && $isolated && $bridge" --head "cd desktop && $isolated && $bridge"
+  bunx @hona/strobe@0.44.1 run @options --base "cd base && $isolated && $bridge" --head "cd desktop && $isolated && $bridge"
 } finally {
   Pop-Location
 }
