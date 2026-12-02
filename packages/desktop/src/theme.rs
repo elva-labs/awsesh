@@ -55,11 +55,18 @@ pub struct Appearance {
     pub translucency: f32,
     pub sidebar_visible: bool,
     pub sidebar_width: f32,
+    #[serde(default = "default_access_set_list_width")]
+    pub access_set_list_width: f32,
+    pub inspector_width: Option<f32>,
     #[serde(default)]
     pub shortcuts: std::collections::BTreeMap<String, String>,
     pub themes: Vec<String>,
     pub palettes: Option<Palettes>,
     pub warnings: Vec<String>,
+}
+
+fn default_access_set_list_width() -> f32 {
+    286.
 }
 
 impl Default for Appearance {
@@ -70,6 +77,8 @@ impl Default for Appearance {
             translucency: 10.,
             sidebar_visible: true,
             sidebar_width: 216.,
+            access_set_list_width: default_access_set_list_width(),
+            inspector_width: None,
             shortcuts: Default::default(),
             themes: vec!["system".into()],
             palettes: None,

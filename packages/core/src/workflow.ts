@@ -139,7 +139,7 @@ export function createWorkflow(awsesh: Awsesh) {
     }
   }
 
-  async function snapshot(name?: string) {
+  async function snapshot(name?: string, includeCachedSessions = false) {
     const [sessions, selected, credentials, selection, lastSelected, lastSession] = await Promise.all([
       awsesh.sessions.list().then((sessions) => Promise.all(sessions.map(async (value) => ({
         ...value,
@@ -151,41 +151,63 @@ export function createWorkflow(awsesh: Awsesh) {
       awsesh.lastSelected.get(),
       awsesh.lastSession.get(),
     ])
-    const preferences = selected && await Promise.all([
-      cachedAccounts(selected),
-      awsesh.preferredRoles.getAll(selected.name),
-      awsesh.preferredRegions.getAll(selected.name),
-      awsesh.lastProfiles.getAll(selected.name),
-      awsesh.accountLayout.get(selected.name),
-      awsesh.profileNames.getAll(selected.name),
-      awsesh.lastAccountPerSession.get(selected.name),
-    ])
-    const [cache, roles, regions, profiles, layout, profileNames, lastAccount] = preferences ?? []
     const previous = selection?.kind === "single" ? selection.credential : undefined
-    const pinned = new Set(layout?.pinned)
-    const credentialProfiles = new Map<string, string>()
-    for (const credential of credentials) {
-      if (credential.sessionName === selected?.name) credentialProfiles.set(credential.accountId, credential.profileName)
+
+    async function accountView(value?: SSOSession) {
+      const preferences = value && await Promise.all([
+        cachedAccounts(value),
+        awsesh.preferredRoles.getAll(value.name),
+        awsesh.preferredRegions.getAll(value.name),
+        awsesh.lastProfiles.getAll(value.name),
+        awsesh.accountLayout.get(value.name),
+        awsesh.profileNames.getAll(value.name),
+        awsesh.lastAccountPerSession.get(value.name),
+      ])
+      const [cache, roles, regions, profiles, layout, profileNames, lastAccount] = preferences ?? []
+      const pinned = new Set(layout?.pinned)
+      const credentialProfiles = new Map<string, string>()
+      for (const credential of credentials) {
+        if (credential.sessionName === value?.name) credentialProfiles.set(credential.accountId, credential.profileName)
+      }
+      return {
+        cached: cache !== undefined,
+        accounts: (cache?.accounts ?? []).map((account) => ({
+          ...account,
+          preferredRole: roles && account.roles.includes(roles[account.accountId]) ? roles[account.accountId] : undefined,
+          region: regions?.[account.accountId] ?? value?.defaultRegion,
+          profiles: profileNames && Object.hasOwn(profileNames, account.name) ? profileNames[account.name] : {},
+          lastProfile: profiles?.[account.accountId]
+            ?? (previous?.sessionName === value?.name && previous?.accountId === account.accountId ? previous.profileName : undefined)
+            ?? credentialProfiles.get(account.accountId),
+          pinned: pinned.has(account.accountId),
+          group: layout?.groups[account.accountId],
+        })),
+        collapsedGroups: layout?.collapsed ?? [],
+        lastAccount,
+      }
     }
+    const active = await accountView(selected)
+    const accountViews = includeCachedSessions ? Object.fromEntries(
+      (await Promise.allSettled(sessions.map(async (value) => {
+        const view = await accountView(value)
+        return { value, view }
+      }))).flatMap((result) => {
+        if (result.status !== "fulfilled") return []
+        const { value, view } = result.value
+        return view.cached || !value.authenticated ? [[value.name, view]] : []
+      })
+    ) : undefined
     return {
       sessions,
       session: selected?.name,
-      accounts: (cache?.accounts ?? []).map((value) => ({
-        ...value,
-        preferredRole: roles && value.roles.includes(roles[value.accountId]) ? roles[value.accountId] : undefined,
-        region: regions?.[value.accountId] ?? selected?.defaultRegion,
-        profiles: profileNames && Object.hasOwn(profileNames, value.name) ? profileNames[value.name] : {},
-        lastProfile: profiles?.[value.accountId]
-          ?? (previous?.sessionName === selected?.name && previous?.accountId === value.accountId ? previous.profileName : undefined)
-          ?? credentialProfiles.get(value.accountId),
-        pinned: pinned.has(value.accountId),
-        group: layout?.groups[value.accountId],
-      })),
-      collapsedGroups: layout?.collapsed ?? [],
+      accounts: active.accounts,
+      accountsCached: active.cached,
+      collapsedGroups: active.collapsedGroups,
       credentials,
       lastSelected,
-      lastAccount,
+      lastAccount: active.lastAccount,
       lastSession,
+      ...(accountViews && { accountViews }),
     }
   }
 
@@ -371,6 +393,7 @@ export function createWorkflow(awsesh: Awsesh) {
     async assumeAccessSet(name: string): Promise<ActiveCredential[]> {
       const group = await awsesh.profileGroups.get(name)
       if (!group) throw new Error(`Access set not found: ${name}`)
+      if (!group.profiles.length) throw new Error(`Add a profile before assuming access set ${name}`)
       validateUniqueProfileAccounts(group.profiles)
       const directory = await awsesh.checkAccessSetProfiles(group.profiles)
       const members = await Promise.all(group.profiles.map((profile) => forMember(profile, async () => {
