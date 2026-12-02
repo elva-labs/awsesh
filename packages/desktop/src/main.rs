@@ -2142,7 +2142,6 @@ fn setup(state: &mut Sesh, waker: Waker) {
         }
     });
     state.request("getAppearance", json!({}));
-    state.request("wslStatus", json!({}));
     state.request("snapshot", json!({}));
 }
 
@@ -2307,6 +2306,7 @@ fn on_key(state: &mut Sesh, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    rune::fast_exit(window_state::finish);
     let saved = window_state::load();
     let size = saved
         .map(|state| (state.width.max(960.), state.height.max(620.)))

@@ -48,9 +48,11 @@ export async function copyToClipboard(text: string): Promise<boolean> {
     }
 
     if (os === "win32") {
-      const escaped = text.replace(/"/g, '""')
-      await $`powershell -command "Set-Clipboard -Value \"${escaped}\""`.nothrow().quiet()
-      return true
+      const child = Bun.spawn([
+        "powershell.exe", "-NoProfile", "-NonInteractive", "-Command",
+        "[Console]::InputEncoding = [System.Text.UTF8Encoding]::new($false); Set-Clipboard -Value ([Console]::In.ReadToEnd()) -ErrorAction Stop",
+      ], { stdin: new Blob([text]), stdout: "ignore", stderr: "ignore" })
+      return await child.exited === 0
     }
 
     return false

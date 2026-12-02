@@ -212,6 +212,16 @@ jobs:
           path: packages/desktop/dist/awsesh-desktop-win32-x64.zip
           retention-days: 7
 
+      - name: Build Windows CLI for integration testing
+        run: bun run packages/awsesh/script/build.ts --single --skip-install
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: awsesh-cli-win32-x64
+          path: packages/awsesh/dist/awsesh-windows-x64/bin/awsesh.exe
+          if-no-files-found: error
+          retention-days: 7
+
   desktop-wsl:
     needs: desktop-windows
     if: ${{ !cancelled() && needs.desktop-windows.result == 'success' }}
