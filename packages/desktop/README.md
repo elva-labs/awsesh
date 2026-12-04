@@ -29,6 +29,29 @@ Alternatively, download `awsesh-desktop-win32-x64.zip` from the
 it, and run `Sesh\sesh.exe`. See
 [Windows package](#windows-package).
 
+### Updates
+
+Sesh checks GitHub Releases shortly after launch and every six hours. Settings
+shows the installed version with **Check for updates**; when a newer release
+exists, the sidebar and Settings offer **Update and restart**, which is also in
+the command palette. Stable builds follow the latest stable release; beta
+builds also see newer betas.
+
+The SDK helper downloads the platform archive, rejects it unless it matches the
+release's `SHA256SUMS`, and on macOS also requires a valid Developer ID
+signature from the same team that passes Gatekeeper. Sesh then quits, and a
+detached script waits for it to exit, swaps the new files in and starts Sesh
+again. If the swap fails, the previous files are restored and launched. macOS
+replaces the whole `Sesh.app`; Windows replaces the files inside the existing
+folder, so Scoop's version directory and `current` junction stay valid.
+
+This works the same for Homebrew, Scoop and portable installs. The cask declares
+`auto_updates`, so `brew upgrade` leaves a self-updated app alone. Scoop keeps
+listing the old version until `scoop update awsesh-desktop`, which just installs
+the same release again. If Sesh cannot write to its install location, it shows
+the package-manager command to run instead. Updates only install from packaged
+builds; `dev:desktop` can check but not install.
+
 ## Development
 
 Requires Rust 1.99.0 and Bun 1.4.4. From the repository root:
@@ -192,11 +215,15 @@ AWS authorization.
 - `src/select.rs`: searchable Rune component options.
 - `src/theme.rs`: resolved palette transport types and the Rune/rune-kit adapter.
 - `src/window_state.rs`: native window geometry persistence.
+- `src/update.rs`: update checks, install state and the restart once an update is
+  staged.
 - `src/sdk.rs`: helper discovery and the private JSON-lines transport.
 - `build.rs`: Windows icon, application manifest and VERSIONINFO resources.
 - `bridge/index.ts`: allowlisted JSON-lines transport over private process pipes.
 - `bridge/appearance.ts`: desktop appearance preferences and theme transport,
   independent of AWS workflows.
+- `bridge/update.ts`: release lookup, checksum-verified download, staging and the
+  detached swap script.
 - `script/`: host dispatcher, per-platform packaging, helper protocol
   verification, package validation and the Scoop manifest generator.
 - `@awsesh/themes`: shared definitions, validation and color resolution.
