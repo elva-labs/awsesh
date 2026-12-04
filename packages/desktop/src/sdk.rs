@@ -102,7 +102,7 @@ pub struct Sdk {
     replies: Receiver<Result<Value>>,
 }
 
-pub enum RefreshEvent {
+pub enum BackgroundEvent {
     Complete(u64, Result<Value>),
     Disconnected,
 }
@@ -110,7 +110,7 @@ pub enum RefreshEvent {
 fn read_replies(
     output: ChildStdout,
     replies: mpsc::Sender<Result<Value>>,
-    refresh: impl Fn(RefreshEvent),
+    background: impl Fn(BackgroundEvent),
 ) {
     for line in BufReader::new(output).lines() {
         let Ok(line) = line else { break };
@@ -126,12 +126,12 @@ fn read_replies(
                 .context("Missing SDK result")
         });
         if let Some(id) = id {
-            refresh(RefreshEvent::Complete(id, result));
+            background(BackgroundEvent::Complete(id, result));
         } else if replies.send(result).is_err() {
             break;
         }
     }
-    refresh(RefreshEvent::Disconnected);
+    background(BackgroundEvent::Disconnected);
 }
 
 fn bundled_helper(name: &str) -> Result<PathBuf> {
@@ -165,7 +165,7 @@ fn helper_command() -> Result<Command> {
 }
 
 impl Sdk {
-    pub fn start(refresh: impl Fn(RefreshEvent) + Send + 'static) -> Result<Self> {
+    pub fn start(background: impl Fn(BackgroundEvent) + Send + 'static) -> Result<Self> {
         let mut command = helper_command()?;
         #[cfg(target_os = "windows")]
         {
@@ -184,7 +184,7 @@ impl Sdk {
         let input = child.stdin.take().context("Missing SDK input")?;
         let output = child.stdout.take().context("Missing SDK output")?;
         let (sender, replies) = mpsc::channel();
-        std::thread::spawn(move || read_replies(output, sender, refresh));
+        std::thread::spawn(move || read_replies(output, sender, background));
         Ok(Self {
             child,
             input,
@@ -210,8 +210,9 @@ impl Sdk {
             .context("The SDK helper stopped unexpectedly. Restart Sesh.")?
     }
 
-    pub fn revalidate_accounts(&mut self, id: u64, args: Value) -> Result<()> {
-        self.send("revalidateAccounts", args, Some(id))
+    /// Sends a request the helper answers out of order, tagged with `id`.
+    pub fn background(&mut self, operation: &str, id: u64, args: Value) -> Result<()> {
+        self.send(operation, args, Some(id))
     }
 }
 
