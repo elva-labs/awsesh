@@ -116,6 +116,7 @@ async function updateHomebrewTap() {
         "    strategy :github_latest",
         "  end",
         "",
+        "  auto_updates true",
         "  depends_on arch: :arm64",
         "  depends_on macos: :ventura",
         "",
