@@ -1847,6 +1847,8 @@ impl Sesh {
                 self.show_screen(screen, tx);
                 if screen != Screen::Settings {
                     self.request("snapshot", json!({"name": name}));
+                } else if cfg!(windows) && !self.preview {
+                    self.request("wslStatus", json!({}));
                 }
             }
             Command::AccessSets => {
@@ -2369,7 +2371,6 @@ fn setup(state: &mut Sesh, waker: Waker) {
         }
     });
     state.request("getAppearance", json!({}));
-    state.request("wslStatus", json!({}));
     state.request("desktopStartup", json!({}));
 }
 
