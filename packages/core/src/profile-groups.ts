@@ -29,7 +29,7 @@ export function createProfileGroups(
       || fileName(value.name) !== file || !("profiles" in value)) {
       throw new Error(`Invalid access set file: ${file}`)
     }
-    return { name: value.name, profiles: readProfileBindings(value.profiles) }
+    return { name: value.name, profiles: readProfileBindings(value.profiles, true) }
   }
 
   async function get(name: string): Promise<ProfileGroup | undefined> {
@@ -58,11 +58,11 @@ export function createProfileGroups(
     /** Replace the entire definition in one write so concurrent readers see a complete group. */
     save: async (name: string, profiles: readonly ProfileBinding[]): Promise<void> => {
       const target = path.join(directory, fileName(name))
-      const bindings = readProfileBindings(profiles)
+      const bindings = readProfileBindings(profiles, true)
       return changeGroup(async () => {
         const previous = await get(name)
         validateUniqueProfileAccounts(bindings, previous?.profiles)
-        await resolve(bindings)
+        if (bindings.length) await resolve(bindings)
         await fs.mkdir(directory, { recursive: true })
         await writePrivateFileAtomically(target, `${JSON.stringify({ name, profiles: bindings }, null, 2)}\n`)
       })

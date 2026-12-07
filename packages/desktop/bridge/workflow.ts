@@ -95,6 +95,16 @@ export async function dispatchWorkflow(operation: string, args: Record<string, u
   const account = optional(args.accountId)
   const role = optional(args.role)
   switch (operation) {
+    case "desktopStartup": {
+      const [snapshot, sets] = await Promise.all([
+        workflow.snapshot(undefined, true),
+        awsesh.profileGroups.list().then(withAccountNames).then(
+          (accessSets) => ({ accessSets }),
+          (error: unknown) => ({ accessSetsError: error instanceof Error ? error.message : "Could not read access sets" }),
+        ),
+      ])
+      return { ...snapshot, ...sets }
+    }
     case "snapshot": return workflow.snapshot(name)
     case "listAccessSets": return withAccountNames(await awsesh.profileGroups.list())
     case "saveAccessSet": return updateAccessSet(string(name), args, false)

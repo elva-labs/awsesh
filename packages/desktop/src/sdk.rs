@@ -32,7 +32,7 @@ pub struct AccessSet {
     pub profiles: Vec<AccessProfile>,
 }
 
-#[derive(Clone, Default, Deserialize)]
+#[derive(Clone, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {
     pub name: String,
@@ -76,10 +76,24 @@ pub struct Snapshot {
     pub sessions: Vec<Session>,
     pub session: Option<String>,
     pub accounts: Vec<Account>,
+    pub accounts_cached: Option<bool>,
     pub collapsed_groups: Vec<String>,
     pub credentials: Vec<Credential>,
     pub last_account: Option<String>,
     pub last_session: Option<String>,
+    #[serde(default)]
+    pub account_views: std::collections::BTreeMap<String, AccountView>,
+    pub access_sets: Option<Vec<AccessSet>>,
+    pub access_sets_error: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AccountView {
+    pub cached: Option<bool>,
+    pub accounts: Vec<Account>,
+    pub collapsed_groups: Vec<String>,
+    pub last_account: Option<String>,
 }
 
 pub struct Sdk {
