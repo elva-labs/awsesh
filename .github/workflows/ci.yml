@@ -140,6 +140,7 @@ jobs:
       - name: Verify desktop bundle
         run: |
           app=packages/desktop/dist/Sesh.app
+          codesign --verify --deep --strict "$app"
           codesign --force --sign - --options runtime --timestamp=none "$app"
           codesign --verify --deep --strict "$app"
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" == "13.0" ]]
@@ -245,6 +246,7 @@ jobs:
         with:
           name: awsesh-desktop-win32-x64
           path: packages/desktop/dist/awsesh-desktop-win32-x64.zip
+          if-no-files-found: error
           retention-days: 7
 
   desktop-wsl:
