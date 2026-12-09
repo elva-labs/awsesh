@@ -1,0 +1,228 @@
+import { describe, expect, test, beforeEach, afterEach } from "bun:test";
+import { createHash } from "node:crypto";
+import { tmpdir } from "node:os";
+import path from "node:path";
+import fs from "node:fs/promises";
+
+const launcher = path.join(import.meta.dir, "../script/run-terminal.ts");
+const binary = process.env.AWSESH_CLI_BINARY;
+
+async function runCli(args: string[], env: Record<string, string>) {
+  const command = binary
+    ? [path.resolve(binary), ...args]
+    : [process.execPath, "run", launcher, ...args];
+  const result = Bun.spawn(command, {
+    env,
+    stdin: "ignore",
+    timeout: 10000,
+    stderr: "pipe",
+    stdout: "pipe",
+  });
+
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(result.stdout).text(),
+    new Response(result.stderr).text(),
+    result.exited,
+  ]);
+
+  return { stdout, stderr, exitCode };
+}
+
+describe("CLI", () => {
+  let homeDir: string;
+
+  beforeEach(async () => {
+    homeDir = await fs.mkdtemp(path.join(tmpdir(), "awsesh-cli-"));
+  });
+
+  afterEach(async () => {
+    await fs.rm(homeDir, { recursive: true, force: true });
+  });
+
+  const testEnv = (overrides: Record<string, string> = {}) => ({
+    PATH: process.env.PATH ?? "",
+    SystemRoot: process.env.SystemRoot ?? process.env.SYSTEMROOT ?? "",
+    HOME: homeDir,
+    USERPROFILE: homeDir,
+    XDG_CONFIG_HOME: path.join(homeDir, ".config"),
+    XDG_DATA_HOME: path.join(homeDir, ".local", "share"),
+    AWSESH_NO_BROWSER: "1",
+    AWS_ENDPOINT_URL: "http://127.0.0.1:1",
+    ...overrides,
+  });
+
+  describe("whoami", () => {
+    test("shows no credentials message when none set", async () => {
+      const { stdout, exitCode } = await runCli(["whoami"], testEnv());
+      expect(exitCode).toBe(0);
+      expect(stdout).toContain("No AWS credentials currently configured");
+    });
+  });
+
+  describe("sessions", () => {
+    test("shows no sessions message when none configured", async () => {
+      const { stdout, exitCode } = await runCli(["sessions"], testEnv());
+      expect(exitCode).toBe(0);
+      expect(stdout).toContain("No SSO sessions configured");
+    });
+
+    test("outputs empty list as JSON", async () => {
+      const { stdout, exitCode } = await runCli(["sessions", "--json"], testEnv());
+      expect(exitCode).toBe(0);
+      expect(JSON.parse(stdout)).toEqual([]);
+    });
+  });
+
+  describe("credentials", () => {
+    test("shows no credentials message when none active", async () => {
+      const { stdout, exitCode } = await runCli(["credentials"], testEnv());
+      expect(exitCode).toBe(0);
+      expect(stdout).toContain("No active credentials");
+    });
+
+    test("outputs empty list as JSON", async () => {
+      const { stdout, exitCode } = await runCli(["credentials", "--json"], testEnv());
+      expect(exitCode).toBe(0);
+      expect(JSON.parse(stdout)).toEqual([]);
+    });
+  });
+
+  describe("auth --list", () => {
+    test("shows no sessions message", async () => {
+      const { stdout, exitCode } = await runCli(["auth", "--list"], testEnv());
+      expect(exitCode).toBe(0);
+      expect(stdout).toContain("No SSO sessions configured");
+    });
+  });
+
+  describe("set (no sessions)", () => {
+    test("exits with error when no sessions configured", async () => {
+      const { stderr, exitCode } = await runCli(["set"], testEnv());
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain("No SSO sessions configured");
+    });
+  });
+
+  describe("root browser flag", () => {
+    test("exits with error when default profile is not active", async () => {
+      const { stderr, exitCode } = await runCli(["-b"], testEnv());
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain("No active credentials found for profile 'default'");
+    });
+
+    test("keeps root behavior when --eval is also set", async () => {
+      const { stderr, exitCode } = await runCli(["--eval", "-b"], testEnv());
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain("No active credentials found for profile 'default'");
+    });
+  });
+
+  describe("session command", () => {
+    test("requires the explicit session command", async () => {
+      const { stderr, exitCode } = await runCli(["missing-session"], testEnv());
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain("Unknown argument: missing-session");
+      expect(stderr).not.toContain("\x1b[?1049h");
+    });
+
+    test("selects a session with explicit arguments", async () => {
+      const { stderr, exitCode } = await runCli(["session", "missing-session", "account", "role"], testEnv());
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain("SSO session 'missing-session' not found");
+    });
+  });
+
+  describe("auth (no session)", () => {
+    test("exits with error when no session specified", async () => {
+      const { stderr, exitCode } = await runCli(["auth"], testEnv());
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain("No SSO session specified");
+    });
+
+    test("exits with error for nonexistent session", async () => {
+      const { stderr, exitCode } = await runCli(["auth", "nonexistent"], testEnv());
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain("not found");
+    });
+  });
+
+  describe("accounts (no sessions)", () => {
+    test("exits with error when no sessions configured", async () => {
+      const { stderr, exitCode } = await runCli(["accounts"], testEnv());
+      expect(exitCode).toBe(1);
+      expect(stderr).toContain("No SSO sessions configured");
+    });
+  });
+
+  describe("help", () => {
+    test("shows help with --help", async () => {
+      const { stdout, exitCode } = await runCli(["--help"], testEnv());
+      expect(exitCode).toBe(0);
+      expect(stdout).toContain("Commands");
+    });
+  });
+
+  test("quotes shell exports and formats the active account with the requested color policy", async () => {
+    const startUrl = "https://example.awsapps.com/start";
+    const expiresAt = new Date(Date.now() + 3600000);
+    const environment = testEnv({ TZ: "UTC" });
+    const tokenKey = createHash("sha256").update(startUrl).digest("hex").slice(0, 16);
+    await Bun.write(path.join(environment.XDG_CONFIG_HOME, "awsesh/sessions/example.json"), JSON.stringify({
+      name: "example",
+      startUrl,
+      ssoRegion: "us-east-1",
+      defaultRegion: "eu-north-1",
+    }));
+    await Bun.write(path.join(environment.XDG_DATA_HOME, `awsesh/storage/token/${tokenKey}.json`), JSON.stringify({
+      token: "fixture-token",
+      startUrl,
+      expiresAt,
+    }));
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        switch (new URL(request.url).pathname) {
+          case "/assignment/accounts":
+            return Response.json({ accountList: [{ accountId: "123456789012", accountName: "Example" }] });
+          case "/assignment/roles":
+            return Response.json({ roleList: [{ roleName: "Admin" }] });
+          case "/federation/credentials":
+            return Response.json({ roleCredentials: {
+              accessKeyId: "fixture-key",
+              secretAccessKey: "fixture-secret",
+              sessionToken: "fixture's-token",
+              expiration: expiresAt.getTime(),
+            } });
+          default:
+            return new Response("Unexpected fixture request", { status: 404 });
+        }
+      },
+    });
+    try {
+      const { stdout, stderr, exitCode } = await runCli(
+        ["--eval", "session", "example", "Example", "Admin"],
+        testEnv({ AWS_ENDPOINT_URL: server.url.href }),
+      );
+      expect(stderr).toBe("");
+      expect(exitCode).toBe(0);
+      expect(stdout).toContain("export AWS_SESSION_TOKEN='fixture'\"'\"'s-token'");
+      expect(stdout).toContain(`export AWS_SESSION_EXPIRATION='${expiresAt.toISOString()}'`);
+      expect(stdout).toContain("export AWS_REGION='eu-north-1'");
+      expect(stdout).not.toContain("\x1b[");
+
+      const colored = await runCli(["whoami"], testEnv({ FORCE_COLOR: "1" }));
+      expect(colored.exitCode).toBe(0);
+      expect(colored.stdout).toContain("\x1b[");
+      const plain = await runCli(["whoami"], testEnv({ FORCE_COLOR: "1", NO_COLOR: "1" }));
+      expect(plain.exitCode).toBe(0);
+      expect(plain.stdout).not.toContain("\x1b[");
+      for (const field of ["example", "Example", "123456789012", "Admin", "eu-north-1"]) {
+        expect(plain.stdout).toContain(field);
+      }
+      expect(plain.stdout).not.toContain("Profile");
+    } finally {
+      server.stop(true);
+    }
+  });
+});

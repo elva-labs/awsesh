@@ -177,3 +177,500 @@ impl DesktopService {
         self.workspace.close().await;
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use sha2::{Digest, Sha256};
+    use std::{fs, path::Path};
+
+    fn service(root: &Path, helper: &Path) -> DesktopService {
+        let paths = SnapshotPaths {
+            config_dir: root.join("config"),
+            data_dir: root.join("data"),
+        };
+        DesktopService {
+            workspace: Workspace::new(paths.config_dir.clone(), helper.to_owned()),
+            native: NativeService::new(paths.clone(), root.join(".aws")),
+            paths,
+        }
+    }
+
+    fn session(name: &str) -> Value {
+        json!({
+            "name": name,
+            "startUrl": "https://example.awsapps.com/start",
+            "ssoRegion": "eu-north-1",
+            "defaultRegion": "eu-north-1",
+            "creating": true,
+        })
+    }
+
+    fn write_cached_account(data_dir: &Path, session: &str) -> Result<()> {
+        let directory = data_dir.join("storage/accounts/by-name");
+        fs::create_dir_all(&directory)?;
+        fs::write(
+            directory.join(format!("{:x}.json", Sha256::digest(session))),
+            r#"{"accounts":[{"accountId":"123456789012","name":"Example","roles":["Admin"],"rolesLoaded":true}],"lastUpdated":0}"#,
+        )?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn native_workspace_saves_and_renames_sessions_without_moving_preferences() -> Result<()>
+    {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let desktop = service(root, &root.join("missing-helper"));
+        let empty = json!({});
+        assert_eq!(
+            desktop.request("snapshot", empty.clone()).await?["sessions"],
+            json!([])
+        );
+        desktop
+            .request("saveSession", session("Lantmännen"))
+            .await?;
+        desktop
+            .request("setAppearance", json!({"mode": "dark"}))
+            .await?;
+        let native = desktop
+            .request("setUseWslWorkspace", json!({"enabled": false}))
+            .await?;
+        assert_eq!(native["enabled"], false);
+        assert_eq!(native["snapshot"]["sessions"][0]["name"], "Lantmännen");
+        assert!(
+            desktop
+                .request("setUseWslWorkspace", json!({"enabled": "true"}))
+                .await
+                .is_err()
+        );
+
+        let mut renamed = session("Renamed / 東京");
+        renamed["creating"] = json!(false);
+        renamed["originalName"] = json!("Lantmännen");
+        desktop.request("saveSession", renamed).await?;
+        assert!(
+            desktop
+                .request("snapshot", json!({"name": "Lantmännen"}))
+                .await
+                .is_err()
+        );
+        desktop
+            .request("setAppearance", json!({"compactAccounts": true}))
+            .await?;
+        assert!(
+            desktop
+                .request("setAppearance", json!({"compactAccounts": "true"}))
+                .await
+                .is_err()
+        );
+
+        let reopened = service(root, &root.join("missing-helper"));
+        let appearance = reopened.request("getAppearance", empty.clone()).await?;
+        assert_eq!(appearance["mode"], "dark");
+        assert_eq!(appearance["compactAccounts"], true);
+        assert_eq!(
+            reopened.request("snapshot", empty).await?["sessions"][0]["name"],
+            "Renamed / 東京"
+        );
+        assert!(
+            !root
+                .join("data/storage/preference/desktop-appearance.json")
+                .exists()
+        );
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn startup_returns_cached_views_and_selects_an_uncached_session_without_sign_in()
+    -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let desktop = service(directory.path(), &directory.path().join("missing-helper"));
+        desktop.request("saveSession", session("Cached")).await?;
+        desktop.request("saveSession", session("Uncached")).await?;
+        let start_url = "https://example.awsapps.com/start";
+        let token_dir = desktop.paths.data_dir.join("storage/token");
+        fs::create_dir_all(&token_dir)?;
+        let digest = format!("{:x}", Sha256::digest(start_url));
+        fs::write(
+            token_dir.join(format!("{}.json", &digest[..16])),
+            serde_json::to_vec(&json!({
+                "startUrl": start_url, "token": "fixture-token", "expiresAt": "2099-01-01T00:00:00.000Z",
+            }))?,
+        )?;
+        write_cached_account(&desktop.paths.data_dir, "Cached")?;
+        desktop
+            .request(
+                "saveAccessSet",
+                json!({"name": "operations", "profiles": []}),
+            )
+            .await?;
+
+        let startup = desktop.request("desktopStartup", json!({})).await?;
+        assert_eq!(
+            startup["accountViews"]["Cached"]["accounts"][0]["name"],
+            "Example"
+        );
+        assert!(startup["accountViews"].get("Uncached").is_none());
+        assert_eq!(
+            startup["accessSets"],
+            json!([{"name": "operations", "profiles": []}])
+        );
+        let chosen = desktop
+            .request(
+                "selectSession",
+                json!({"name": "Uncached", "cachedOnly": true}),
+            )
+            .await?;
+        assert_eq!(chosen["session"], "Uncached");
+        assert_eq!(chosen["accounts"], json!([]));
+        Ok(())
+    }
+
+    #[test]
+    fn theme_catalog_and_appearance_settings_share_custom_definitions() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let config = directory.path().join("config");
+        let data = directory.path().join("data");
+        let previous = data.join("storage/preference");
+        fs::create_dir_all(&previous)?;
+        fs::write(
+            previous.join("desktop-appearance.json"),
+            r#"{"appearance":"dark"}"#,
+        )?;
+        assert_eq!(
+            sesh_appearance::configure(&config, &data, None)?["mode"],
+            "dark"
+        );
+        let themes = sesh_appearance::prepare_theme_directory(&config)?;
+        let example = themes.join("theme.json.example");
+        let content = fs::read_to_string(&example)? + "\n";
+        fs::write(&example, &content)?;
+        assert_eq!(sesh_appearance::prepare_theme_directory(&config)?, themes);
+        assert_eq!(fs::read_to_string(&example)?, content);
+
+        let terminal = r#"{"theme":"nord","theme_mode":"dark"}"#;
+        fs::write(config.join("config.json"), terminal)?;
+        let catalog = sesh_appearance::ThemeCatalog::load(&config)?;
+        let names = catalog.names()?;
+        assert!(names.len() >= 36);
+        for name in names.into_iter().filter(|name| *name != "system") {
+            let palettes = catalog
+                .palettes(name)?
+                .context("missing bundled palettes")?;
+            for mode in ["light", "dark"] {
+                assert!(
+                    palettes[mode]["background"]
+                        .as_str()
+                        .is_some_and(|color| color.starts_with('#'))
+                );
+                assert!(palettes[mode]["backgroundMenu"].is_string());
+            }
+        }
+
+        let mut custom: Value = serde_json::from_str(&content)?;
+        custom["defs"]["exampleAlias"] = json!("#123");
+        custom["theme"]["primary"] = json!({"dark": "exampleAlias", "light": "#fff"});
+        custom["theme"]["secondary"] = json!("primary");
+        custom["theme"]["text"] = json!(255);
+        custom["theme"]["background"] = json!("transparent");
+        custom["theme"]
+            .as_object_mut()
+            .context("missing theme")?
+            .remove("backgroundMenu");
+        fs::write(
+            themes.join("organization.json"),
+            serde_json::to_vec(&custom)?,
+        )?;
+        custom["theme"]["primary"] = json!("secondary");
+        fs::write(themes.join("invalid.json"), serde_json::to_vec(&custom)?)?;
+        let selected = sesh_appearance::configure(
+            &config,
+            &data,
+            Some(&json!({
+                "theme": "organization", "mode": "light", "sidebarWidth": 320, "compactAccounts": true,
+            })),
+        )?;
+        let dark = &selected["palettes"]["dark"];
+        assert_eq!(dark["primary"], "#112233");
+        assert_eq!(dark["secondary"], dark["primary"]);
+        assert_eq!(dark["text"], "#eeeeee");
+        assert_eq!(dark["background"], "#00000000");
+        assert_eq!(dark["backgroundMenu"], dark["backgroundElement"]);
+        assert_eq!(selected["palettes"]["light"]["primary"], "#ffffff");
+        assert_eq!(
+            selected["warnings"]
+                .as_array()
+                .context("missing warnings")?
+                .len(),
+            1
+        );
+        assert!(
+            sesh_appearance::configure(&config, &data, Some(&json!({"theme": "invalid"}))).is_err()
+        );
+        assert!(
+            sesh_appearance::configure(&config, &data, Some(&json!({"mode": "invalid"}))).is_err()
+        );
+        fs::remove_file(themes.join("organization.json"))?;
+        let fallback = sesh_appearance::configure(&config, &data, None)?;
+        assert_eq!(fallback["theme"], "system");
+        assert_eq!(fallback["mode"], "light");
+        assert_eq!(fallback["sidebarWidth"], 320);
+        assert_eq!(fallback["compactAccounts"], true);
+        assert_eq!(fs::read_to_string(config.join("config.json"))?, terminal);
+        let stored: Value = serde_json::from_slice(&fs::read(config.join("desktop.json"))?)?;
+        assert_eq!(stored["theme"], "organization");
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    async fn unavailable_workspace_does_not_change_selection_or_fall_back() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let helper = root.join("missing-helper");
+        let desktop = service(root, &helper);
+        fs::create_dir_all(&desktop.paths.config_dir)?;
+        fs::write(
+            desktop.paths.config_dir.join("config.json"),
+            r#"{"useWslCredentials":true}"#,
+        )?;
+        let selection = desktop.paths.config_dir.join("workspace.json");
+        assert!(!desktop.uses_wsl_workspace().await?);
+        let switch = desktop.request("setUseWslWorkspace", json!({"enabled": true}));
+        assert!(
+            switch
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("helper is missing")
+        );
+        assert!(!selection.exists());
+        fs::write(&selection, r#"{"useWslWorkspace":"true"}"#)?;
+        assert!(service(root, &helper).uses_wsl_workspace().await.is_err());
+        let enabled = r#"{"useWslWorkspace":true}"#;
+        fs::write(&selection, enabled)?;
+        let desktop = service(root, &helper);
+        assert!(desktop.uses_wsl_workspace().await?);
+        assert!(
+            desktop
+                .request("snapshot", json!({}))
+                .await
+                .unwrap_err()
+                .to_string()
+                .contains("helper is missing")
+        );
+        assert_eq!(fs::read_to_string(selection)?, enabled);
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires the packaged Linux helper and an Ubuntu WSL distribution"]
+    async fn packaged_wsl_workspace_switches_without_mutating_windows_state() -> Result<()> {
+        let packaged = Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/Sesh/awsesh-sdk-linux-x64");
+        let directory = tempfile::Builder::new()
+            .prefix("Sesh's 日本語 workspace-")
+            .tempdir()?;
+        let root = directory.path();
+        let wrapper = root.join("isolated-sdk");
+        fs::copy(packaged, root.join("real-sdk"))?;
+        fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+set -eu
+root="$(dirname "$0")/linux"
+export HOME="$root" XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data" XDG_CACHE_HOME="$root/cache"
+export AWS_ENDPOINT_URL=http://127.0.0.1:1
+exec "$(dirname "$0")/real-sdk"
+"#,
+        )?;
+        let desktop = service(root, &wrapper);
+        desktop.request("saveSession", session("native")).await?;
+        desktop
+            .request("setAppearance", json!({"mode": "dark"}))
+            .await?;
+        let windows_credentials = root.join(".aws/credentials");
+        let linux_credentials = root.join("linux/.aws/credentials");
+        for file in [&windows_credentials, &linux_credentials] {
+            fs::create_dir_all(file.parent().context("missing AWS directory")?)?;
+        }
+        fs::write(
+            &windows_credentials,
+            "[native]\naws_access_key_id = test-only\n",
+        )?;
+        fs::write(
+            &linux_credentials,
+            "[shared-admin]\naws_access_key_id = test-only\naws_secret_access_key = test-only\n",
+        )?;
+        let data = root.join("linux/data/awsesh");
+        write_cached_account(&data, "shared")?;
+        let storage = data.join("storage");
+        fs::create_dir_all(storage.join("preference"))?;
+        fs::write(
+            storage.join("preference/profile-names.json"),
+            r#"{"shared":{"Example":{"Admin":"shared-admin"}}}"#,
+        )?;
+        let active = root.join("linux/data/awsesh/storage/credentials");
+        fs::create_dir_all(&active)?;
+        fs::write(
+            active.join("active.json"),
+            serde_json::to_vec(&json!([{
+                "profileName": "shared-admin", "accountId": "123456789012", "accountName": "Example",
+                "roleName": "Admin", "sessionName": "shared", "expiration": "2099-01-01T00:00:00.000Z",
+                "isDefault": false,
+            }]))?,
+        )?;
+
+        assert!(desktop.workspace.is_available().await);
+        assert!(!desktop.uses_wsl_workspace().await?);
+        let enabled = desktop
+            .request("setUseWslWorkspace", json!({"enabled": true}))
+            .await?;
+        assert_eq!(enabled["snapshot"]["sessions"], json!([]));
+        assert_eq!(
+            enabled["snapshot"]["credentials"][0]["profileName"],
+            "shared-admin"
+        );
+        assert!(desktop.uses_wsl_workspace().await?);
+        desktop.request("saveSession", session("shared")).await?;
+        desktop
+            .request(
+                "selectSession",
+                json!({"name": "shared", "cachedOnly": true}),
+            )
+            .await?;
+        desktop
+            .request(
+                "setRegion",
+                json!({
+                    "name": "shared", "accountId": "123456789012", "region": "us-east-1",
+                }),
+            )
+            .await?;
+        let cleared = desktop
+            .request(
+                "clearCredential",
+                json!({
+                    "accountId": "123456789012", "role": "Admin", "profile": "shared-admin",
+                }),
+            )
+            .await?;
+        assert_eq!(cleared["credentials"], json!([]));
+        assert!(!fs::read_to_string(linux_credentials)?.contains("shared-admin"));
+        let appearance = desktop.request("getAppearance", json!({})).await?;
+        assert_eq!(appearance["mode"], "dark");
+        assert!(!root.join("linux/config/awsesh/desktop.json").exists());
+
+        let native = desktop
+            .request("setUseWslWorkspace", json!({"enabled": false}))
+            .await?;
+        assert!(!desktop.uses_wsl_workspace().await?);
+        assert_eq!(native["snapshot"]["sessions"][0]["name"], "native");
+        let reopened = desktop
+            .request("setUseWslWorkspace", json!({"enabled": true}))
+            .await?;
+        assert_eq!(reopened["snapshot"]["sessions"][0]["name"], "shared");
+        assert_eq!(reopened["snapshot"]["lastSession"], "shared");
+        desktop.close().await;
+        let other_client = service(root, &wrapper);
+        assert!(other_client.uses_wsl_workspace().await?);
+        let session = other_client
+            .request("snapshot", json!({"name": "shared"}))
+            .await?;
+        let account = &session["accounts"][0];
+        assert_eq!(account["region"], "us-east-1");
+        assert_eq!(account["roles"], json!([]));
+        assert_eq!(account["rolesLoaded"], false);
+        assert_eq!(account["profiles"]["Admin"], "shared-admin");
+        assert_eq!(
+            fs::read_to_string(windows_credentials)?,
+            "[native]\naws_access_key_id = test-only\n"
+        );
+        other_client.close().await;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires an Ubuntu WSL distribution"]
+    async fn packaged_wsl_workspace_recovers_without_replaying_mutations() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let root = directory.path();
+        let wrapper = root.join("isolated-sdk");
+        let attempts = root.join("attempts");
+        fs::write(
+            &wrapper,
+            r#"#!/bin/sh
+set -eu
+while IFS= read -r request; do
+  case "$request" in
+    *'"operation":"assumeRole"'*)
+      printf '%s\n' applied >> "$(dirname "$0")/attempts"
+      exit 1 ;;
+    *'"operation":"revalidateAccounts"'*)
+      pending=1 ;;
+    *'"operation":"bad"'*)
+      printf '%s\n' '{"error":"Rejected"}' ;;
+    *)
+      printf '{"result":{"sessions":[],"pid":%s}}\n' "$$"
+      if [ "${pending:-}" ]; then
+        printf '%s\n' '{"id":1,"error":"Refresh failed"}'
+        unset pending
+      fi ;;
+  esac
+done
+"#,
+        )?;
+        let desktop = service(root, &wrapper);
+        let enabled = desktop
+            .request("setUseWslWorkspace", json!({"enabled": true}))
+            .await?;
+        let initial = &enabled["snapshot"];
+        assert_eq!(
+            desktop
+                .request("bad", json!({}))
+                .await
+                .unwrap_err()
+                .to_string(),
+            "Rejected"
+        );
+        assert_eq!(&desktop.request("snapshot", json!({})).await?, initial);
+        tokio::time::timeout(std::time::Duration::from_secs(10), async {
+            let refresh = desktop.revalidate_accounts(1, json!({}), true);
+            let snapshot = desktop.request("snapshot", json!({}));
+            let (refresh, snapshot) = tokio::join!(biased; refresh, snapshot);
+            assert_eq!(&snapshot?, initial);
+            assert_eq!(refresh.unwrap_err().to_string(), "Refresh failed");
+            Ok::<_, anyhow::Error>(())
+        })
+        .await??;
+        assert!(desktop.request("assumeRole", json!({})).await.is_err());
+        assert_eq!(fs::read_to_string(&attempts)?, "applied\n");
+        let recovered = desktop.request("snapshot", json!({})).await?;
+        assert_eq!(recovered["sessions"], json!([]));
+        assert_ne!(recovered["pid"], initial["pid"]);
+        assert_eq!(fs::read_to_string(attempts)?, "applied\n");
+        assert!(service(root, &wrapper).uses_wsl_workspace().await?);
+        desktop.close().await;
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    #[tokio::test]
+    #[ignore = "requires an Ubuntu WSL distribution"]
+    async fn packaged_wsl_workspace_rejects_an_unresponsive_helper() -> Result<()> {
+        let directory = tempfile::tempdir()?;
+        let wrapper = directory.path().join("unresponsive-sdk");
+        fs::write(&wrapper, "#!/bin/sh\nwhile IFS= read -r line; do :; done\n")?;
+        let desktop = service(directory.path(), &wrapper);
+        let switch = desktop.request("setUseWslWorkspace", json!({"enabled": true}));
+        let error = tokio::time::timeout(std::time::Duration::from_secs(40), switch)
+            .await?
+            .unwrap_err();
+        assert!(format!("{error:#}").contains("did not respond"));
+        assert!(!desktop.uses_wsl_workspace().await?);
+        assert!(!desktop.paths.config_dir.join("workspace.json").exists());
+        Ok(())
+    }
+}

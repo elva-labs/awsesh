@@ -185,10 +185,17 @@ jobs:
             command=("$TERMINAL_EMULATOR" -cpu "$TERMINAL_CPU" "$binary")
           fi
           mkdir "$fixture/home"
+          runtime_fixture="$fixture"
+          packaged_binary="$binary"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            runtime_fixture=$(cygpath -am "$fixture")
+            packaged_binary=$(cygpath -am "$binary")
+          fi
           isolated=(
-            env -i PATH="$PATH" SYSTEMROOT="${SYSTEMROOT:-}" HOME="$fixture/home" USERPROFILE="$fixture/home"
-            XDG_CONFIG_HOME="$fixture/config" XDG_DATA_HOME="$fixture/data"
-            APPDATA="$fixture/config" LOCALAPPDATA="$fixture/data"
+            env -i PATH="$PATH" SYSTEMROOT="${SYSTEMROOT:-}" HOME="$runtime_fixture/home" USERPROFILE="$runtime_fixture/home"
+            XDG_CONFIG_HOME="$runtime_fixture/config" XDG_DATA_HOME="$runtime_fixture/data"
+            APPDATA="$runtime_fixture/config" LOCALAPPDATA="$runtime_fixture/data"
+            TMPDIR="$runtime_fixture" TMP="$runtime_fixture" TEMP="$runtime_fixture"
           )
           verify() {
             "${isolated[@]}" "${command[@]}" "$@"
@@ -197,29 +204,38 @@ jobs:
           [[ "$(verify --version | tr -d '\r')" == "$expected" ]]
           verify --help
           [[ "$(verify sessions --json | tr -d '\r')" == '[]' ]]
-          if [[ -n "$TERMINAL_EMULATOR" ]]; then
-            "${isolated[@]}" TERM=xterm-256color python3 - "${command[@]}" <<'PY'
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            "${isolated[@]}" TERM=xterm-256color AWS_ENDPOINT_URL=http://127.0.0.1:1 \
+              python3 - "$TERMINAL_EMULATOR" "${command[@]}" <<'PY'
           import errno
           import fcntl
+          import json
           import os
+          from pathlib import Path
           import pty
           import select
+          import signal
           import struct
           import subprocess
           import sys
           import termios
           import time
 
-          master, slave = pty.openpty()
-          fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
-          with subprocess.Popen([*sys.argv[1:], "tui"], stdin=slave, stdout=slave, stderr=slave) as terminal:
-              os.close(slave)
-              try:
+          emulator, *command = sys.argv[1:]
+          config = Path(os.environ["XDG_CONFIG_HOME"]) / "awsesh"
+
+          def picker(arguments, exercise, capture=False):
+              master, slave = pty.openpty()
+              def resize(rows, columns):
+                  fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+              resize(32, 120)
+              output = subprocess.PIPE if capture else slave
+              with subprocess.Popen([*command, *arguments], stdin=slave, stdout=output, stderr=slave) as terminal:
+                  os.close(slave)
                   screen = bytearray()
-                  expected = (b"AWS SSO Sessions", b"No SSO sessions configured")
-                  def drain_until(ready, timeout):
-                      deadline = time.monotonic() + timeout
-                      while not ready() and time.monotonic() < deadline and terminal.poll() is None:
+                  def drain_until(ready, seconds=15):
+                      deadline = time.monotonic() + seconds
+                      while not ready() and time.monotonic() < deadline:
                           if not select.select([master], [], [], 0.1)[0]:
                               continue
                           try:
@@ -232,24 +248,77 @@ jobs:
                               break
                           screen.extend(data)
 
-                  drain_until(lambda: all(text in screen for text in expected), 20)
-                  missing = [text.decode() for text in expected if text not in screen]
-                  if missing:
-                      raise SystemExit(f"Sessions screen did not render {missing}: {screen[-2000:]!r}")
-                  os.write(master, b"\x1b")
-                  drain_until(lambda: False, 5)
-                  if terminal.wait(timeout=1) != 0:
-                      raise SystemExit(f"The terminal picker did not exit cleanly after Escape: {screen[-2000:]!r}")
-              finally:
-                  if terminal.poll() is None:
-                      terminal.kill()
-                  os.close(master)
-          print("The Sessions screen rendered and exited cleanly on the emulated CPU")
+                  def expect_screen(*texts):
+                      encoded = [text.encode() for text in texts]
+                      drain_until(lambda: all(text in screen for text in encoded))
+                      missing = [text for text in texts if text.encode() not in screen]
+                      if missing:
+                          raise AssertionError(f"Picker did not render {missing}: {screen[-2000:]!r}")
+                      screen.clear()
+
+                  def send(keys):
+                      os.write(master, keys)
+
+                  def resize_picker(rows, columns):
+                      resize(rows, columns)
+                      terminal.send_signal(signal.SIGWINCH)
+
+                  try:
+                      exercise(expect_screen, send, resize_picker)
+                      drain_until(lambda: terminal.poll() is not None, 5)
+                      if terminal.wait(timeout=1) != 0:
+                          raise AssertionError(f"The picker failed to exit cleanly: {screen[-2000:]!r}")
+                      if capture and terminal.stdout.read() != b"":
+                          raise AssertionError("A cancelled eval picker must leave stdout empty")
+                  finally:
+                      if terminal.poll() is None:
+                          terminal.kill()
+                      os.close(master)
+
+          def empty_sessions(expect_screen, send, _resize):
+              expect_screen("AWS SSO Sessions", "No SSO sessions configured")
+              send(b"\x1b")
+
+          picker(["tui"], empty_sessions)
+          if not emulator:
+              picker(["--eval"], empty_sessions, capture=True)
+
+          config.mkdir(parents=True, exist_ok=True)
+          (config / "config.json").write_text(json.dumps({"keybinds": {"select": ["ctrl+g"]}}))
+          name = "Lantmännen / 東京"
+
+          def edit_sessions(expect_screen, send, resize):
+              expect_screen("AWS SSO Sessions", "No SSO sessions configured")
+              send(b"a")
+              expect_screen("Add SSO Session", "Session Name")
+              resize(21, 95)
+              expect_screen("Add SSO Session", "Organization")
+              send(name.encode() + b"\texample")
+              send(b"\r")
+              expect_screen("example.awsapps.com/start")
+              if list((config / "sessions").glob("**/*.json")):
+                  raise AssertionError("Enter saved the form despite the remapped binding")
+              send(b"\x07")
+              expect_screen("Sign in with L")
+              send(b"\x1b")
+              expect_screen("SSO Sessions", "1 sessions")
+              send(b"e")
+              expect_screen("Edit SSO Session")
+              send(b" renamed\x07")
+              expect_screen("SSO session updated.")
+              send(b"\x1b")
+
+          picker(["tui"], edit_sessions)
+          listing = subprocess.check_output([*command, "sessions", "--json"])
+          sessions = json.loads(listing)
+          if [session["name"] for session in sessions] != [name + " renamed"]:
+              raise AssertionError(f"Unicode session was not saved and renamed: {sessions!r}")
+          print("The packaged picker rendered, resized, and saved and renamed a Unicode session")
           PY
           fi
-          if [[ "$RUST_TARGET" == aarch64-apple-darwin ]]; then
-            "${isolated[@]}" AWSESH_CLI_BINARY="$binary" \
-              bun test packages/awsesh/src/cli/cmd/cli-integration.test.ts
+          if [[ -z "$TERMINAL_EMULATOR" ]]; then
+            "${isolated[@]}" AWSESH_CLI_BINARY="$packaged_binary" \
+              bun test ./packages/awsesh/test/cli-integration.test.ts
           fi
 
       - name: Upload terminal archive
