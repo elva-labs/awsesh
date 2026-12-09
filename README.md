@@ -448,14 +448,17 @@ git push -u origin "release/v$version"
 gh pr create --base main --fill
 ```
 
-Version-only PRs use a fast check when the exact `main` base passed full CI.
-Other changes still run the full suite.
+Version-only PRs use a fast check when the exact `main` base passed full CI,
+including the terminal and SDK matrices and the packaged Windows/WSL check.
+Otherwise the required `ci` check waits for the full suite.
 
 **2. Merge after review and CI, then tag the resulting commit**
 
-The merged commit is read from the version PR, including rebase merges.
-If the release needs a later reviewed `main` commit, use that exact commit only
-after its CI passes and confirm it still carries the prepared version.
+The merged commit is read from the version PR, including rebase merges. Wait
+for the **push to `main`** CI run for that exact SHA to succeed before tagging;
+the PR run is not a substitute. If the release needs a later reviewed `main`
+commit, use its successful push run and confirm it still carries the prepared
+version.
 
 ```sh
 git fetch origin main
@@ -469,6 +472,10 @@ git push origin "v$version"
 Pushing the tag builds the terminal archives, platform SDK prebuilds, and native
 desktop packages. Staging assembles the SDK from the verified prebuilds. Publishing
 uses the staged artifacts; it does not rebuild them.
+
+If staging started before the `main` CI run finished, wait for that run to
+succeed, then retry staging for the **same tag**. Do not move the tag or
+publish an incomplete draft.
 
 ```sh
 gh workflow run release.yml --ref "v$version" -f operation=publish -f tag="v$version"

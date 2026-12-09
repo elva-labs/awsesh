@@ -6,7 +6,7 @@ on:
   workflow_dispatch:
     inputs:
       operation:
-        description: "Stage from main, or publish from the candidate tag"
+        description: "Stage from main or the candidate tag; publish from the candidate tag"
         required: true
         type: choice
         options: [stage, publish]
@@ -29,8 +29,11 @@ env:
 
 jobs:
   release-source:
-    if: github.repository == 'elva-labs/awsesh' && (github.event_name == 'push' || (github.ref == 'refs/heads/main' && inputs.operation == 'stage'))
+    if: github.repository == 'elva-labs/awsesh' && (github.event_name != 'push' || !github.event.deleted)
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      actions: read
     outputs:
       commit: ${{ steps.source.outputs.commit }}
       frozen: ${{ steps.source.outputs.frozen }}
@@ -43,18 +46,69 @@ jobs:
 
       - name: Select approved tagged source
         id: source
+        shell: bash
+        env:
+          RELEASE_OPERATION: ${{ inputs.operation || 'stage' }}
         run: |
-          [[ "$AWSESH_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.(0|[1-9][0-9]*))?$ ]]
+          if [[ ! "$AWSESH_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.(0|[1-9][0-9]*))?$ ]]; then
+            echo "::error::Release tag must be vMAJOR.MINOR.PATCH or vMAJOR.MINOR.PATCH-beta.N."
+            exit 1
+          fi
+          tag_ref="refs/tags/$AWSESH_TAG"
+          case "$GITHUB_EVENT_NAME/$RELEASE_OPERATION/$GITHUB_REF" in
+            "push/stage/$tag_ref"|"workflow_dispatch/stage/$tag_ref"|"workflow_dispatch/publish/$tag_ref"|"workflow_dispatch/stage/refs/heads/main") ;;
+            *)
+              echo "::error::Stage from main or the candidate tag; publish only from the matching candidate tag."
+              exit 1
+              ;;
+          esac
+
           commit=$(git rev-parse --verify "refs/tags/$AWSESH_TAG^{commit}")
           git merge-base --is-ancestor "$commit" origin/main
-          if [[ "$GITHUB_EVENT_NAME" == push ]]; then
+          if [[ "$GITHUB_REF" == "$tag_ref" ]]; then
             [[ "$(git rev-parse "$GITHUB_SHA^{commit}")" == "$commit" ]]
           fi
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
-          if release=$(gh release view "$AWSESH_TAG" --json isDraft,assets) &&
-             jq -e '.isDraft == false or any(.assets[]; .name == "SHA256SUMS")' <<< "$release" >/dev/null; then
-            echo "frozen=true" >> "$GITHUB_OUTPUT"
+          if ! git show "$commit:package.json" | jq -e --arg version "${AWSESH_TAG#v}" '.version == $version' >/dev/null; then
+            echo "::error::The tag does not match the tagged root manifest version."
+            exit 1
           fi
+
+          runs=$(gh run list --repo "$GITHUB_REPOSITORY" --workflow ci.yml --branch main \
+            --event push --commit "$commit" --status success --limit 1 \
+            --json databaseId,headSha,headBranch,event,conclusion)
+          if ! run=$(jq -er --arg commit "$commit" '.[] | select(.headSha == $commit and .headBranch == "main" and .event == "push" and .conclusion == "success") | .databaseId' <<< "$runs"); then
+            echo "::error::No successful main push CI run for $commit. Retry after CI succeeds for this exact commit."
+            exit 1
+          fi
+          jobs=$(gh run view "$run" --repo "$GITHUB_REPOSITORY" --json jobs)
+          if ! jq -e 'any(.jobs[]; .name == "ci" and .conclusion == "success")' <<< "$jobs" >/dev/null; then
+            echo "::error::The ci gate did not succeed in main push run $run for $commit."
+            exit 1
+          fi
+          echo "Verified main push CI run: $run ($commit)"
+
+          frozen=false
+          if release=$(gh release view "$AWSESH_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets 2>&1); then
+            frozen=$(jq -er 'if (.isDraft | type) == "boolean" and (.assets | type) == "array" then
+              (.isDraft == false or any(.assets[]; .name == "SHA256SUMS")) | tostring
+              else error("invalid release state") end' <<< "$release")
+          elif [[ "$release" != "release not found" ]]; then
+            echo "::error::Could not determine whether this release is already staged."
+            echo "$release" >&2
+            exit 1
+          fi
+          if [[ "$RELEASE_OPERATION" == publish && "$frozen" != true ]]; then
+            echo "::error::The matching release candidate must be staged before publication."
+            exit 1
+          fi
+          if [[ "$frozen" != true && "$GITHUB_REF" == refs/heads/main ]] &&
+             ! git diff --quiet "$GITHUB_WORKFLOW_SHA" "$commit" -- .github/release-drafter.yml \
+               .github/workflows/{release,wsl-helper,sdk-prebuilds,terminal-build}.yml; then
+            echo "::error::The release workflow differs from the tagged source. Stage from the candidate tag."
+            exit 1
+          fi
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          echo "frozen=$frozen" >> "$GITHUB_OUTPUT"
 
   wsl-helper:
     needs: release-source
@@ -103,6 +157,7 @@ jobs:
         with:
           name: awsesh-desktop-win32-x64
           path: packages/desktop/dist/awsesh-desktop-win32-x64.zip
+          if-no-files-found: error
           retention-days: 1
           overwrite: true
 
@@ -192,6 +247,7 @@ jobs:
     needs: [release-source, desktop-windows, artifacts-macos]
     if: >-
       !cancelled() && needs.release-source.result == 'success' &&
+      (github.event_name == 'push' || inputs.operation == 'stage') &&
       (needs.release-source.outputs.frozen == 'true' ||
       (needs.desktop-windows.result == 'success' && needs.artifacts-macos.result == 'success'))
     runs-on: ubuntu-latest
@@ -241,7 +297,8 @@ jobs:
           RELEASE_NOTES: ${{ steps.notes.outputs.body }}
 
   publish:
-    if: github.repository == 'elva-labs/awsesh' && github.event_name == 'workflow_dispatch' && github.ref_type == 'tag' && github.ref_name == inputs.tag && inputs.operation == 'publish'
+    needs: release-source
+    if: github.event_name == 'workflow_dispatch' && inputs.operation == 'publish'
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -250,18 +307,9 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
-          ref: ${{ github.sha }}
+          ref: ${{ needs.release-source.outputs.commit }}
           fetch-depth: 0
           persist-credentials: false
-
-      - name: Select approved tagged source
-        run: |
-          [[ "$AWSESH_TAG" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-beta\.(0|[1-9][0-9]*))?$ ]]
-          [[ "$GITHUB_REF" == "refs/tags/$AWSESH_TAG" ]]
-          commit=$(git rev-parse --verify "refs/tags/$AWSESH_TAG^{commit}")
-          [[ "$GITHUB_SHA" == "$commit" ]]
-          git merge-base --is-ancestor "$commit" origin/main
-          git checkout --detach "$commit"
 
       - uses: oven-sh/setup-bun@v2
         with:
