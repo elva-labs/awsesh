@@ -137,6 +137,56 @@ fn favorite_group(account: &Account) -> Option<&str> {
         .filter(|group| account.pinned && !group.is_empty())
 }
 
+type AccountMatch<'a> = (Group<'a>, &'a Account, String, f64);
+
+fn rank_account_matches(matches: &mut Vec<AccountMatch<'_>>) {
+    // Fuzzysort keeps the best matches in a bounded min-heap, then drains it
+    // back-to-front. Equal scores retain the same heap insertion and ordering rules.
+    let limit = matches.len().min(SEARCH_RESULT_LIMIT);
+    for index in 1..limit {
+        sift_account_match_up(matches, index);
+    }
+    for index in limit..matches.len() {
+        if matches[index].3 > matches[0].3 {
+            matches.swap(0, index);
+            sift_account_match_down(&mut matches[..limit]);
+        }
+    }
+    matches.truncate(limit);
+    for end in (1..matches.len()).rev() {
+        matches.swap(0, end);
+        sift_account_match_down(&mut matches[..end]);
+    }
+}
+
+fn sift_account_match_down(matches: &mut [AccountMatch<'_>]) {
+    let mut index = 0;
+    let mut left = 1;
+    while left < matches.len() {
+        let right = left + 1;
+        let child = if right < matches.len() && matches[right].3 < matches[left].3 {
+            right
+        } else {
+            left
+        };
+        matches.swap(index, child);
+        index = child;
+        left = 2 * index + 1;
+    }
+    sift_account_match_up(matches, index);
+}
+
+fn sift_account_match_up(matches: &mut [AccountMatch<'_>], mut index: usize) {
+    while index > 0 {
+        let parent = (index - 1) / 2;
+        if matches[index].3 >= matches[parent].3 {
+            break;
+        }
+        matches.swap(index, parent);
+        index = parent;
+    }
+}
+
 fn rows(picker: &Picker, query: &str) -> Vec<chrome::Row> {
     let accounts = &picker.snapshot.accounts;
     let grouped = has_groups(accounts);
@@ -172,8 +222,7 @@ fn rows(picker: &Picker, query: &str) -> Vec<chrome::Row> {
     }
     entries.sort_by_cached_key(|(group, account, _, _)| (*group, account.name.to_lowercase()));
     if !query.is_empty() {
-        entries.sort_by(|first, second| second.3.total_cmp(&first.3));
-        entries.truncate(SEARCH_RESULT_LIMIT);
+        rank_account_matches(&mut entries);
     }
 
     // Keep each category together, at the position of its highest-ranked match.
