@@ -35,3 +35,17 @@ export function loadNativeFunction(name: string, operation: string): (...args: u
     throw new Error(`@awsesh/core could not load its native ${operation} addon for ${target}`, { cause })
   }
 }
+
+export async function nativeJson<T>(name: string, operation: string, ...args: unknown[]): Promise<T> {
+  const result = await loadNativeFunction(name, operation)(...args)
+  return parseNativeJson(result, operation)
+}
+
+export function parseNativeJson<T>(result: unknown, operation: string): T {
+  if (typeof result !== "string") throw new Error(`Invalid native ${operation} response`)
+  return JSON.parse(result)
+}
+
+export async function optional<T>(value: Promise<T | null>): Promise<T | undefined> {
+  return (await value) ?? undefined
+}

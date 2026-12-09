@@ -1,5 +1,6 @@
 import { describe, expect, test, beforeEach, afterEach, mock } from "bun:test";
 import path from "node:path";
+import os from "node:os";
 import fs from "node:fs/promises";
 import { createAwsesh } from "../src/index";
 import type { RoleCredentials } from "../src/types";
@@ -11,7 +12,7 @@ describe("createAwsesh", () => {
   let awsesh: ReturnType<typeof createAwsesh>;
 
   beforeEach(async () => {
-    const baseDir = path.join(import.meta.dir, ".tmp-awsesh-test-" + Date.now());
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "awsesh-sdk-test-"));
     tempConfigDir = path.join(baseDir, "config");
     tempDataDir = path.join(baseDir, "data");
     tempAwsDir = path.join(baseDir, "aws");
@@ -509,7 +510,8 @@ describe("createAwsesh", () => {
         profileName: "default", accountId: "123", accountName: "Dev", roleName: "Admin", sessionName: "session",
         setAt: new Date().toISOString(),
       };
-      const original = { ...legacy, expiration: sampleCreds.expiration.toISOString(), isDefault: true };
+      const { setAt: _, ...identity } = legacy;
+      const original = { ...identity, expiration: sampleCreds.expiration.toISOString(), isDefault: true };
       const member = { ...original, profileName: "shared", accountId: "456", isDefault: false };
       const activeFile = path.join(directory, "active.json");
       await fs.writeFile(path.join(directory, "last-set.json"), JSON.stringify(legacy));

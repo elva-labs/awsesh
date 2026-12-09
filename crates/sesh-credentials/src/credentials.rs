@@ -6,6 +6,7 @@ use crate::{Error, Result};
 use chrono::{DateTime, Utc};
 use indexmap::IndexMap;
 use regex::bytes::Regex;
+use serde::{Deserialize, Serialize};
 use std::{
     collections::{HashMap, HashSet},
     fs, io,
@@ -13,7 +14,8 @@ use std::{
     sync::LazyLock,
 };
 
-#[derive(Clone)]
+#[derive(Clone, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct RoleCredentials {
     pub access_key_id: String,
     pub secret_access_key: String,

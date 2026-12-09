@@ -1,15 +1,25 @@
 use sesh_profiles::{AccessError, ProfileSessionAccess, RoleCredentials, SsoSession, SsoToken};
+use sesh_sso::{AwsClient, Endpoints};
 use sesh_storage::Storage;
 
 /// Resolves scoped profiles from the application's session files, without opening
 /// or modifying the user's AWS credentials or configuration.
 pub struct ProfileAccess {
     storage: Storage,
+    endpoints: Option<Endpoints>,
 }
 
 impl ProfileAccess {
     pub fn new(storage: Storage) -> Self {
-        Self { storage }
+        Self {
+            storage,
+            endpoints: None,
+        }
+    }
+
+    pub fn with_sso_endpoints(mut self, endpoints: Endpoints) -> Self {
+        self.endpoints = Some(endpoints);
+        self
     }
 }
 
@@ -46,7 +56,11 @@ impl ProfileSessionAccess for ProfileAccess {
         account_id: &str,
         role_name: &str,
     ) -> Result<RoleCredentials, AccessError> {
-        let client = sesh_sso::AwsClient::new(&session.sso_region).map_err(other)?;
+        let client = match &self.endpoints {
+            Some(endpoints) => AwsClient::with_endpoint_overrides(&session.sso_region, endpoints),
+            None => AwsClient::new(&session.sso_region),
+        }
+        .map_err(other)?;
         let credentials = client
             .get_role_credentials(token, account_id, role_name)
             .await

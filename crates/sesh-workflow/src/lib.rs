@@ -22,7 +22,7 @@ use sesh_credentials::CredentialStore;
 pub use sesh_credentials::{ActiveCredential, RoleCredentials};
 pub use sesh_profiles::ProfileBinding;
 use sesh_profiles::ProfileGroups;
-use sesh_sso::AwsClient;
+use sesh_sso::{AwsClient, Endpoints};
 pub use sesh_storage::{Account, AccountCache, AccountLayout, Session};
 use sesh_storage::{Storage, TokenCache};
 use std::{
@@ -42,6 +42,7 @@ pub struct Workflow {
     groups: Arc<ProfileGroups>,
     access_set_changes: Arc<tokio::sync::Mutex<()>>,
     clients: Arc<Mutex<HashMap<String, AwsClient>>>,
+    endpoints: Option<Endpoints>,
     logins: Arc<Mutex<Logins>>,
     account_refreshes: Arc<Mutex<AccountRefreshes>>,
 }
@@ -63,10 +64,28 @@ impl Workflow {
             groups: Arc::new(ProfileGroups::new(paths.config_dir.join("profile-groups"))),
             access_set_changes: Arc::default(),
             clients: Arc::default(),
+            endpoints: None,
             paths,
             logins: Arc::default(),
             account_refreshes: Arc::default(),
         }
+    }
+
+    /// Use explicit SSO endpoint overrides instead of the process environment.
+    pub fn with_sso_endpoints(mut self, endpoints: Endpoints) -> Self {
+        self.endpoints = Some(endpoints);
+        self.clients = Arc::default();
+        self
+    }
+
+    /// Use a call-specific AWS directory policy while sharing login and refresh state.
+    pub fn with_credential_directory(
+        &self,
+        resolve: impl Fn() -> sesh_credentials::Result<PathBuf> + Send + Sync + 'static,
+    ) -> Self {
+        let mut workflow = self.clone();
+        workflow.credentials = CredentialStore::new(self.paths.data_dir.join("storage"), resolve);
+        workflow
     }
 
     pub fn snapshot(&self, name: Option<&str>, include_cached_sessions: bool) -> Result<Snapshot> {
@@ -183,7 +202,15 @@ impl Workflow {
             .unwrap_or_else(|error| error.into_inner());
         match clients.entry(session.sso_region.clone()) {
             Entry::Occupied(entry) => Ok(entry.get().clone()),
-            Entry::Vacant(entry) => Ok(entry.insert(AwsClient::new(&session.sso_region)?).clone()),
+            Entry::Vacant(entry) => {
+                let client = match &self.endpoints {
+                    Some(endpoints) => {
+                        AwsClient::with_endpoint_overrides(&session.sso_region, endpoints)?
+                    }
+                    None => AwsClient::new(&session.sso_region)?,
+                };
+                Ok(entry.insert(client).clone())
+            }
         }
     }
 }

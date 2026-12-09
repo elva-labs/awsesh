@@ -27,6 +27,8 @@ pub struct CredentialStore {
     resolve_aws_dir: Arc<dyn Fn() -> Result<PathBuf> + Send + Sync>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SetCredentialOptions {
     pub credentials: RoleCredentials,
     pub session_name: String,
@@ -37,14 +39,18 @@ pub struct SetCredentialOptions {
     pub region: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SetCredentialResult {
     pub profile_name: String,
     pub expiration: DateTime<Utc>,
     pub is_default: bool,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct AccessSetCredential {
+    #[serde(flatten)]
     pub binding: ProfileBinding,
     pub credentials: RoleCredentials,
     pub account_name: String,
@@ -91,6 +97,95 @@ impl CredentialStore {
 
     pub fn list_profiles(&self) -> Result<Vec<String>> {
         Credentials::list_profiles(&(self.resolve_aws_dir)()?)
+    }
+
+    /// Write untracked credentials, dropping any previous tracking for the profile.
+    pub fn write_profile(&self, profile: NamedProfile<'_>) -> Result<()> {
+        let (file, _lock) = self.lock_state()?;
+        let (mut state, original) = file.read(current_time())?;
+        let before = state.active.len();
+        state
+            .active
+            .retain(|entry| entry.credential.profile_name != profile.profile_name);
+        Credentials::write_profiles(&self.aws_directory(&file)?, &[profile], None, || {
+            if state.active.len() == before {
+                Ok(())
+            } else {
+                file.write(&state, original)
+            }
+        })
+    }
+
+    pub fn remove_profile(&self, name: &str) -> Result<()> {
+        let (file, _lock) = self.lock_state()?;
+        let state = file.read(current_time())?;
+        self.clear(
+            &file,
+            state,
+            |entry| entry.profile_name == name,
+            &HashSet::from([name.to_owned()]),
+            false,
+        )
+    }
+
+    /// Record a credential without writing the AWS file or changing the selection.
+    pub fn save_active_credential(&self, credential: ActiveCredential) -> Result<()> {
+        self.update_state(|state, now| {
+            state.active.retain_mut(|entry| {
+                let current = &mut entry.credential;
+                if current.profile_name == credential.profile_name
+                    || !current.is_active(now)
+                    || (current.account_id == credential.account_id
+                        && current.role_name == credential.role_name)
+                {
+                    return false;
+                }
+                if credential.is_default {
+                    current.is_default = false;
+                }
+                current.is_default || current.profile_name != "default"
+            });
+            state.active.push(TrackedCredential {
+                credential,
+                activation_id: None,
+            });
+            true
+        })
+    }
+
+    pub fn cleanup_active_credentials(&self) -> Result<()> {
+        self.update_state(|state, now| {
+            state.active.retain(|entry| entry.credential.is_active(now));
+            true
+        })
+    }
+
+    pub fn select_single(&self, credential: LastSetCredential) -> Result<()> {
+        self.update_state(|state, now| state.select_single(credential, now))
+    }
+
+    pub fn clear_single_selection(&self) -> Result<()> {
+        self.update_state(|state, _| {
+            if matches!(state.selection, Some(Selection::Single { .. })) {
+                state.selection = None;
+                true
+            } else {
+                false
+            }
+        })
+    }
+
+    fn update_state(
+        &self,
+        update: impl FnOnce(&mut CredentialState, DateTime<Utc>) -> bool,
+    ) -> Result<()> {
+        let (file, _lock) = self.lock_state()?;
+        let now = current_time();
+        let (mut state, original) = file.read(now)?;
+        if update(&mut state, now) {
+            file.write(&state, original)?;
+        }
+        Ok(())
     }
 
     /// Validate the caller's sign-in after taking the tracking lock. The

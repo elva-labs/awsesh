@@ -125,6 +125,21 @@ impl Storage {
         locked.write(&self.cache_path(name), cache)
     }
 
+    /// Commit an update calculated by an asynchronous caller from a previous read.
+    pub fn replace_account_cache(
+        &self,
+        name: &str,
+        previous: Option<&AccountCache>,
+        updated: AccountCache,
+    ) -> Result<AccountCache> {
+        self.update_account_cache(name, |current| {
+            if current.as_ref() != previous {
+                return Err(Error::AccountCacheChanged);
+            }
+            Ok(updated)
+        })
+    }
+
     /// Update the cache under the storage lock. The callback must not mutate storage.
     pub fn update_account_cache<E: From<Error>>(
         &self,

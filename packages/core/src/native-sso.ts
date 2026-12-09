@@ -1,5 +1,13 @@
 import { loadNativeFunction } from "./native-addon.js"
 
+export function ssoEndpoints(): { oidc?: string; portal?: string } {
+  if (process.env.AWS_IGNORE_CONFIGURED_ENDPOINT_URLS?.toLowerCase() === "true") return {}
+  return {
+    oidc: process.env.AWS_ENDPOINT_URL_SSO_OIDC || process.env.AWS_ENDPOINT_URL || undefined,
+    portal: process.env.AWS_ENDPOINT_URL_SSO || process.env.AWS_ENDPOINT_URL || undefined,
+  }
+}
+
 export async function callNativeSso(
   region: string, operation: string, args: unknown[], signal?: AbortSignal,
 ): Promise<unknown> {
@@ -14,10 +22,8 @@ export async function callNativeSso(
   const cancel = request.cancel.bind(request)
   signal?.addEventListener("abort", cancel, { once: true })
   try {
-    const service = operation === "startSSOLogin" || operation === "pollForToken" ? "SSO_OIDC" : "SSO"
-    const endpoint = process.env.AWS_IGNORE_CONFIGURED_ENDPOINT_URLS?.toLowerCase() === "true"
-      ? undefined
-      : process.env[`AWS_ENDPOINT_URL_${service}`] || process.env.AWS_ENDPOINT_URL
+    const endpoints = ssoEndpoints()
+    const endpoint = operation === "startSSOLogin" || operation === "pollForToken" ? endpoints.oidc : endpoints.portal
     const json: unknown = await request.run(region, operation, JSON.stringify(args), endpoint)
     if (signal?.aborted) throw abortError()
     return decode(json, operation, args)

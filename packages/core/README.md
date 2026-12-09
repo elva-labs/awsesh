@@ -1,6 +1,7 @@
 # @awsesh/core
 
 AWS SSO session management SDK for Node.js 20+ and Bun.
+The package uses a Node-API addon to call the shared Rust SDK.
 
 ## Installation
 
@@ -70,14 +71,13 @@ directories provided through `createAwsesh()`.
 
 The native addon is loaded on the first call. A package with a matching prebuild
 runs on Node.js 20+ or Bun without the `awsesh` executable, Cargo, a compiler, or
-an install script. If the addon is missing or cannot load, `readNativeSnapshot()`
-rejects; the other SDK APIs remain available.
+an install script. Native operations require a prebuild for the current platform.
 
 ### `createWorkflow(awsesh)`
 
 Presentation-independent operations for interactive clients, including the native
-macOS app. Workflow results contain display metadata, never AWS credentials or
-access tokens. All methods are asynchronous.
+macOS app. Pass the object returned by `createAwsesh`. Workflow results contain
+display metadata, never AWS credentials or access tokens. All methods are asynchronous.
 
 ```typescript
 import { createAwsesh, createWorkflow } from "@awsesh/core"
@@ -95,8 +95,8 @@ Available operations: `snapshot`, `selectSession` (optional force refresh),
 `saveSession` (optional create-only flag), `removeSession`, `startLogin`,
 `pollLogin`, `cancelLogin`, `loadRoles`, `preferRole`, `setRegion`, `setProfile`,
 `pinAccount`, `setAccountGroup`, `renameAccountGroup`, `removeAccountGroup`,
-`collapseAccountGroup`, `assumeRole`, `consoleUrl`, `clearCredential`, `signOut`,
-and `setAppearance`.
+`collapseAccountGroup`, `assumeRole`, `renewCredential`, `assumeAccessSet`,
+`consoleUrl`, `clearCredential`, `clearAllCredentials`, and `signOut`.
 
 The five account layout operations are also available under `workflow.layout`.
 They return the persisted `AccountLayout` without rebuilding a snapshot. The
@@ -105,8 +105,7 @@ returns the persisted layout, while `accountLayout.update` still returns `Promis
 
 Snapshots include sessions and their authentication status, cached accounts with
 role/region/profile preferences and their pin and group, the session's collapsed
-groups, active credential metadata, last selection/session,
-and the desktop appearance preference (`system`, `light`, or `dark`).
+groups, active credential metadata, and the last selection and session.
 `signOut` removes local tokens and tracked credential profiles, not browser sessions.
 
 ### `createAwsesh(options)`
@@ -619,9 +618,10 @@ await storage.write("key", { data: "value" })
 const data = await storage.read("key")
 ```
 
-With a matching prebuild, `AWSClient` can use the native SSO transport for
-standard requests. The AWS SDK still handles custom endpoint providers,
-nondefault transport settings, and requests with an abort signal.
+`AWSClient` supports endpoint overrides through `AWS_ENDPOINT_URL_SSO`,
+`AWS_ENDPOINT_URL_SSO_OIDC`, or `AWS_ENDPOINT_URL`. Set
+`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` to disable those overrides.
+`listAccountRoles` accepts an `AbortSignal`.
 
 ---
 
@@ -666,5 +666,4 @@ cd dist
 npm pack --ignore-scripts
 ```
 
-The archive contains the supplied prebuilds. A plain `bun run build` produces the
-TypeScript SDK package without native binaries.
+The archive must contain the supplied prebuilds for its supported platforms.

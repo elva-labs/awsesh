@@ -1,17 +1,21 @@
-import { describe, expect, test, beforeEach, afterEach, spyOn } from "bun:test";
+import { describe, expect, test, beforeEach, afterEach } from "bun:test";
 import path from "node:path";
+import os from "node:os";
 import fs from "node:fs/promises";
-import { createAwsesh, createWorkflow } from "@awsesh/core";
-import type { SSOSession, RoleCredentials } from "@awsesh/core";
+import { Credentials, createAwsesh, createWorkflow } from "@awsesh/core";
+import type { SSOSession, RoleCredentials, ActiveCredential } from "@awsesh/core";
 
 describe("Full Workflow", () => {
   let tempConfigDir: string;
   let tempDataDir: string;
   let tempAwsDir: string;
   let awsesh: ReturnType<typeof createAwsesh>;
+  let server: ReturnType<typeof Bun.serve>;
+  let previousPortal: string | undefined;
+  let previousOidc: string | undefined;
 
   beforeEach(async () => {
-    const baseDir = path.join(import.meta.dir, ".tmp-workflow-" + Date.now());
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "awsesh-workflow-test-"));
     tempConfigDir = path.join(baseDir, "config");
     tempDataDir = path.join(baseDir, "data");
     tempAwsDir = path.join(baseDir, "aws");
@@ -24,11 +28,77 @@ describe("Full Workflow", () => {
       dataDir: tempDataDir,
       awsDir: tempAwsDir,
     });
+    const original = { ...awsesh.sso };
+    server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      try {
+        const url = new URL(request.url);
+        const token = request.headers.get("x-amz-sso_bearer_token") ?? "";
+        const sessions = await awsesh.sessions.list();
+        const session = sessions.find((session) => session.name === token) ?? sessions[0] ?? sampleSession;
+        const accountId = url.searchParams.get("account_id") ?? "";
+        const roleName = url.searchParams.get("role_name") ?? "";
+        switch (url.pathname) {
+          case "/assignment/accounts": {
+            if (awsesh.sso.listAccounts === original.listAccounts) break;
+            const accounts = await awsesh.sso.listAccounts(session, token);
+            return Response.json({ accountList: accounts.map(({ accountId, name }) => ({ accountId, accountName: name })) });
+          }
+          case "/assignment/roles": {
+            if (awsesh.sso.listRoles === original.listRoles) break;
+            return Response.json({ roleList: (await awsesh.sso.listRoles(session, token, accountId)).map((roleName) => ({ roleName })) });
+          }
+          case "/federation/credentials": {
+            if (awsesh.sso.getCredentials === original.getCredentials) break;
+            const credentials = await awsesh.sso.getCredentials(session, token, accountId, roleName);
+            return Response.json({ roleCredentials: { ...credentials, expiration: credentials.expiration.getTime() } });
+          }
+          case "/client/register":
+            return Response.json({ clientId: "private-client-id", clientSecret: "private-client-secret" });
+          case "/device_authorization": {
+            if (awsesh.sso.startLogin === original.startLogin) break;
+            const login = await awsesh.sso.startLogin(session);
+            return Response.json({ ...login, expiresIn: Math.ceil((login.expiresAt.getTime() - Date.now()) / 1000) });
+          }
+          case "/token": {
+            if (awsesh.sso.pollForToken === original.pollForToken) break;
+            const body = await request.json();
+            const login = await awsesh.sso.startLogin(session);
+            expect(body).toMatchObject({ deviceCode: login.deviceCode });
+            const result = await awsesh.sso.pollForToken(session, login);
+            return Response.json(result && { accessToken: result.token, expiresIn: 3600 });
+          }
+        }
+        return Response.json({ message: `Unexpected request: ${url.pathname}` }, { status: 404 });
+      } catch {
+        return Response.json({ code: "InvalidRequestException" }, { status: 400 });
+      }
+    } });
+    previousPortal = process.env.AWS_ENDPOINT_URL_SSO;
+    previousOidc = process.env.AWS_ENDPOINT_URL_SSO_OIDC;
+    process.env.AWS_ENDPOINT_URL_SSO = server.url.href;
+    process.env.AWS_ENDPOINT_URL_SSO_OIDC = server.url.href;
   });
 
   afterEach(async () => {
+    server.stop(true);
+    if (previousPortal === undefined) delete process.env.AWS_ENDPOINT_URL_SSO;
+    else process.env.AWS_ENDPOINT_URL_SSO = previousPortal;
+    if (previousOidc === undefined) delete process.env.AWS_ENDPOINT_URL_SSO_OIDC;
+    else process.env.AWS_ENDPOINT_URL_SSO_OIDC = previousOidc;
     await fs.rm(path.dirname(tempConfigDir), { recursive: true, force: true });
   });
+
+  function trackingFile() {
+    return path.join(tempDataDir, "storage", "credentials", "active.json");
+  }
+
+  async function expireProfiles(...names: string[]) {
+    const state: { active: ActiveCredential[] } = JSON.parse(await fs.readFile(trackingFile(), "utf8"));
+    for (const profile of state.active) {
+      if (names.includes(profile.profileName)) profile.expiration = new Date(0).toISOString();
+    }
+    await fs.writeFile(trackingFile(), JSON.stringify(state));
+  }
 
   const sampleSession: SSOSession = {
     name: "production",
@@ -118,7 +188,7 @@ describe("Full Workflow", () => {
     const secondary = { ...sampleSession, name: "secondary", startUrl: "https://secondary.awsapps.com/start" };
     for (const value of [sampleSession, secondary]) {
       await workflow.saveSession(value, true);
-      await awsesh.tokens.save(value.startUrl, "mock-token", new Date(now + 3600000));
+      await awsesh.tokens.save(value.startUrl, value.name, new Date(now + 3600000));
     }
     const first = { alias: "primary-admin", sessionName: sampleSession.name, accountId: "123456789012", roleName: "Admin" };
     const second = { alias: "secondary-admin", sessionName: secondary.name, accountId: "234567890123", roleName: "Admin" };
@@ -133,12 +203,8 @@ describe("Full Workflow", () => {
     await workflow.assumeRole(first.sessionName, first.accountId, first.roleName);
     const single = await awsesh.currentSelection.get();
     expect(single).toMatchObject({ kind: "single", credential: { profileName: "default" } });
-    const singleExpiryClock = spyOn(Date, "now").mockReturnValue(now + 7200000);
-    try {
-      expect(await awsesh.currentSelection.get()).toBeUndefined();
-    } finally {
-      singleExpiryClock.mockRestore();
-    }
+    await expireProfiles("default");
+    expect(await awsesh.currentSelection.get()).toBeUndefined();
 
     await awsesh.profileGroups.save("team", [first, second]);
     await awsesh.profileGroups.save("primary", [first]);
@@ -168,14 +234,15 @@ describe("Full Workflow", () => {
     const profiles = await workflow.assumeAccessSet("team");
     await awsesh.profileGroups.remove("team");
     const restarted = createAwsesh({ configDir: tempConfigDir, dataDir: tempDataDir, awsDir: tempAwsDir });
-    const clock = spyOn(Date, "now").mockReturnValue(now + 20000);
-    try {
+    await expireProfiles(first.alias);
+    {
       expect(await restarted.currentSelection.get()).toMatchObject({
         kind: "access-set", name: "team", profiles, activeProfiles: [profiles[1]],
       });
-      clock.mockReturnValue(now + 7200000);
+      const partial = await fs.readFile(trackingFile());
+      await expireProfiles(second.alias);
       expect(await restarted.currentSelection.get()).toBeUndefined();
-      clock.mockReturnValue(now + 20000);
+      await fs.writeFile(trackingFile(), partial);
       await awsesh.clearCredential(first.accountId, first.roleName, first.alias);
       await awsesh.activeCredentials.save({ ...profiles[0], expiration: sampleCreds.expiration.toISOString() });
       expect(await restarted.currentSelection.get()).toMatchObject({ activeProfiles: [profiles[1]] });
@@ -190,8 +257,6 @@ describe("Full Workflow", () => {
       await workflow.clearAllCredentials();
       expect(await restarted.currentSelection.get()).toBeUndefined();
       expect(await restarted.activeCredentials.list()).toEqual([]);
-    } finally {
-      clock.mockRestore();
     }
   });
 
@@ -262,46 +327,39 @@ describe("Full Workflow", () => {
     const previousFile = await fs.readFile(file, "utf8");
     const previous = await awsesh.currentSelection.get();
     awsesh.sso.getCredentials = async () => { throw new Error("Credential request failed"); };
-    await expect(workflow.assumeAccessSet("team")).rejects.toThrow("Credential request failed");
+    await expect(workflow.assumeAccessSet("team")).rejects.toThrow("SSO service returned HTTP 400");
     expect(await awsesh.currentSelection.get()).toEqual(previous);
     expect(await fs.readFile(file, "utf8")).toBe(previousFile);
 
     awsesh.sso.getCredentials = async () => sampleCreds;
-    const trackingFile = path.join(tempDataDir, "storage", "credentials", "active.json");
-    const rename = fs.rename.bind(fs);
-    const failure = spyOn(fs, "rename").mockImplementation(async (source, target) => {
-      if (target === trackingFile) throw new Error("Credential tracking unavailable");
-      await rename(source, target);
+    let resolutions = 0;
+    const switching = createAwsesh({
+      configDir: tempConfigDir, dataDir: tempDataDir, awsDir: tempAwsDir,
+      resolveAwsDir: async () => ++resolutions === 1 ? tempAwsDir : path.join(tempAwsDir, "switched"),
     });
-    try {
-      await expect(workflow.assumeAccessSet("team")).rejects.toThrow("Credential tracking unavailable");
-      expect(await awsesh.currentSelection.get()).toEqual(previous);
-      expect(await fs.readFile(file, "utf8")).toBe(previousFile);
-    } finally {
-      failure.mockRestore();
-    }
+    await expect(createWorkflow(switching).assumeAccessSet("team")).rejects.toThrow("directory changed");
+    await expect(Credentials.writeProfiles(tempAwsDir, [{
+      profileName: "team-admin", credentials: sampleCreds,
+    }], async () => { throw new Error("Credential tracking unavailable"); }))
+      .rejects.toThrow("Credential tracking unavailable");
+    expect(await awsesh.currentSelection.get()).toEqual(previous);
+    expect(await fs.readFile(file, "utf8")).toBe(previousFile);
 
     await workflow.assumeAccessSet("team");
     const activeSet = await awsesh.currentSelection.get();
     const setFile = await fs.readFile(file, "utf8");
     const profiles = await awsesh.lastProfiles.getAll(sessionName);
     const selected = await awsesh.lastSelected.get();
-    const singleFailure = spyOn(fs, "rename").mockImplementation(async (source, target) => {
-      if (target === trackingFile) throw new Error("Credential tracking unavailable");
-      await rename(source, target);
-    });
-    try {
-      await expect(awsesh.setCredential({
-        credentials: { ...sampleCreds, accessKeyId: "replacement" },
-        sessionName, accountId, accountName: "Replacement", roleName, profileName: "other",
-      })).rejects.toThrow("Credential tracking unavailable");
-      expect(await awsesh.currentSelection.get()).toEqual(activeSet);
-      expect(await fs.readFile(file, "utf8")).toBe(setFile);
-      expect(await awsesh.lastProfiles.getAll(sessionName)).toEqual(profiles);
-      expect(await awsesh.lastSelected.get()).toEqual(selected);
-    } finally {
-      singleFailure.mockRestore();
-    }
+    await expect(awsesh.setCredential({
+      credentials: { ...sampleCreds, accessKeyId: "replacement" },
+      sessionName, accountId, accountName: "Replacement", roleName, profileName: "other",
+    }, {
+      rememberAccount: false, validate: async () => { await fs.appendFile(trackingFile(), "\n"); },
+    })).rejects.toThrow("changed");
+    expect(await awsesh.currentSelection.get()).toEqual(activeSet);
+    expect(await fs.readFile(file, "utf8")).toBe(setFile);
+    expect(await awsesh.lastProfiles.getAll(sessionName)).toEqual(profiles);
+    expect(await awsesh.lastSelected.get()).toEqual(selected);
   });
 
   test("account revalidation replaces the cached list without discarding roles or clearing it on failure", async () => {
@@ -337,11 +395,11 @@ describe("Full Workflow", () => {
     await Promise.all([refresh, manualRefresh]);
     expect(requests).toBe(1);
     const refreshed = await workflow.snapshot(name);
-    expect(refreshed.accounts).toMatchObject([{ ...retained, name: "Renamed", roles: ["Admin"] }, added]);
+    expect(refreshed.accounts).toMatchObject([added, { ...retained, name: "Renamed", roles: ["Admin"] }]);
     expect(await awsesh.accounts.get(name)).toMatchObject({ accounts: refreshed.accounts.map(({ accountId }) => ({ accountId })) });
 
     awsesh.sso.listAccounts = async () => { throw new Error("Service unavailable"); };
-    await expect(workflow.refreshAccounts(name)).rejects.toThrow("Service unavailable");
+    await expect(workflow.refreshAccounts(name)).rejects.toThrow("SSO service returned HTTP 400");
     expect((await workflow.snapshot(name)).accounts).toEqual(refreshed.accounts);
   });
 
@@ -386,8 +444,8 @@ describe("Full Workflow", () => {
     expect((await workflow.loadRoles(name, account.accountId)).accounts[0].roles).toEqual(["ReadOnlyAccess"]);
     obsolete.resolve([]);
     obsoleteRoles.resolve(["AdministratorAccess"]);
-    expect(await staleResult).toEqual(new Error("SSO session changed during refresh"));
-    expect(await staleRoles).toEqual(new Error("SSO session changed during refresh"));
+    expect(await staleResult).toMatchObject({ name: "Error", message: "SSO session changed during refresh" });
+    expect(await staleRoles).toMatchObject({ name: "Error", message: "SSO session changed during refresh" });
     expect((await workflow.snapshot(name)).accounts[0].roles).toEqual(["ReadOnlyAccess"]);
   });
 
@@ -564,7 +622,7 @@ describe("Full Workflow", () => {
     awsesh.sso.startLogin = async () => ({
       verificationUri: "https://example.com", verificationUriComplete: "https://example.com",
       userCode: "ABC", deviceCode: "private", interval: 1, clientId: "private", clientSecret: "private",
-      expiresAt: new Date(Date.now() - 1), startUrl: sampleSession.startUrl,
+      expiresAt: new Date(Date.now() - 1000), startUrl: sampleSession.startUrl,
     });
     await workflow.startLogin("production");
     await expect(workflow.pollLogin("production")).rejects.toThrow("expired");

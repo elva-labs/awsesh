@@ -200,6 +200,22 @@ impl Storage {
         self.session_preference("account-layout", session)
     }
 
+    /// Commit an update calculated by a caller from a previous read.
+    pub fn replace_account_layout(
+        &self,
+        session: &str,
+        previous: &AccountLayout,
+        updated: AccountLayout,
+    ) -> Result<AccountLayout> {
+        self.update_account_layout(session, |layout| {
+            if layout != previous {
+                return Err(crate::Error::AccountLayoutChanged);
+            }
+            *layout = updated;
+            Ok(())
+        })
+    }
+
     /// Run a layout update under the storage lock. The callback must not mutate storage.
     pub fn update_account_layout<E: From<crate::Error>>(
         &self,

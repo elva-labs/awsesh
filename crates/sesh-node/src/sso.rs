@@ -2,7 +2,7 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use napi_derive::napi;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use sesh_sso::{Account, AwsClient, Error as SsoError, SsoLoginInfo};
+use sesh_sso::{Account, AwsClient, Endpoints, Error as SsoError, SsoLoginInfo};
 use tokio_util::sync::CancellationToken;
 
 #[napi]
@@ -83,7 +83,7 @@ async fn invoke(
     let client = || match endpoint {
         // A single call uses either the OIDC or portal client, never both.
         Some(endpoint) => AwsClient::with_endpoints(&region, endpoint, endpoint),
-        None => AwsClient::new(&region),
+        None => AwsClient::with_endpoint_overrides(&region, &Endpoints::default()),
     };
     match operation {
         "startSSOLogin" => {

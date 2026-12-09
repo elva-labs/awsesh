@@ -90,9 +90,42 @@ pub struct AwsClient {
     transport: Transport,
 }
 
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct Endpoints {
+    pub oidc: Option<String>,
+    pub portal: Option<String>,
+}
+
+impl Endpoints {
+    pub fn from_environment() -> Self {
+        if std::env::var("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS")
+            .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
+        {
+            return Self::default();
+        }
+        let endpoint = |setting| {
+            [setting, "AWS_ENDPOINT_URL"]
+                .into_iter()
+                .filter_map(|name| std::env::var(name).ok())
+                .find(|value| !value.is_empty())
+        };
+        Self {
+            oidc: endpoint("AWS_ENDPOINT_URL_SSO_OIDC"),
+            portal: endpoint("AWS_ENDPOINT_URL_SSO"),
+        }
+    }
+}
+
 impl AwsClient {
     /// Creates a client using the regional AWS OIDC and SSO portal endpoints.
     pub fn new(region: impl Into<String>) -> Result<Self, Error> {
+        Self::with_endpoint_overrides(region, &Endpoints::from_environment())
+    }
+
+    pub fn with_endpoint_overrides(
+        region: impl Into<String>,
+        endpoints: &Endpoints,
+    ) -> Result<Self, Error> {
         let region = region.into();
         if region.is_empty()
             || region.len() > 63
@@ -104,26 +137,14 @@ impl AwsClient {
         }
 
         let suffix = protocol::dns_suffix(&region);
-        let endpoint = |setting, default: String| {
-            if std::env::var("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS")
-                .is_ok_and(|value| value.eq_ignore_ascii_case("true"))
-            {
-                return default;
-            }
-            [setting, "AWS_ENDPOINT_URL"]
-                .into_iter()
-                .filter_map(|name| std::env::var(name).ok())
-                .find(|value| !value.is_empty())
-                .unwrap_or(default)
-        };
-        let oidc = endpoint(
-            "AWS_ENDPOINT_URL_SSO_OIDC",
-            format!("https://oidc.{region}.{suffix}"),
-        );
-        let portal = endpoint(
-            "AWS_ENDPOINT_URL_SSO",
-            format!("https://portal.sso.{region}.{suffix}"),
-        );
+        let oidc = endpoints
+            .oidc
+            .clone()
+            .unwrap_or_else(|| format!("https://oidc.{region}.{suffix}"));
+        let portal = endpoints
+            .portal
+            .clone()
+            .unwrap_or_else(|| format!("https://portal.sso.{region}.{suffix}"));
         Self::with_endpoints(region, &oidc, &portal)
     }
 

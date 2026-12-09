@@ -158,6 +158,7 @@ describe("Sessions", () => {
       });
 
       expect(buildResult.success).toBe(true);
+      await fs.cp(path.join(import.meta.dir, "prebuilds"), path.join(buildDir, "prebuilds"), { recursive: true });
 
       const bundlePath = path.join(buildDir, "sessions.js");
       const nodeScript = [

@@ -2,12 +2,11 @@ use napi::bindgen_prelude::{AsyncTask, Env};
 use napi::{Error, Result, Status, Task};
 use napi_derive::napi;
 use serde::{de::DeserializeOwned, Serialize};
-use sesh_storage::{LastSelected, Storage};
-use std::{fs, path::Path};
+use sesh_storage::{AccountCache, AccountLayout, JsonDirectory, LastSelected, Session, Storage};
 
 pub struct StorageTask {
     config_dir: String,
-    data_dir: String,
+    data_dir: Option<String>,
     operation: String,
     args_json: String,
 }
@@ -19,7 +18,7 @@ impl Task for StorageTask {
     fn compute(&mut self) -> Result<Self::Output> {
         dispatch_storage(
             &self.config_dir,
-            &self.data_dir,
+            self.data_dir.as_deref(),
             &self.operation,
             &self.args_json,
         )
@@ -41,7 +40,7 @@ pub fn native_storage(
 ) -> AsyncTask<StorageTask> {
     AsyncTask::new(StorageTask {
         config_dir,
-        data_dir,
+        data_dir: Some(data_dir),
         operation,
         args_json,
     })
@@ -49,17 +48,78 @@ pub fn native_storage(
 
 fn dispatch_storage(
     config_dir: &str,
-    data_dir: &str,
+    data_dir: Option<&str>,
     operation: &str,
     args_json: &str,
 ) -> Result<String> {
-    if operation == "storage.readText" {
-        let [key] = string_arguments(args_json)?;
-        return encode(read_storage_text(Path::new(data_dir), &key)?);
+    if let Some(operation) = operation.strip_prefix("json.") {
+        return dispatch_json_directory(&JsonDirectory::new(config_dir), operation, args_json);
     }
 
-    let storage = Storage::new(config_dir, data_dir);
+    let storage = match data_dir {
+        Some(data_dir) => Storage::new(config_dir, data_dir),
+        None => Storage::from_sessions_directory(config_dir),
+    };
+    dispatch_workspace_storage(&storage, operation, args_json)
+}
+
+#[napi]
+pub fn native_sessions(
+    directory: String,
+    operation: String,
+    args_json: String,
+) -> AsyncTask<StorageTask> {
+    AsyncTask::new(StorageTask {
+        config_dir: directory,
+        data_dir: None,
+        operation,
+        args_json,
+    })
+}
+
+fn dispatch_json_directory(
+    directory: &JsonDirectory,
+    operation: &str,
+    args: &str,
+) -> Result<String> {
     match operation {
+        "read" => {
+            let [key] = string_arguments(args)?;
+            response(directory.read_text(&key))
+        }
+        "write" => {
+            let (key, text, atomic): (String, String, bool) = arguments(args)?;
+            response(directory.write_text(&key, &text, atomic))
+        }
+        "remove" => {
+            let [key] = string_arguments(args)?;
+            response(directory.remove(&key))
+        }
+        "exists" => {
+            let [key] = string_arguments(args)?;
+            encode(directory.exists(&key))
+        }
+        "list" => {
+            let [prefix] = string_arguments(args)?;
+            response(directory.list(&prefix))
+        }
+        _ => Err(Error::new(
+            Status::InvalidArg,
+            "Unknown JSON directory operation",
+        )),
+    }
+}
+
+fn dispatch_workspace_storage(
+    storage: &Storage,
+    operation: &str,
+    args_json: &str,
+) -> Result<String> {
+    match operation {
+        "sessions.list" => {
+            no_arguments(args_json)?;
+            encode(storage.sessions().unwrap_or_default())
+        }
         "sessions.get" => {
             let [name] = string_arguments(args_json)?;
             response(storage.session(&name))
@@ -70,7 +130,15 @@ fn dispatch_storage(
         }
         "sessions.count" => {
             no_arguments(args_json)?;
-            response(storage.session_count())
+            encode(storage.session_count().unwrap_or_default())
+        }
+        "sessions.save" => {
+            let (session, original): (Session, Option<String>) = arguments(args_json)?;
+            response(storage.save_session(&session, original.as_deref()))
+        }
+        "sessions.remove" => {
+            let [name] = string_arguments(args_json)?;
+            response(storage.remove_session(&name))
         }
         "tokens.get" => {
             let [start_url] = string_arguments(args_json)?;
@@ -83,6 +151,23 @@ fn dispatch_storage(
         "tokens.remove" => {
             let [start_url] = string_arguments(args_json)?;
             response(storage.remove_token(&start_url))
+        }
+        "tokens.save" => {
+            let (url, token, expires_at): (String, String, _) = arguments(args_json)?;
+            response(storage.save_token(&url, token, expires_at).map(drop))
+        }
+        "accounts.get" => {
+            let [name] = string_arguments(args_json)?;
+            response(storage.account_cache(&name))
+        }
+        "accounts.save" => {
+            let (name, cache): (String, AccountCache) = arguments(args_json)?;
+            response(storage.save_account_cache(&name, &cache))
+        }
+        "accounts.replace" => {
+            let (name, previous, updated): (String, Option<AccountCache>, AccountCache) =
+                arguments(args_json)?;
+            response(storage.replace_account_cache(&name, previous.as_ref(), updated))
         }
         "lastSelected.get" => {
             no_arguments(args_json)?;
@@ -132,6 +217,10 @@ fn dispatch_storage(
             let [name, account_name, role, profile] = string_arguments(args_json)?;
             response(storage.set_profile_name(&name, &account_name, &role, Some(&profile)))
         }
+        "profileNames.remove" => {
+            let [name, account_name, role] = string_arguments(args_json)?;
+            response(storage.set_profile_name(&name, &account_name, &role, None))
+        }
         "preferredRoles.get" => {
             let [name, account_id] = string_arguments(args_json)?;
             response(storage.preferred_role(&name, &account_id))
@@ -160,70 +249,16 @@ fn dispatch_storage(
             let [name] = string_arguments(args_json)?;
             response(storage.account_layout(&name))
         }
+        "accountLayout.replace" => {
+            let (name, previous, updated): (String, AccountLayout, AccountLayout) =
+                arguments(args_json)?;
+            response(storage.replace_account_layout(&name, &previous, updated))
+        }
         _ => Err(Error::new(
             Status::InvalidArg,
             format!("Unsupported native storage operation: {operation}"),
         )),
     }
-}
-
-fn read_storage_text(data_dir: &Path, key: &str) -> Result<Option<String>> {
-    let known_key = match key {
-        "credentials/last-set"
-        | "preference/account-layout"
-        | "preference/last-accounts"
-        | "preference/last-profiles"
-        | "preference/last-selected"
-        | "preference/last-session"
-        | "preference/preferred-regions"
-        | "preference/preferred-roles"
-        | "preference/profile-names" => true,
-        _ => {
-            key.strip_prefix("token/")
-                .is_some_and(|digest| is_storage_digest(digest, 16))
-                || key
-                    .strip_prefix("accounts/by-name/")
-                    .is_some_and(|digest| is_storage_digest(digest, 64))
-        }
-    };
-    if !known_key {
-        return Err(Error::new(
-            Status::InvalidArg,
-            "The storage key is not supported by the native read",
-        ));
-    }
-
-    let root = data_dir.join("storage");
-    let path = root.join(format!("{key}.json"));
-    // Let the SDK handle legacy filesystem layouts, including symbolic links.
-    for entry in path.ancestors() {
-        if let Ok(metadata) = fs::symlink_metadata(entry) {
-            let supported = if entry == path {
-                metadata.is_file()
-            } else {
-                metadata.is_dir()
-            };
-            if !supported {
-                return Err(Error::from_reason("Unsupported native storage path"));
-            }
-        }
-        if entry == root {
-            break;
-        }
-    }
-
-    // Pass the text to the SDK's own JSON parser. Parsing and re-encoding
-    // here would change property order, duplicate keys, or number handling.
-    Ok(fs::read(path)
-        .ok()
-        .map(|bytes| String::from_utf8_lossy(&bytes).into_owned()))
-}
-
-fn is_storage_digest(digest: &str, len: usize) -> bool {
-    digest.len() == len
-        && digest
-            .bytes()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
 }
 
 fn arguments<T: DeserializeOwned>(json: &str) -> Result<T> {

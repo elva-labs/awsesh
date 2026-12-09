@@ -8,6 +8,7 @@
 //! writers that do not take these locks must not mutate the same roots concurrently.
 
 mod filesystem;
+mod json_directory;
 mod preferences;
 mod sessions;
 
@@ -22,6 +23,7 @@ use std::{
 };
 use uuid::Uuid;
 
+pub use json_directory::JsonDirectory;
 pub use preferences::{AccountLayout, AccountPreference, AccountProfileNames, LastSelected};
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -47,10 +49,14 @@ pub enum Error {
     SessionNameMismatch(PathBuf),
     #[error("Token URL does not match the storage record at {0}")]
     TokenUrlMismatch(PathBuf),
-    #[error("SSO session changed during account refresh")]
+    #[error("SSO session changed during refresh")]
     SignInChanged,
     #[error("Account cache no longer exists")]
     AccountCacheMissing,
+    #[error("Account cache changed during update")]
+    AccountCacheChanged,
+    #[error("Account layout changed during update")]
+    AccountLayoutChanged,
     #[error("Storage mutation failed ({operation}); rollback also failed: {restoration:?}")]
     Rollback {
         operation: Box<Error>,
@@ -70,6 +76,15 @@ impl Storage {
         Self {
             sessions: config_dir.as_ref().join("sessions"),
             data: data_dir.as_ref().join("storage"),
+        }
+    }
+
+    /// Open a standalone session directory without requiring application roots.
+    pub fn from_sessions_directory(directory: impl Into<PathBuf>) -> Self {
+        let directory = directory.into();
+        Self {
+            sessions: directory.clone(),
+            data: directory,
         }
     }
 

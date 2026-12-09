@@ -14,9 +14,14 @@ napi-derive = "3.8"
 serde = "1"
 serde_json = "1"
 sesh-core = { path = "../sesh-core" }
+sesh-credentials = { path = "../sesh-credentials" }
+sesh-dispatch = { path = "../sesh-dispatch" }
+sesh-profile-access = { path = "../sesh-profile-access" }
+sesh-profiles = { path = "../sesh-profiles" }
 sesh-sso = { path = "../sesh-sso" }
 sesh-storage = { path = "../sesh-storage" }
-tokio = { version = "1", features = ["macros"] }
+sesh-workflow = { path = "../sesh-workflow" }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 tokio-util = "0.7"
 
 [build-dependencies]

@@ -20,6 +20,10 @@ impl NativeService {
         }
     }
 
+    pub fn from_workflow(workflow: Workflow) -> Self {
+        Self { workflow }
+    }
+
     pub async fn dispatch(&self, operation: &str, args: &Value) -> Result<Value> {
         let args = args.as_object().context("Invalid SDK arguments")?;
         let name = optional_string(args.get("name"))?;
@@ -38,10 +42,13 @@ impl NativeService {
 
         match operation {
             "desktopStartup" => response(workflow.desktop_startup()?),
-            "snapshot" => response(workflow.snapshot(name, false)?),
+            "snapshot" => response(workflow.snapshot(name, flag("includeCachedSessions"))?),
             "listAccessSets" => response(workflow.list_access_sets()?),
             "saveAccessSet" => self.save_access_set(require_name()?, args).await,
             "removeAccessSet" => self.remove_access_set(require_name()?, args).await,
+            "assumeAccessSet" if flag("returnProfiles") => {
+                response(workflow.assume_access_set(require_name()?).await?)
+            }
             "assumeAccessSet" => {
                 let session = optional_string(args.get("sessionName"))?;
                 workflow.assume_access_set(require_name()?).await?;
@@ -72,6 +79,7 @@ impl NativeService {
                 workflow.refresh_accounts(require_name()?).await?;
                 Ok(Value::Null)
             }
+            "refreshAccounts" => response(workflow.refresh_accounts(require_name()?).await?),
             "saveSession" => {
                 ensure!(
                     ["startUrl", "ssoRegion", "defaultRegion"]
@@ -84,7 +92,7 @@ impl NativeService {
                     start_url: string("startUrl")?.to_owned(),
                     sso_region: string("ssoRegion")?.to_owned(),
                     default_region: string("defaultRegion")?.to_owned(),
-                    is_china: None,
+                    is_china: args.get("isChina").and_then(Value::as_bool),
                 };
                 let original = optional_string(args.get("originalName"))?;
                 response(workflow.save_session(&session, flag("creating"), original)?)
@@ -121,6 +129,31 @@ impl NativeService {
                 require_name()?,
                 require_account()?,
                 flag("pinned"),
+            )?),
+            "layout.pinAccount" => response(workflow.layout().pin_account(
+                require_name()?,
+                require_account()?,
+                flag("pinned"),
+            )?),
+            "layout.setAccountGroup" => response(workflow.layout().set_account_group(
+                require_name()?,
+                require_account()?,
+                string_or_empty("group")?,
+            )?),
+            "layout.renameAccountGroup" => response(workflow.layout().rename_account_group(
+                require_name()?,
+                string("group")?,
+                string("renamed")?,
+            )?),
+            "layout.removeAccountGroup" => response(
+                workflow
+                    .layout()
+                    .remove_account_group(require_name()?, string("group")?)?,
+            ),
+            "layout.collapseAccountGroup" => response(workflow.layout().collapse_account_group(
+                require_name()?,
+                string("group")?,
+                flag("collapsed"),
             )?),
             "setAccountGroup" => response(workflow.set_account_group(
                 require_name()?,

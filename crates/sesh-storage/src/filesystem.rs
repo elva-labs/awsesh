@@ -234,7 +234,7 @@ fn json_error(path: &Path, source: serde_json::Error) -> Error {
     }
 }
 
-fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
+pub(super) fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
     let mut temporary = at(path, NamedTempFile::new_in(parent(path)))?;
     #[cfg(unix)]
     {
@@ -251,7 +251,7 @@ fn stage(path: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
     Ok(temporary)
 }
 
-fn replace(temporary: NamedTempFile, path: &Path) -> Result<()> {
+pub(super) fn replace(temporary: NamedTempFile, path: &Path) -> Result<()> {
     at(
         path,
         temporary.persist(path).map_err(|failure| failure.error),

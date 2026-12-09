@@ -1,5 +1,8 @@
+mod credentials;
+mod profiles;
 mod sso;
 mod storage;
+mod workflow;
 
 use napi::bindgen_prelude::{AsyncTask, Env};
 use napi::{Error, Result, Task};
