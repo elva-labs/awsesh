@@ -98,6 +98,8 @@ jobs:
 
       - name: Build SDK
         run: bun run build:sdk
+        env:
+          AWSESH_CORE_PREBUILDS: ${{ github.workspace }}/packages/core/src/prebuilds
 
   sdk-prebuilds:
     needs: release-version

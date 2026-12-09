@@ -72,6 +72,7 @@ packaging tests, build the native SDK addon for your host into
 ```sh
 bun run packages/core/script/build-native.ts aarch64-apple-darwin packages/core/src/prebuilds
 bun run test
+AWSESH_CORE_PREBUILDS="$PWD/packages/core/src/prebuilds" bun run build:sdk
 ```
 
 ---
