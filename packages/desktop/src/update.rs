@@ -323,3 +323,32 @@ impl Sesh {
         false
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn native_worker_reports_readiness_and_routes_install_failures_by_id() {
+        let (events, replies) = mpsc::channel();
+        let worker = start_worker(move |event| events.send(event).is_ok());
+        let receive = || replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(receive(), Event::Ready));
+        for id in [83, 7] {
+            worker
+                .send(Request {
+                    id,
+                    operation: Operation::Install("invalid-release".into()),
+                })
+                .unwrap();
+        }
+        for expected in [83, 7] {
+            let Event::Complete(id, Response::Installed(Err(error))) = receive() else {
+                panic!("expected an installation error from the native worker");
+            };
+            assert_eq!(id, expected);
+            assert!(error.to_string().contains("MAJOR.MINOR.PATCH"));
+        }
+    }
+}
