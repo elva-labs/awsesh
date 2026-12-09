@@ -8,9 +8,17 @@ import { validatePackageNames, verifyWindowsPackage } from "./verify-windows"
 const required = ["Sesh/LICENSE", "Sesh/awsesh-sdk-linux-x64", "Sesh/sesh.exe"]
 
 function linuxExecutable(): Uint8Array {
-  const bytes = new Uint8Array(64)
-  bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1])
-  new DataView(bytes.buffer).setUint16(18, 62, true)
+  const bytes = new Uint8Array(120)
+  bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1])
+  const view = new DataView(bytes.buffer)
+  view.setUint16(16, 3, true)
+  view.setUint16(18, 62, true)
+  view.setUint32(20, 1, true)
+  view.setBigUint64(32, 64n, true)
+  view.setUint16(54, 56, true)
+  view.setUint16(56, 1, true)
+  view.setUint32(64, 1, true)
+  view.setUint32(68, 5, true)
   return bytes
 }
 

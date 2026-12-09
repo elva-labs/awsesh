@@ -99,9 +99,45 @@ export function validatePackageNames(names: string[]) {
 
 export function validateLinuxHelper(image: Uint8Array | undefined) {
   if (!image || image.length < 64 || image[0] !== 0x7f || image[1] !== 0x45 || image[2] !== 0x4c || image[3] !== 0x46
-    || image[4] !== 2 || image[5] !== 1 || new DataView(image.buffer, image.byteOffset).getUint16(18, true) !== 62) {
+    || image[4] !== 2 || image[5] !== 1 || image[6] !== 1) {
     throw new Error("Missing or invalid x86_64 Linux SDK helper")
   }
+  const view = new DataView(image.buffer, image.byteOffset, image.byteLength)
+  const type = view.getUint16(16, true)
+  if ((type !== 2 && type !== 3) || view.getUint16(18, true) !== 62 || view.getUint32(20, true) !== 1) {
+    throw new Error("Missing or invalid x86_64 Linux SDK helper executable")
+  }
+  const programHeaders = view.getBigUint64(32, true)
+  const headerSize = view.getUint16(54, true)
+  const headerCount = view.getUint16(56, true)
+  if (headerSize !== 56 || !headerCount || programHeaders < 64n
+    || programHeaders + BigInt(headerSize * headerCount) > BigInt(image.byteLength)) {
+    throw new Error("Linux SDK helper has invalid ELF program headers")
+  }
+  let executableSegment = false
+  for (let index = 0; index < headerCount; index++) {
+    const header = Number(programHeaders) + index * headerSize
+    const kind = view.getUint32(header, true)
+    if (kind === 1 && (view.getUint32(header + 4, true) & 1) !== 0) executableSegment = true
+    if (kind === 3) throw new Error("Linux SDK helper must not require an ELF interpreter")
+    if (kind !== 2) continue
+    const start = view.getBigUint64(header + 8, true)
+    const size = view.getBigUint64(header + 32, true)
+    if (size === 0n || size % 16n !== 0n || start + size > BigInt(image.byteLength)) {
+      throw new Error("Linux SDK helper has an invalid ELF dynamic table")
+    }
+    let terminated = false
+    for (let entry = Number(start); entry < Number(start + size); entry += 16) {
+      const tag = view.getBigUint64(entry, true)
+      if (tag === 0n) {
+        terminated = true
+        break
+      }
+      if (tag === 1n) throw new Error("Linux SDK helper must not require shared libraries")
+    }
+    if (!terminated) throw new Error("Linux SDK helper has an unterminated ELF dynamic table")
+  }
+  if (!executableSegment) throw new Error("Linux SDK helper has no executable ELF segment")
 }
 
 export async function verifyWindowsPackage(_staging: string, archive: string, version: string) {
