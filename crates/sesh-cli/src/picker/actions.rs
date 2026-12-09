@@ -47,7 +47,7 @@ fn update_accounts(picker: &mut Picker, snapshot: Snapshot, message: &str) {
         picker.account_highlight =
             account_view::initial_account(&snapshot, picker.favorites_collapsed);
     }
-    picker.snapshot = snapshot;
+    picker.replace_snapshot(snapshot);
     picker.show_accounts();
     let signed_in = picker.snapshot.sessions.iter().any(|session| {
         picker.snapshot.session.as_deref() == Some(&session.name) && session.authenticated
@@ -274,7 +274,7 @@ pub(super) fn open_roles(state: &Rc<RefCell<Picker>>, app: &App, intent: RoleInt
         "Loading roles…",
         async move { workflow.load_roles(&name, &id, false).await },
         move |state, cx, snapshot| {
-            state.borrow_mut().snapshot = snapshot;
+            state.borrow_mut().replace_snapshot(snapshot);
             show_roles(state, cx.app(), account_id, intent);
         },
     );

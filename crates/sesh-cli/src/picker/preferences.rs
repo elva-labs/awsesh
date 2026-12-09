@@ -405,7 +405,7 @@ fn open_roles(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, action: RoleAction) 
         async move { workflow.load_roles(&session, &account_id, false).await },
         move |state, cx, snapshot| {
             let mut picker = state.borrow_mut();
-            picker.snapshot = snapshot;
+            picker.replace_snapshot(snapshot);
             show_roles(&mut picker, cx, &id, action);
         },
     );
@@ -596,7 +596,7 @@ fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, view: View) {
         async move { change.save(&workflow, &session, account_id.as_deref()) },
         move |state, cx, snapshot| {
             let mut picker = state.borrow_mut();
-            picker.snapshot = snapshot;
+            picker.replace_snapshot(snapshot);
             show(&mut picker, cx, destination, "", Some(&highlight));
             picker.message("Preferences saved.");
         },

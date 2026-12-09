@@ -104,6 +104,7 @@ struct Picker {
     app: App,
     workflow: Workflow,
     snapshot: Snapshot,
+    account_order: Vec<usize>,
     screen: Screen,
     overlay: Option<commands::Overlay>,
     eval: bool,
@@ -130,6 +131,11 @@ struct Picker {
 }
 
 impl Picker {
+    fn replace_snapshot(&mut self, snapshot: Snapshot) {
+        self.account_order = account_view::account_order(&snapshot);
+        self.snapshot = snapshot;
+    }
+
     fn account(&self, id: &str) -> Option<&Account> {
         self.snapshot
             .accounts
@@ -680,6 +686,7 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
     let picker = Rc::new(RefCell::new(Picker {
         app: app.clone(),
         workflow,
+        account_order: account_view::account_order(&snapshot),
         snapshot,
         screen: Screen::Sessions,
         overlay: None,

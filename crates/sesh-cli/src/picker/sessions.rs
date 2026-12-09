@@ -247,7 +247,7 @@ fn save(state: &Rc<RefCell<Picker>>, app: &App, session: Session, original_name:
             {
                 let mut picker = state.borrow_mut();
                 picker.dialog.close();
-                picker.snapshot = snapshot;
+                picker.replace_snapshot(snapshot);
                 picker.show_sessions();
                 picker.render(Some(&name));
                 picker.message(if creating {
@@ -326,7 +326,7 @@ pub(super) fn delete(state: &Rc<RefCell<Picker>>, app: &App, name: String) {
         move |state, _cx, snapshot| {
             let mut picker = state.borrow_mut();
             picker.dialog.close();
-            picker.snapshot = snapshot;
+            picker.replace_snapshot(snapshot);
             picker.show_sessions();
             picker.message(&message);
         },

@@ -3,7 +3,9 @@ pub mod help;
 mod identity;
 mod platform;
 
-pub use platform::{aws_directory, copy_to_clipboard, open_browser, run_picker_eval};
+pub use platform::{
+    aws_directory, copy_to_clipboard, display_collation, open_browser, run_picker_eval,
+};
 
 use anyhow::{Result, anyhow};
 use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};

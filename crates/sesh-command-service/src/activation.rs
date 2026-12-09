@@ -172,11 +172,10 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
             sessions.remove(0)
         } else {
             let last = context.storage.last_session()?;
-            sessions.sort_by_key(|session| {
-                (
-                    Some(&session.name) != last.as_ref(),
-                    session.name.to_lowercase(),
-                )
+            sessions.sort_by(|left, right| {
+                (Some(&left.name) != last.as_ref())
+                    .cmp(&(Some(&right.name) != last.as_ref()))
+                    .then_with(|| platform::display_collation().compare(&left.name, &right.name))
             });
             let selected = platform::choose(
                 "SSO session",
@@ -261,7 +260,11 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
         {
             role.clone()
         } else {
-            roles.sort_by_key(|role| (Some(role) != preferred.as_ref(), role.to_lowercase()));
+            roles.sort_by(|left, right| {
+                (Some(left) != preferred.as_ref())
+                    .cmp(&(Some(right) != preferred.as_ref()))
+                    .then_with(|| platform::display_collation().compare(left, right))
+            });
             let Some(role) = platform::choose("role", &roles, String::clone, quiet)? else {
                 return Ok(0);
             };

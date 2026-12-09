@@ -6,6 +6,7 @@ use opentui::{
     input::{KeyEvent, KeyEventKind},
     prelude::*,
 };
+use sesh_command_service::display_collation;
 use sesh_core::snapshot::Account;
 use sesh_workflow::Snapshot;
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
@@ -21,7 +22,10 @@ pub(super) fn initial_account(snapshot: &Snapshot, favorites_collapsed: bool) ->
     visible_accounts
         .clone()
         .find(|account| snapshot.last_account.as_deref() == Some(account.account_id.as_str()))
-        .or_else(|| visible_accounts.min_by_key(|account| account.name.to_lowercase()))
+        .or_else(|| {
+            visible_accounts
+                .min_by(|left, right| display_collation().compare(&left.name, &right.name))
+        })
         .map(|account| account.account_id.clone())
 }
 
@@ -138,6 +142,35 @@ fn favorite_group(account: &Account) -> Option<&str> {
         .filter(|group| account.pinned && !group.is_empty())
 }
 
+pub(super) fn account_order(snapshot: &Snapshot) -> Vec<usize> {
+    let mut order: Vec<_> = (0..snapshot.accounts.len()).collect();
+    if order.len() < 2 {
+        return order;
+    }
+    let collation = display_collation();
+    let sort_key = |name| {
+        let mut key = Vec::new();
+        let Ok(()) = collation.write_sort_key_to(name, &mut key);
+        key
+    };
+    let mut group_keys = BTreeMap::new();
+    order.sort_by_cached_key(|&index| {
+        let account = &snapshot.accounts[index];
+        let group = match Group::account(account) {
+            Group::Favorites => (0, None),
+            Group::Named(name) => {
+                let key = group_keys
+                    .entry(name)
+                    .or_insert_with(|| Rc::from(sort_key(name)));
+                (1, Some(Rc::<[u8]>::clone(key)))
+            }
+            Group::Other => (2, None),
+        };
+        (group, sort_key(&account.name))
+    });
+    order
+}
+
 type AccountMatch<'a> = (Group<'a>, &'a Account, String, f64);
 
 fn rank_account_matches(matches: &mut Vec<AccountMatch<'_>>) {
@@ -193,7 +226,8 @@ fn rows(picker: &Picker, query: &str) -> Vec<chrome::Row> {
     let grouped = has_groups(accounts);
     let mut entries = Vec::new();
     let mut normalized = String::new();
-    for account in accounts {
+    for &index in &picker.account_order {
+        let account = &accounts[index];
         let group = Group::account(account);
         let role =
             Picker::preferred_role(account).or_else(|| account.roles.first().map(String::as_str));
@@ -221,7 +255,6 @@ fn rows(picker: &Picker, query: &str) -> Vec<chrome::Row> {
         }
         entries.push((group, account, subtitle, score));
     }
-    entries.sort_by_cached_key(|(group, account, _, _)| (*group, account.name.to_lowercase()));
     if !query.is_empty() {
         rank_account_matches(&mut entries);
     }

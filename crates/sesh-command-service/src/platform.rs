@@ -1,12 +1,23 @@
 use anyhow::{Result, anyhow, ensure};
 use chrono::{DateTime, Local, Utc};
+use icu_collator::{Collator, CollatorBorrowed};
 use serde::Serialize;
 use std::{
     env,
     io::{self, IsTerminal, Read, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
+    sync::OnceLock,
 };
+
+/// Match the original terminal's default locale comparison for displayed names.
+pub fn display_collation() -> &'static CollatorBorrowed<'static> {
+    static COLLATION: OnceLock<CollatorBorrowed<'static>> = OnceLock::new();
+    COLLATION.get_or_init(|| {
+        Collator::try_new(Default::default(), Default::default())
+            .expect("default collation is available in compiled ICU data")
+    })
+}
 
 /// Resolve the credentials directory from the application's `config.json`,
 /// falling back to the current user's `.aws` directory.

@@ -176,7 +176,7 @@ pub(super) fn open(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>) {
         async move { workflow.snapshot(session.as_deref(), false) },
         |state, cx, snapshot| {
             let mut picker = state.borrow_mut();
-            picker.snapshot = snapshot;
+            picker.replace_snapshot(snapshot);
             show_list(&mut picker, cx.app(), None);
         },
     );
@@ -639,7 +639,7 @@ fn run_change(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, change: Change) {
             let mut picker = state.borrow_mut();
             let refresh_error = match snapshot {
                 Ok(snapshot) => {
-                    picker.snapshot = snapshot;
+                    picker.replace_snapshot(snapshot);
                     None
                 }
                 Err(error) => Some(format!("Could not refresh credentials: {error:#}")),
