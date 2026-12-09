@@ -9,11 +9,14 @@ const version = "1.6.1"
 const powershellOverride = process.env.AWSESH_TEST_POWERSHELL
 
 for (const scenario of [
-  { launch: "confirmed", outcome: "keeps the confirmed update" },
-  { launch: "failed", outcome: "rolls back after a failed launch" },
-  { launch: "unconfirmed", outcome: "rolls back if startup is not confirmed" },
+  { mode: "confirmed", outcome: "keeps the confirmed update", macLog: "updated", windowsLog: "updated" },
+  { mode: "failed", outcome: "rolls back after a failed launch", macLog: "the update did not open", windowsLog: "Fixture launch failed" },
+  { mode: "unconfirmed", outcome: "rolls back if startup is not confirmed", macLog: "the update did not start", windowsLog: "the update did not start" },
+  { mode: "partial", outcome: "rolls back after a partial swap", macLog: "could not move the update into place", windowsLog: "Fixture copy interrupted after writing part of sesh.exe" },
 ]) {
-  const starts = scenario.launch === "confirmed"
+  const starts = scenario.mode === "confirmed"
+  const interrupted = scenario.mode === "partial"
+  const expectedLaunches = interrupted ? ["old"] : starts ? ["new"] : ["new", "old"]
 
   test.skipIf(process.platform === "win32")(`the macOS swap ${scenario.outcome}`, async () => {
     const work = await mkdtemp(path.join(tmpdir(), "sesh swap "))
@@ -34,7 +37,7 @@ version=$(cat "$1/version") || exit 1
 echo "$version" >> "$CALLS"
 if [ "$version" = new ]; then
   [ "$(cat "$MARKER")" = "$UPDATE_VERSION" ] || exit 1
-  case "$LAUNCH_RESULT" in
+  case "$SWAP_SCENARIO" in
     confirmed) rm -f "$MARKER" ;;
     failed) exit 1 ;;
   esac
@@ -42,6 +45,17 @@ fi
 `, { mode: 0o755 })
       await writeFile(path.join(bin, "pkill"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
       await writeFile(path.join(bin, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
+      if (interrupted) {
+        await writeFile(path.join(bin, "mv"), `#!/bin/sh
+if [ "$1" = "$STAGED" ]; then
+  mkdir "$2" || exit 1
+  printf 'partial bundle' > "$2/incomplete" || exit 1
+  echo 'Fixture interrupted the staged move' >&2
+  exit 1
+fi
+exec /bin/mv "$@"
+`, { mode: 0o755 })
+      }
 
       const child = Bun.spawn(["/bin/sh", path.join(scripts, "macos-swap.sh"), absentPid, target, staged, root, marker, version], {
         env: {
@@ -50,7 +64,8 @@ fi
           TMPDIR: work,
           CALLS: calls,
           MARKER: marker,
-          LAUNCH_RESULT: scenario.launch,
+          SWAP_SCENARIO: scenario.mode,
+          STAGED: staged,
           UPDATE_VERSION: version,
         },
         stdout: "ignore",
@@ -58,12 +73,15 @@ fi
         timeout: 5000,
       })
       const [code, stderr] = await Promise.all([child.exited, new Response(child.stderr).text()])
-      expect({ code, stderr }).toEqual({ code: starts ? 0 : 1, stderr: "" })
+      expect({ code, stderr }).toEqual({
+        code: starts ? 0 : 1,
+        stderr: interrupted ? "Fixture interrupted the staged move\n" : "",
+      })
       expect(await readFile(path.join(target, "version"), "utf8")).toBe(starts ? "new" : "old")
-      expect((await readFile(calls, "utf8")).trim().split(/\r?\n/)).toEqual(starts ? ["new"] : ["new", "old"])
+      expect(await readdir(target)).toEqual(["version"])
+      expect((await readFile(calls, "utf8")).trim().split(/\r?\n/)).toEqual(expectedLaunches)
       const log = await readFile(path.join(work, "sesh-update.log"), "utf8")
-      if (scenario.launch === "failed") expect(log).toContain("the update did not open")
-      if (scenario.launch === "unconfirmed") expect(log).toContain("the update did not start")
+      expect(log).toContain(scenario.macLog)
       expect(await readdir(path.dirname(target))).toEqual(["Sesh.app"])
       await expect(stat(root)).rejects.toMatchObject({ code: "ENOENT" })
       await expect(stat(marker)).rejects.toMatchObject({ code: "ENOENT" })
@@ -87,8 +105,9 @@ fi
       await mkdir(staged, { recursive: true })
       await writeFile(path.join(target, "sesh.exe"), "old")
       await writeFile(path.join(target, "awsesh-sdk-linux-x64"), "old WSL helper")
-      await writeFile(path.join(target, "LICENSE"), "old license")
+      if (!interrupted) await writeFile(path.join(target, "LICENSE"), "old license")
       await writeFile(path.join(target, "awsesh-sdk.exe"), "legacy helper")
+      await writeFile(path.join(target, "preferences.txt"), "user preferences")
       await writeFile(path.join(staged, "sesh.exe"), "new")
       await writeFile(path.join(staged, "awsesh-sdk-linux-x64"), "new WSL helper")
       await writeFile(path.join(staged, "LICENSE"), "new license")
@@ -101,7 +120,7 @@ function explorer.exe([string]$Executable) {
     if ((Get-Content -LiteralPath $env:MARKER -Raw) -ne $env:UPDATE_VERSION) {
       throw 'The launch marker has the wrong version'
     }
-    switch ($env:LAUNCH_RESULT) {
+    switch ($env:SWAP_SCENARIO) {
       'confirmed' { Remove-Item -LiteralPath $env:MARKER -Force }
       'failed' { throw 'Fixture launch failed' }
       'unconfirmed' { $global:ConfirmationPending = $true }
@@ -119,6 +138,7 @@ function Get-Process([int]$Id) {
 function Get-CimInstance {}
 function taskkill.exe { throw 'The fixture must not kill a process' }
 $global:ConfirmationPending = $false
+$global:CopyInterrupted = $false
 $global:Elapsed = 0
 function Get-Date([string]$Format) {
   if ($Format) { Microsoft.PowerShell.Utility\\Get-Date -Format $Format }
@@ -126,7 +146,26 @@ function Get-Date([string]$Format) {
 }
 function Start-Sleep([int]$Milliseconds) {
   if ($global:ConfirmationPending) { $global:Elapsed += 61 }
-  else { Microsoft.PowerShell.Utility\\Start-Sleep -Milliseconds $Milliseconds }
+  elseif (-not $global:CopyInterrupted) { Microsoft.PowerShell.Utility\\Start-Sleep -Milliseconds $Milliseconds }
+}
+if ($env:SWAP_SCENARIO -eq 'partial') {
+  # Put sesh.exe last regardless of the filesystem's enumeration order.
+  function Get-ChildItem([string]$LiteralPath, [switch]$File) {
+    Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath $LiteralPath -File:$File | Sort-Object Name
+  }
+  function Copy-Item([string]$LiteralPath, [string]$Destination, [switch]$Force) {
+    if ($LiteralPath -eq (Join-Path $env:STAGED 'sesh.exe')) {
+      $helper = Get-Content -LiteralPath (Join-Path $env:TARGET 'awsesh-sdk-linux-x64') -Raw
+      $license = Get-Content -LiteralPath (Join-Path $env:TARGET 'LICENSE') -Raw
+      if ($helper -ne 'new WSL helper' -or $license -ne 'new license') {
+        throw 'Fixture did not reach a partial swap'
+      }
+      [IO.File]::WriteAllText($Destination, 'partial executable')
+      $global:CopyInterrupted = $true
+      throw 'Fixture copy interrupted after writing part of sesh.exe'
+    }
+    Microsoft.PowerShell.Management\\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
+  }
 }
 & $env:SWAP_SCRIPT -AppPid ${absentPid} -Target $env:TARGET -Staged $env:STAGED -Root $env:UPDATE_ROOT -Marker $env:MARKER -Ready $env:READY -Ack $env:ACK -Version $env:UPDATE_VERSION
 exit $LASTEXITCODE
@@ -140,7 +179,7 @@ exit $LASTEXITCODE
           TMPDIR: work,
           CALLS: calls,
           MARKER: marker,
-          LAUNCH_RESULT: scenario.launch,
+          SWAP_SCENARIO: scenario.mode,
           SWAP_SCRIPT: path.join(scripts, "windows-swap.ps1"),
           TARGET: target,
           STAGED: staged,
@@ -168,13 +207,15 @@ exit $LASTEXITCODE
       expect(acknowledged).toBe(true)
       expect(await readFile(path.join(target, "sesh.exe"), "utf8")).toBe(starts ? "new" : "old")
       expect(await readFile(path.join(target, "awsesh-sdk-linux-x64"), "utf8")).toBe(starts ? "new WSL helper" : "old WSL helper")
-      expect(await readFile(path.join(target, "LICENSE"), "utf8")).toBe(starts ? "new license" : "old license")
+      if (!interrupted) expect(await readFile(path.join(target, "LICENSE"), "utf8")).toBe(starts ? "new license" : "old license")
       expect(await readFile(path.join(target, "awsesh-sdk.exe"), "utf8")).toBe("legacy helper")
-      expect((await readFile(calls, "utf8")).trim().split(/\r?\n/)).toEqual(starts ? ["new"] : ["new", "old"])
+      expect(await readFile(path.join(target, "preferences.txt"), "utf8")).toBe("user preferences")
+      expect((await readFile(calls, "utf8")).trim().split(/\r?\n/)).toEqual(expectedLaunches)
       const log = await readFile(path.join(work, "sesh-update.log"), "utf8")
-      if (scenario.launch === "failed") expect(log).toContain("Fixture launch failed")
-      if (scenario.launch === "unconfirmed") expect(log).toContain("the update did not start")
-      expect((await readdir(target)).sort()).toEqual(["LICENSE", "awsesh-sdk-linux-x64", "awsesh-sdk.exe", "sesh.exe"])
+      expect(log).toContain(scenario.windowsLog)
+      const installed = ["awsesh-sdk-linux-x64", "awsesh-sdk.exe", "preferences.txt", "sesh.exe"]
+      if (!interrupted) installed.unshift("LICENSE")
+      expect((await readdir(target)).sort()).toEqual(installed)
       await expect(stat(root)).rejects.toMatchObject({ code: "ENOENT" })
       await expect(stat(marker)).rejects.toMatchObject({ code: "ENOENT" })
     } finally {
