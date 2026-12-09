@@ -49,10 +49,7 @@ mod native {
             env::current_exe().context("Could not locate the running Sesh executable")?;
         let target = platform::target(&executable).context(PACKAGED_BUILD)?;
         platform::validate_target(&executable, target)?;
-        let root = tempfile::Builder::new()
-            .prefix(".sesh-update-")
-            .tempdir_in(platform::staging_parent(target)?)
-            .context("Could not create the update staging directory")?;
+        let root = staging_directory(&platform::staging_parent(target)?)?;
         let archive = download_release(version, asset, root.path()).await?;
         let extracted = root.path().join("staged");
         fs::create_dir(&extracted).context("Could not create the update extraction directory")?;
@@ -68,6 +65,19 @@ mod native {
         // The detached swap owns the staging directory after it has accepted the handoff.
         let _ = root.keep();
         Ok(())
+    }
+
+    fn staging_directory(parent: &Path) -> Result<tempfile::TempDir> {
+        let mut builder = tempfile::Builder::new();
+        builder.prefix(".sesh-update-");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        builder
+            .tempdir_in(parent)
+            .context("Could not create the update staging directory")
     }
 
     pub fn confirm_launch() {
@@ -348,6 +358,14 @@ mod native {
                 assert_eq!(target(&root.path().join("target/debug/sesh")), None);
                 assert_eq!(target(&app.join("Contents/MacOS/awsesh-sdk")), None);
                 assert_eq!(staging_parent(&app)?, root.path());
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let staging = staging_directory(&staging_parent(&app)?)?;
+                    assert_eq!(
+                        fs::metadata(staging.path())?.permissions().mode() & 0o777,
+                        0o700
+                    );
+                }
                 assert_eq!(
                     marker(&app),
                     root.path().join("A copy of Sesh.app.sesh-update-pending")
