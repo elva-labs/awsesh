@@ -208,9 +208,9 @@ impl JavaScriptBackend {
         operation: &str,
         args: Value,
     ) -> anyhow::Result<T> {
-        tokio::task::block_in_place(|| {
-            tokio::runtime::Handle::current().block_on(self.request(operation, args))
-        })
+        // These callbacks wait on JS promises from a blocking thread. A nested
+        // Tokio block_on can consume a wakeup for the outer workflow future.
+        futures::executor::block_on(self.request(operation, args))
     }
 }
 
