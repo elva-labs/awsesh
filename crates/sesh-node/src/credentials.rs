@@ -4,10 +4,10 @@ use napi::{
 use napi_derive::napi;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::{json, Value};
-use sesh_credentials::{
-    AccessSetCredential, ActiveCredential, CredentialIdentity, CredentialStore, Credentials,
-    CurrentCredentialSelection, Error as CredentialError, LastSetCredential, NamedProfile,
-    ProfileBinding, RoleCredentials, SetCredentialOptions,
+use sesh_sdk::credentials::{
+    self as sesh_credentials, AccessSetCredential, ActiveCredential, CredentialIdentity,
+    CredentialStore, Credentials, CurrentCredentialSelection, Error as CredentialError,
+    LastSetCredential, NamedProfile, ProfileBinding, RoleCredentials, SetCredentialOptions,
 };
 use std::{
     collections::HashMap,
@@ -66,6 +66,18 @@ struct Identity {
 
 #[napi]
 pub async fn native_credentials(
+    data_dir: Option<String>,
+    aws_dir: String,
+    operation: String,
+    args_json: String,
+    callback: Option<Callback>,
+) -> Result<String> {
+    tokio::task::spawn_blocking(move || dispatch(data_dir, aws_dir, operation, args_json, callback))
+        .await
+        .map_err(|error| Error::from_reason(error.to_string()))?
+}
+
+fn dispatch(
     data_dir: Option<String>,
     aws_dir: String,
     operation: String,
@@ -156,6 +168,10 @@ fn tracked(
             result(store.remove_profile(&name))
         }
         "active.list" => result(store.list_active_credentials()),
+        "active.forAccount" => {
+            let (account,): (String,) = arguments(args)?;
+            result(store.active_credentials_for_account(&account))
+        }
         "active.save" => {
             let (value,): (ActiveCredential,) = arguments(args)?;
             result(store.save_active_credential(value))

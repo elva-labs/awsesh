@@ -2,7 +2,9 @@ use chrono::{DateTime, SecondsFormat, Utc};
 use napi_derive::napi;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
-use sesh_sso::{Account, AwsClient, Endpoints, Error as SsoError, SsoLoginInfo};
+use sesh_sdk::sso::{
+    self as sesh_sso, Account, AwsClient, Endpoints, Error as SsoError, SsoLoginInfo,
+};
 use tokio_util::sync::CancellationToken;
 
 #[napi]

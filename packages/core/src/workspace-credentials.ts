@@ -35,8 +35,7 @@ export function createCredentialOperations({ dataDir, awsDir, resolveAwsDir }: A
     activeCredentials: {
       list: () => call<ActiveCredential[]>("active.list"),
       save: (credential: ActiveCredential) => write("active.save", [credential]),
-      getForAccount: async (accountId: string) =>
-        (await call<ActiveCredential[]>("active.list")).filter((entry) => entry.accountId === accountId),
+      getForAccount: (accountId: string) => call<ActiveCredential[]>("active.forAccount", [accountId]),
       cleanup: () => write("active.cleanup"),
       remove: (accountId: string, roleName: string) => write("active.remove", [accountId, roleName]),
     },

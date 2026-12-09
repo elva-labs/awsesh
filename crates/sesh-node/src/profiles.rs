@@ -2,9 +2,14 @@ use crate::credentials::Callback;
 use napi::{Error, Result, Status};
 use napi_derive::napi;
 use serde_json::{json, Value};
-use sesh_profile_access::ProfileAccess;
-use sesh_profiles::{read_profile_bindings, EnvironmentOptions, ProfileGroups, ProfileSets};
-use sesh_storage::Storage;
+use sesh_sdk::{
+    profiles::{
+        self as sesh_profiles, read_profile_bindings, EnvironmentOptions, ProfileGroups,
+        ProfileSets,
+    },
+    storage::Storage,
+    ProfileAccess,
+};
 use std::{collections::BTreeMap, ffi::OsString, path::Path};
 
 #[napi]

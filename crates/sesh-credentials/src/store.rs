@@ -91,6 +91,15 @@ impl CredentialStore {
         Ok(self.state()?.list_active_credentials(current_time()))
     }
 
+    pub fn active_credentials_for_account(
+        &self,
+        account_id: &str,
+    ) -> Result<Vec<ActiveCredential>> {
+        let mut credentials = self.list_active_credentials()?;
+        credentials.retain(|credential| credential.account_id == account_id);
+        Ok(credentials)
+    }
+
     pub fn current_selection(&self) -> Result<Option<CurrentCredentialSelection>> {
         Ok(self.state()?.current_selection(current_time()))
     }

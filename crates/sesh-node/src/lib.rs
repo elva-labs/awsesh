@@ -7,7 +7,7 @@ mod workflow;
 use napi::bindgen_prelude::{AsyncTask, Env};
 use napi::{Error, Result, Task};
 use napi_derive::napi;
-use sesh_core::SnapshotPaths;
+use sesh_sdk::SnapshotPaths;
 
 pub struct SnapshotTask {
     paths: SnapshotPaths,

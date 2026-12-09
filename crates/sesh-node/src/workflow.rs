@@ -2,9 +2,8 @@ use crate::credentials::{invoke_callback, Callback};
 use napi::{Error, Result};
 use napi_derive::napi;
 use serde_json::{json, Value};
-use sesh_core::SnapshotPaths;
 use sesh_dispatch::NativeService;
-use sesh_workflow::{Session, Workflow};
+use sesh_sdk::{storage::Session, SnapshotPaths, Workflow};
 use tokio_util::sync::CancellationToken;
 
 #[napi]

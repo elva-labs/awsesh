@@ -1246,14 +1246,8 @@ dependencies = [
  "napi-derive",
  "serde",
  "serde_json",
- "sesh-core",
- "sesh-credentials",
  "sesh-dispatch",
- "sesh-profile-access",
- "sesh-profiles",
- "sesh-sso",
- "sesh-storage",
- "sesh-workflow",
+ "sesh-sdk",
  "tokio",
  "tokio-util",
 ]
@@ -1280,6 +1274,19 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "sesh-sdk"
+version = "0.1.0"
+dependencies = [
+ "sesh-core",
+ "sesh-credentials",
+ "sesh-profile-access",
+ "sesh-profiles",
+ "sesh-sso",
+ "sesh-storage",
+ "sesh-workflow",
 ]
 
 [[package]]

@@ -2,7 +2,10 @@ use napi::bindgen_prelude::{AsyncTask, Env};
 use napi::{Error, Result, Status, Task};
 use napi_derive::napi;
 use serde::{de::DeserializeOwned, Serialize};
-use sesh_storage::{AccountCache, AccountLayout, JsonDirectory, LastSelected, Session, Storage};
+use sesh_sdk::storage::{
+    self as sesh_storage, AccountCache, AccountLayout, JsonDirectory, LastSelected, Session,
+    Storage,
+};
 
 pub struct StorageTask {
     config_dir: String,
