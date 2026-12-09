@@ -231,10 +231,11 @@ fn stable_release(release: &Value) -> Result<(&str, Version<'_>)> {
         .context("Invalid release metadata")?;
     let parsed = Version::parse(version).context("Invalid release metadata")?;
     ensure!(
-        release["tag"]
-            .as_str()
-            .and_then(|tag| tag.strip_prefix('v'))
-            == Some(version),
+        parsed.channel == Channel::Stable
+            && release["tag"]
+                .as_str()
+                .and_then(|tag| tag.strip_prefix('v'))
+                == Some(version),
         "Invalid release metadata"
     );
     Ok((version, parsed))
@@ -460,6 +461,20 @@ mod tests {
             transport.requests(),
             vec![(LATEST.to_owned(), CHECK_TIMEOUT); 2]
         );
+    }
+
+    #[tokio::test]
+    async fn stable_rejects_beta_metadata_from_the_latest_release_endpoint() {
+        let transport = FixtureTransport::default().route(
+            LATEST,
+            json!({"tag": "v1.7.0-beta.1", "version": "1.7.0-beta.1"}).to_string(),
+        );
+        let error = transport
+            .check("1.6.1", DesktopPlatform::Macos)
+            .await
+            .unwrap_err();
+        assert_eq!(error.to_string(), "Invalid release metadata");
+        assert_eq!(transport.requests(), [(LATEST.to_owned(), CHECK_TIMEOUT)]);
     }
 
     #[tokio::test]
