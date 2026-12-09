@@ -66,7 +66,7 @@ mod native {
             version,
         )?;
         // The detached swap owns the staging directory after it has accepted the handoff.
-        root.keep();
+        let _ = root.keep();
         Ok(())
     }
 
@@ -447,6 +447,7 @@ mod native {
         use super::*;
         use crate::updater_release::scoop_managed;
         use std::{
+            ffi::OsStr,
             os::windows::{fs::MetadataExt, process::CommandExt},
             thread,
             time::{Duration, Instant},
@@ -544,6 +545,34 @@ mod native {
             let ready = root.join("ready");
             let acknowledgement = root.join("ack");
             fs::write(&script, SWAP).context("Could not write the update script")?;
+            let pid = std::process::id().to_string();
+            launch_script(
+                &script,
+                &[
+                    OsStr::new("-AppPid"),
+                    OsStr::new(&pid),
+                    OsStr::new("-Target"),
+                    target.as_os_str(),
+                    OsStr::new("-Staged"),
+                    staged.as_os_str(),
+                    OsStr::new("-Root"),
+                    root.as_os_str(),
+                    OsStr::new("-Marker"),
+                    marker.as_os_str(),
+                    OsStr::new("-Version"),
+                    OsStr::new(version),
+                ],
+                &ready,
+                &acknowledgement,
+            )
+        }
+
+        fn launch_script(
+            script: &Path,
+            arguments: &[&OsStr],
+            ready: &Path,
+            acknowledgement: &Path,
+        ) -> Result<()> {
             let mut child = isolated(
                 Command::new(system_directory().join(r"WindowsPowerShell\v1.0\powershell.exe"))
                     .creation_flags(CREATE_NO_WINDOW)
@@ -555,22 +584,11 @@ mod native {
                         "-File",
                     ])
                     .arg(script)
-                    .arg("-AppPid")
-                    .arg(std::process::id().to_string())
-                    .arg("-Target")
-                    .arg(target)
-                    .arg("-Staged")
-                    .arg(staged)
-                    .arg("-Root")
-                    .arg(root)
-                    .arg("-Marker")
-                    .arg(marker)
+                    .args(arguments)
                     .arg("-Ready")
-                    .arg(&ready)
+                    .arg(ready)
                     .arg("-Ack")
-                    .arg(&acknowledgement)
-                    .arg("-Version")
-                    .arg(version),
+                    .arg(acknowledgement),
             )
             .spawn()
             .context("Could not start the update script")?;
@@ -586,7 +604,7 @@ mod native {
                     Err(error) => break Err(error).context("Could not check the update script"),
                 }
                 if ready.is_file() {
-                    break fs::write(&acknowledgement, "")
+                    break fs::write(acknowledgement, "")
                         .context("Could not acknowledge the update script");
                 }
                 if Instant::now() >= deadline {
@@ -604,6 +622,98 @@ mod native {
         #[cfg(test)]
         mod tests {
             use super::*;
+
+            const HANDOFF_FIXTURE_DIRECTORY: &str = "AWSESH_TEST_HANDOFF_DIRECTORY";
+            const HANDOFF_FIXTURE_SCRIPT: &str = "AWSESH_TEST_HANDOFF_SCRIPT";
+
+            #[test]
+            fn native_powershell_handoff_outlives_the_parent_and_rejects_early_exit() -> Result<()>
+            {
+                let directory = tempfile::Builder::new().prefix("sesh handoff ").tempdir()?;
+                let (_, module) = module_path!().split_once("::").context("fixture module")?;
+                let fixture = format!("{module}::run_powershell_fixture");
+                let parent = |name: &str, body: &str| {
+                    let root = directory.path().join(name);
+                    fs::create_dir(&root)?;
+                    fs::write(root.join("fixture.ps1"), body)?;
+                    let result = Command::new(env::current_exe()?)
+                        .args(["--ignored", "--exact", &fixture, "--nocapture"])
+                        .env(HANDOFF_FIXTURE_DIRECTORY, &root)
+                        .env(HANDOFF_FIXTURE_SCRIPT, name)
+                        .output()?;
+                    ensure!(
+                        result.status.success(),
+                        "Fixture parent failed: {}\n{}\n{}",
+                        result.status,
+                        String::from_utf8_lossy(&result.stdout),
+                        String::from_utf8_lossy(&result.stderr)
+                    );
+                    Ok::<_, anyhow::Error>(root)
+                };
+                let root = parent(
+                    "accepted",
+                    r#"
+param([int]$AppPid, [string]$Completed, [string]$Ready, [string]$Ack)
+$ErrorActionPreference = 'Stop'
+$process = Get-Process -Id $AppPid
+$null = $process.Handle
+[IO.File]::WriteAllText($Ready, '')
+$deadline = (Get-Date).AddSeconds(10)
+while (-not (Test-Path -LiteralPath $Ack)) {
+  if ((Get-Date) -ge $deadline) { exit 2 }
+  Start-Sleep -Milliseconds 50
+}
+if (-not $process.WaitForExit(10000)) { exit 3 }
+[IO.File]::WriteAllText($Completed, '')
+"#,
+                )?;
+                assert!(root.join("ready").is_file());
+                assert!(root.join("ack").is_file());
+                let completed = root.join("completed");
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !completed.is_file() && Instant::now() < deadline {
+                    thread::sleep(Duration::from_millis(50));
+                }
+                assert!(completed.is_file(), "PowerShell did not survive its parent");
+
+                let rejected = parent("rejected", "exit 7")?;
+                assert!(rejected.join("rejected").is_file());
+                assert!(!rejected.join("ready").exists());
+                assert!(!rejected.join("ack").exists());
+                assert!(!rejected.join("completed").exists());
+                Ok(())
+            }
+
+            #[test]
+            #[ignore = "fixture subprocess for native_powershell_handoff"]
+            fn run_powershell_fixture() -> Result<()> {
+                let root = PathBuf::from(
+                    env::var_os(HANDOFF_FIXTURE_DIRECTORY).context("missing fixture directory")?,
+                );
+                let pid = std::process::id().to_string();
+                let result = launch_script(
+                    &root.join("fixture.ps1"),
+                    &[
+                        OsStr::new("-AppPid"),
+                        OsStr::new(&pid),
+                        OsStr::new("-Completed"),
+                        root.join("completed").as_os_str(),
+                    ],
+                    &root.join("ready"),
+                    &root.join("ack"),
+                );
+                if env::var(HANDOFF_FIXTURE_SCRIPT)?.as_str() == "rejected" {
+                    let error = result.expect_err("an early exit cannot authorize restart");
+                    assert!(
+                        error.to_string().contains("exited before it was ready"),
+                        "{error}"
+                    );
+                    fs::write(root.join("rejected"), "")?;
+                } else {
+                    result?;
+                }
+                Ok(())
+            }
 
             #[test]
             fn native_layout_and_scoop_installations_are_distinguished() -> Result<()> {
