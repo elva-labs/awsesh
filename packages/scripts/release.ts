@@ -92,7 +92,8 @@ export async function getRelease(tag: string) {
       || !("size" in asset) || typeof asset.size !== "number") {
       throw new Error(`Invalid asset metadata for ${tag}`)
     }
-    return { name: asset.name, size: asset.size }
+    return { name: asset.name, size: asset.size,
+      digest: "digest" in asset && typeof asset.digest === "string" ? asset.digest : undefined }
   })
   return { draft: release.draft, prerelease: release.prerelease, commit: release.target_commitish, assets }
 }
@@ -101,6 +102,16 @@ export async function digest(file: string, algorithm = "sha256") {
   const hash = createHash(algorithm)
   for await (const buffer of createReadStream(file)) hash.update(buffer)
   return hash.digest("hex")
+}
+
+export function uploadedAssetsMatch(
+  assets: { name: string; size: number; digest?: string }[],
+  checksums: ReadonlyMap<string, string>,
+) {
+  return assets.length === checksums.size
+    && new Set(assets.map((asset) => asset.name)).size === checksums.size
+    && assets.every((asset) => checksums.has(asset.name) && asset.size > 0
+      && asset.digest === `sha256:${checksums.get(asset.name)}`)
 }
 
 export async function validateDesktopArchive(file: string, version = Script.version) {
