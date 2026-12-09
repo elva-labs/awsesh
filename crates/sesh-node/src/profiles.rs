@@ -18,13 +18,13 @@ pub async fn native_profiles(
     data_dir: String,
     operation: String,
     args_json: String,
-    endpoints: String,
+    environment: String,
     callback: Option<Callback>,
 ) -> Result<String> {
     let args: Vec<Value> = serde_json::from_str(&args_json).map_err(error)?;
-    let endpoints = serde_json::from_str(&endpoints).map_err(error)?;
+    let environment = serde_json::from_str(&environment).map_err(error)?;
     let sets = ProfileSets::new(
-        ProfileAccess::new(Storage::new(&config_dir, data_dir)).with_sso_endpoints(endpoints),
+        ProfileAccess::new(Storage::new(&config_dir, data_dir)).with_sso_environment(environment),
     );
     let groups = ProfileGroups::new(Path::new(&config_dir).join("profile-groups"));
     let name = || {
@@ -38,7 +38,18 @@ pub async fn native_profiles(
     };
     let value = match operation.as_str() {
         "resolve" => json!(sets.resolve(&bindings(0, false)?).await.map_err(error)?),
-        "credentialProcess" => json!(sets.credential_process(name()?).await.map_err(error)?),
+        "credentialProcess" => {
+            return Ok(match sets.credential_process(name()?).await {
+                Ok(output) => crate::sso::envelope(Ok(json!(output))),
+                Err(sesh_profiles::Error::Access(sesh_profiles::AccessError::Other(source))) => {
+                    match source.downcast::<sesh_sdk::sso::Error>() {
+                        Ok(source) => crate::sso::envelope(Err((*source).into())),
+                        Err(source) => return Err(error(source)),
+                    }
+                }
+                Err(source) => return Err(error(source)),
+            });
+        }
         "withEnvironment" => {
             let callback = callback
                 .ok_or_else(|| Error::new(Status::InvalidArg, "Expected environment callback"))?;

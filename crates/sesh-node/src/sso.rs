@@ -3,7 +3,7 @@ use napi_derive::napi;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sesh_sdk::sso::{
-    self as sesh_sso, Account, AwsClient, Endpoints, Error as SsoError, SsoLoginInfo,
+    self as sesh_sso, Account, Environment, Error as SsoError, Service, SsoLoginInfo,
 };
 use tokio_util::sync::CancellationToken;
 
@@ -32,22 +32,23 @@ impl NativeSsoRequest {
         region: String,
         operation: String,
         args_json: String,
-        endpoint: Option<String>,
+        environment: String,
     ) -> String {
         let result = tokio::select! {
             biased;
             _ = self.cancellation.cancelled() => Err(AdapterError {
-                name: "AbortError",
+                name: "AbortError".into(),
                 message: "Request aborted".into(),
                 status: None,
+                service: None,
             }),
-            result = invoke(region, &operation, &args_json, endpoint.as_deref()) => result,
+            result = invoke(region, &operation, &args_json, &environment) => result,
         };
         envelope(result)
     }
 }
 
-fn envelope(result: Result<Value, AdapterError>) -> String {
+pub(crate) fn envelope(result: Result<Value, AdapterError>) -> String {
     let envelope = match result {
         Ok(result) => json!({ "result": result }),
         Err(error) => json!({ "error": error }),
@@ -80,12 +81,16 @@ async fn invoke(
     region: String,
     operation: &str,
     args: &str,
-    endpoint: Option<&str>,
+    environment: &str,
 ) -> Result<Value, AdapterError> {
-    let client = || match endpoint {
-        // A single call uses either the OIDC or portal client, never both.
-        Some(endpoint) => AwsClient::with_endpoints(&region, endpoint, endpoint),
-        None => AwsClient::with_endpoint_overrides(&region, &Endpoints::default()),
+    let environment: Environment =
+        serde_json::from_str(environment).map_err(|_| AdapterError::invalid_arguments())?;
+    let client = || {
+        let service = match operation {
+            "startSSOLogin" | "pollForToken" => Service::Oidc,
+            _ => Service::Portal,
+        };
+        environment.client(&region, service)
     };
     match operation {
         "startSSOLogin" => {
@@ -131,9 +136,10 @@ async fn invoke(
             }))
         }
         _ => Err(AdapterError {
-            name: "TypeError",
+            name: "TypeError".into(),
             message: "Unknown SSO operation".into(),
             status: None,
+            service: None,
         }),
     }
 }
@@ -225,19 +231,22 @@ impl From<Account> for AccountResult {
 }
 
 #[derive(Serialize)]
-struct AdapterError {
-    name: &'static str,
+pub(crate) struct AdapterError {
+    name: String,
     message: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     status: Option<u16>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    service: Option<Box<sesh_sso::ServiceDetails>>,
 }
 
 impl AdapterError {
     fn invalid_arguments() -> Self {
         Self {
-            name: "TypeError",
+            name: "TypeError".into(),
             message: "Invalid SSO operation arguments".into(),
             status: None,
+            service: None,
         }
     }
 }
@@ -245,32 +254,58 @@ impl AdapterError {
 impl From<SsoError> for AdapterError {
     fn from(error: SsoError) -> Self {
         let message = match error {
-            SsoError::Service { status, code } => {
-                let name = service_error_name(&code);
+            SsoError::Service {
+                status,
+                code,
+                details,
+            } => {
+                let message = ["message", "Message"]
+                    .into_iter()
+                    .find_map(|field| {
+                        details
+                            .fields
+                            .get(field)
+                            .and_then(Value::as_str)
+                            .filter(|value| !value.is_empty())
+                    })
+                    .unwrap_or("UnknownError")
+                    .to_owned();
                 return Self {
-                    name,
-                    message: format!("SSO service returned HTTP {status}"),
+                    name: service_error_name(&code).into(),
+                    message,
                     status: Some(status),
+                    service: Some(details),
                 };
             }
             SsoError::InvalidRegion(_) => "Invalid AWS region",
             SsoError::InvalidEndpoint => "Invalid SSO endpoint",
+            SsoError::Configuration(message) => message,
             SsoError::Request(_) => "SSO HTTP request failed",
             SsoError::InvalidResponse(_) => "Invalid SSO response",
             SsoError::DeviceCodeExpired => "Device code expired - please try again",
-            SsoError::NoCredentials { .. } => "No credentials returned",
+            SsoError::NoCredentials {
+                account_id,
+                role_name,
+            } => {
+                return Self {
+                    name: "Error".into(),
+                    message: format!("No credentials returned for {account_id}/{role_name}"),
+                    status: None,
+                    service: None,
+                }
+            }
             SsoError::InvalidExpiration(_) => "Invalid SSO credential expiration",
         };
         Self {
-            name: "Error",
+            name: "Error".into(),
             message: message.into(),
             status: None,
+            service: None,
         }
     }
 }
 
-fn service_error_name(code: &str) -> &'static str {
-    // Error codes are response data. Only recognized names can cross this boundary.
+fn service_error_name(code: &str) -> &str {
     match code {
         "AccessDeniedException" | "access_denied" => "AccessDeniedException",
         "AuthorizationPendingException" | "authorization_pending" => {
@@ -298,6 +333,14 @@ fn service_error_name(code: &str) -> &'static str {
             "UnsupportedGrantTypeException"
         }
         "ValidationException" => "ValidationException",
-        _ => "Error",
+        _ if !code.is_empty()
+            && code.len() <= 128
+            && code
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')) =>
+        {
+            code
+        }
+        _ => "Unknown",
     }
 }

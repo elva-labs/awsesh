@@ -71,8 +71,8 @@ describe("Full Workflow", () => {
           }
         }
         return Response.json({ message: `Unexpected request: ${url.pathname}` }, { status: 404 });
-      } catch {
-        return Response.json({ code: "InvalidRequestException" }, { status: 400 });
+      } catch (error) {
+        return Response.json({ code: "InvalidRequestException", message: error instanceof Error ? error.message : String(error) }, { status: 400 });
       }
     } });
     previousPortal = process.env.AWS_ENDPOINT_URL_SSO;
@@ -376,7 +376,7 @@ describe("Full Workflow", () => {
     const previousFile = await fs.readFile(file, "utf8");
     const previous = await awsesh.currentSelection.get();
     awsesh.sso.getCredentials = async () => { throw new Error("Credential request failed"); };
-    await expect(workflow.assumeAccessSet("team")).rejects.toThrow("SSO service returned HTTP 400");
+    await expect(workflow.assumeAccessSet("team")).rejects.toThrow("Credential request failed");
     expect(await awsesh.currentSelection.get()).toEqual(previous);
     expect(await fs.readFile(file, "utf8")).toBe(previousFile);
 
@@ -448,7 +448,7 @@ describe("Full Workflow", () => {
     expect(await awsesh.accounts.get(name)).toMatchObject({ accounts: refreshed.accounts.map(({ accountId }) => ({ accountId })) });
 
     awsesh.sso.listAccounts = async () => { throw new Error("Service unavailable"); };
-    await expect(workflow.refreshAccounts(name)).rejects.toThrow("SSO service returned HTTP 400");
+    await expect(workflow.refreshAccounts(name)).rejects.toThrow("Service unavailable");
     expect((await workflow.snapshot(name)).accounts).toEqual(refreshed.accounts);
   });
 

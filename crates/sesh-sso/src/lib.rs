@@ -1,6 +1,8 @@
 //! Asynchronous AWS IAM Identity Center device authorization and portal operations.
 
+mod configuration;
 mod protocol;
+pub use configuration::{Environment, Service};
 
 use std::time::Duration;
 
@@ -67,12 +69,18 @@ pub enum Error {
     InvalidRegion(String),
     #[error("Invalid SSO endpoint")]
     InvalidEndpoint,
+    #[error("{0}")]
+    Configuration(&'static str),
     #[error("SSO HTTP request failed: {0}")]
     Request(#[source] reqwest::Error),
     #[error("Invalid SSO response: {0}")]
     InvalidResponse(#[from] serde_json::Error),
     #[error("SSO service returned HTTP {status} ({code})")]
-    Service { status: u16, code: String },
+    Service {
+        status: u16,
+        code: String,
+        details: Box<ServiceDetails>,
+    },
     #[error("Device code expired - please try again")]
     DeviceCodeExpired,
     #[error("No credentials returned for {account_id}/{role_name}")]
@@ -82,6 +90,17 @@ pub enum Error {
     },
     #[error("Invalid SSO credential expiration: {0}")]
     InvalidExpiration(i64),
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ServiceDetails {
+    pub request_id: Option<String>,
+    pub extended_request_id: Option<String>,
+    pub cf_id: Option<String>,
+    pub attempts: u32,
+    pub total_retry_delay: u64,
+    pub fields: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Clone)]
@@ -156,11 +175,20 @@ impl AwsClient {
         oidc_endpoint: &str,
         portal_endpoint: &str,
     ) -> Result<Self, Error> {
+        Self::with_transport(region, oidc_endpoint, portal_endpoint, Default::default())
+    }
+
+    fn with_transport(
+        region: impl Into<String>,
+        oidc_endpoint: &str,
+        portal_endpoint: &str,
+        options: protocol::TransportOptions,
+    ) -> Result<Self, Error> {
         Ok(Self {
             region: region.into(),
             oidc_endpoint: protocol::parse_endpoint(oidc_endpoint)?,
             portal_endpoint: protocol::parse_endpoint(portal_endpoint)?,
-            transport: Transport::new()?,
+            transport: Transport::new(options)?,
         })
     }
 

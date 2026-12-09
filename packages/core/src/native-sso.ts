@@ -1,11 +1,16 @@
 import { loadNativeFunction } from "./native-addon.js"
+import { serviceException } from "./sso-error.js"
 
-export function ssoEndpoints(): { oidc?: string; portal?: string } {
-  if (process.env.AWS_IGNORE_CONFIGURED_ENDPOINT_URLS?.toLowerCase() === "true") return {}
-  return {
-    oidc: process.env.AWS_ENDPOINT_URL_SSO_OIDC || process.env.AWS_ENDPOINT_URL || undefined,
-    portal: process.env.AWS_ENDPOINT_URL_SSO || process.env.AWS_ENDPOINT_URL || undefined,
-  }
+const transportVariables = [
+  "HOME", "USERPROFILE", "AWS_CONFIG_FILE", "AWS_PROFILE", "AWS_ENDPOINT_URL",
+  "AWS_ENDPOINT_URL_SSO", "AWS_ENDPOINT_URL_SSO_OIDC", "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS",
+  "AWS_USE_FIPS_ENDPOINT", "AWS_USE_DUALSTACK_ENDPOINT", "AWS_MAX_ATTEMPTS", "AWS_CA_BUNDLE",
+  "NODE_EXTRA_CA_CERTS", "SSL_CERT_FILE", "NODE_TLS_REJECT_UNAUTHORIZED",
+  "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY", "http_proxy", "https_proxy", "all_proxy", "no_proxy",
+]
+
+export function ssoEnvironment(): string {
+  return JSON.stringify(Object.fromEntries(transportVariables.map((key) => [key, process.env[key]])))
 }
 
 export async function callNativeSso(
@@ -22,11 +27,9 @@ export async function callNativeSso(
   const cancel = request.cancel.bind(request)
   signal?.addEventListener("abort", cancel, { once: true })
   try {
-    const endpoints = ssoEndpoints()
-    const endpoint = operation === "startSSOLogin" || operation === "pollForToken" ? endpoints.oidc : endpoints.portal
-    const json: unknown = await request.run(region, operation, JSON.stringify(args), endpoint)
+    const json: unknown = await request.run(region, operation, JSON.stringify(args), ssoEnvironment())
     if (signal?.aborted) throw abortError()
-    return decode(json, operation, args)
+    return decodeSso(ssoRecord(JSON.parse(ssoString(json))), operation)
   } finally {
     signal?.removeEventListener("abort", cancel)
   }
@@ -34,27 +37,20 @@ export async function callNativeSso(
 
 export function nativeSsoUrl(operation: string, args: unknown[]): string {
   const call = loadNativeFunction("nativeSsoUrl", "SSO")
-  return ssoString(decode(call(operation, JSON.stringify(args)), operation, args))
+  return ssoString(decodeSso(ssoRecord(JSON.parse(ssoString(call(operation, JSON.stringify(args))))), operation))
 }
 
-function decode(json: unknown, operation: string, args: unknown[]): unknown {
-  const envelope = ssoRecord(JSON.parse(ssoString(json)))
+export function decodeSso(envelope: Record<string, unknown>, operation: string): unknown {
   if ("error" in envelope) {
     const details = ssoRecord(envelope.error)
     const name = ssoString(details.name)
     const message = ssoString(details.message)
-    if (operation === "getRoleCredentials" && name === "Error" && message === "No credentials returned") {
-      throw new Error(`No credentials returned for ${args[1]}/${args[2]}`)
-    }
     if (name === "TypeError") throw new TypeError(message)
-    const error = new Error(message)
     if (typeof details.status === "number") {
-      throw Object.assign(error, {
-        name: name === "Error" ? "Unknown" : name,
-        $metadata: { httpStatusCode: details.status },
-        $fault: details.status >= 500 ? "server" : "client",
-      })
+      const service = operation === "startSSOLogin" || operation === "pollForToken" ? "ssooidc" : "sso"
+      throw serviceException(service, name, message, details.status, details.service)
     }
+    const error = new Error(message)
     error.name = name
     throw error
   }

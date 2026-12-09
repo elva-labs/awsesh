@@ -621,12 +621,17 @@ const data = await storage.read("key")
 ```
 
 `AWSClient` supports endpoint overrides through `AWS_ENDPOINT_URL_SSO`,
-`AWS_ENDPOINT_URL_SSO_OIDC`, or `AWS_ENDPOINT_URL`. Set
-`AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` to disable those overrides.
+`AWS_ENDPOINT_URL_SSO_OIDC`, or `AWS_ENDPOINT_URL`, and shared config endpoints
+in the selected `AWS_PROFILE`. Set `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true`
+to disable endpoint overrides. The transport honors FIPS and dual-stack
+endpoint selection, `AWS_MAX_ATTEMPTS`, proxy variables, and CA bundles.
 `listAccountRoles` accepts an `AbortSignal`.
-Service errors expose their AWS error name and `$metadata.httpStatusCode`.
-Transport settings specific to the AWS JavaScript SDK, including its endpoint
-providers and exception classes, are not part of this native transport.
+Service errors expose AWS names, response fields, and `$metadata`. Modeled
+errors carry the same Smithy shape IDs as the AWS SDK, so current AWS SDK
+`instanceof` checks work without an AWS SDK dependency. Prototype identity and
+the AWS SDK's raw `$response` object are unavailable. The Rust HTTP client's
+connection errors, retry timing, and adaptive retry behavior differ from the
+AWS JavaScript SDK.
 
 ---
 

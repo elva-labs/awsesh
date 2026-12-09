@@ -1,6 +1,6 @@
 import { optional } from "./native-addon.js"
 import { nativeCallback } from "./native-callback.js"
-import { ssoEndpoints } from "./native-sso.js"
+import { decodeSso, ssoEnvironment, ssoRecord, ssoString } from "./native-sso.js"
 import type { AwseshOptions, ProfileBinding, ProfileGroup } from "./types.js"
 
 export interface CredentialProcessOutput {
@@ -14,13 +14,23 @@ export interface CredentialProcessOutput {
 export function createProfileOperations({ configDir, dataDir }: AwseshOptions) {
   function call<T>(operation: string, args: unknown[], callback?: (request: string, payload?: string) => Promise<boolean>) {
     return nativeCallback<T>("nativeProfiles", "profiles", [
-      configDir, dataDir, operation, JSON.stringify(args), JSON.stringify(ssoEndpoints()),
+      configDir, dataDir, operation, JSON.stringify(args), ssoEnvironment(),
     ], callback)
   }
   return {
     profileSets: {
       resolve: (profiles: readonly ProfileBinding[]) => call<(ProfileBinding & { region: string })[]>("resolve", [profiles]),
-      credentialProcess: (binding: string) => call<CredentialProcessOutput>("credentialProcess", [binding]),
+      async credentialProcess(binding: string): Promise<CredentialProcessOutput> {
+        const output = ssoRecord(decodeSso(await call("credentialProcess", [binding]), "credentialProcess"))
+        if (typeof output.Version !== "number") throw new Error("Invalid native credential process response")
+        return {
+          Version: output.Version,
+          AccessKeyId: ssoString(output.AccessKeyId),
+          SecretAccessKey: ssoString(output.SecretAccessKey),
+          SessionToken: ssoString(output.SessionToken),
+          Expiration: ssoString(output.Expiration),
+        }
+      },
       async withEnvironment<T>(
         profiles: readonly ProfileBinding[],
         options: { credentialCommand: readonly string[]; env?: NodeJS.ProcessEnv },

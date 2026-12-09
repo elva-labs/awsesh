@@ -1,4 +1,7 @@
 import { describe, expect, test } from "bun:test";
+import fs from "node:fs/promises";
+import os from "node:os";
+import path from "node:path";
 import { AWSClient } from "../src/client";
 
 describe("AWSClient", () => {
@@ -77,6 +80,58 @@ describe("AWSClient", () => {
       server.stop(true);
       if (previous === undefined) delete process.env.AWS_ENDPOINT_URL_SSO;
       else process.env.AWS_ENDPOINT_URL_SSO = previous;
+    }
+  });
+
+  test("honors shared service endpoints and retains AWS service error details", async () => {
+    const directory = await fs.mkdtemp(path.join(os.tmpdir(), "awsesh-client-test-"));
+    let attempts = 0;
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, fetch(request) {
+      expect(new URL(request.url).pathname).toBe("/portal/assignment/accounts");
+      attempts++;
+      return Response.json({ Message: "Service unavailable", reason: "fixture" }, {
+        status: 503,
+        headers: { "x-amzn-errortype": "FixtureException", "x-amzn-requestid": "request-123" },
+      });
+    } });
+    const settings = {
+      AWS_CONFIG_FILE: path.join(directory, "config"),
+      AWS_PROFILE: "fixture",
+      AWS_ENDPOINT_URL: undefined,
+      AWS_ENDPOINT_URL_SSO: undefined,
+      AWS_MAX_ATTEMPTS: undefined,
+      AWS_USE_FIPS_ENDPOINT: undefined,
+      AWS_USE_DUALSTACK_ENDPOINT: undefined,
+      AWS_IGNORE_CONFIGURED_ENDPOINT_URLS: undefined,
+      HTTPS_PROXY: "http://127.0.0.1:1",
+      https_proxy: "http://127.0.0.1:1",
+    };
+    const previous = new Map(Object.keys(settings).map((name) => [name, process.env[name]]));
+    for (const [name, value] of Object.entries(settings)) {
+      if (value === undefined) delete process.env[name];
+      else process.env[name] = value;
+    }
+    try {
+      await fs.writeFile(settings.AWS_CONFIG_FILE, [
+        "[profile fixture]", "services = local", "max_attempts = 2",
+        "[services local]", "sso =", `  endpoint_url = ${server.url.href}portal`,
+      ].join("\n"));
+      const request = () => new AWSClient("us-east-1").listAccounts("synthetic-token");
+      await expect(request()).rejects.toMatchObject({
+        name: "FixtureException", message: "Service unavailable", reason: "fixture",
+        $fault: "client", $metadata: { attempts: 2, requestId: "request-123", httpStatusCode: 503 },
+      });
+      expect(attempts).toBe(2);
+      process.env.AWS_USE_FIPS_ENDPOINT = "true";
+      await expect(request()).rejects.toThrow("FIPS and custom endpoint are not supported");
+      expect(attempts).toBe(2);
+    } finally {
+      server.stop(true);
+      for (const [name, value] of previous) {
+        if (value === undefined) delete process.env[name];
+        else process.env[name] = value;
+      }
+      await fs.rm(directory, { recursive: true, force: true });
     }
   });
 });
