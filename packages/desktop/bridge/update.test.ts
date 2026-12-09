@@ -17,6 +17,8 @@ for (const scenario of [
   const starts = scenario.mode === "confirmed"
   const interrupted = scenario.mode === "partial"
   const expectedLaunches = interrupted ? ["old"] : starts ? ["new"] : ["new", "old"]
+  // Allow the partial swap to exhaust its 50 copy retries and restore the old files.
+  const windowsProcessTimeout = interrupted ? 30000 : 10000
 
   test.skipIf(process.platform === "win32")(`the macOS swap ${scenario.outcome}`, async () => {
     const work = await mkdtemp(path.join(tmpdir(), "sesh swap "))
@@ -148,13 +150,9 @@ function Get-Date([string]$Format) {
   if ($Format) { Microsoft.PowerShell.Utility\\Get-Date -Format $Format }
   else { (Microsoft.PowerShell.Utility\\Get-Date).AddSeconds($global:Elapsed) }
 }
-# Retry runs to completion for the injected copy failure, even if a fixture
-# assertion fails before the partial executable is written.
 function Start-Sleep([int]$Milliseconds) {
   if ($global:ConfirmationPending) { $global:Elapsed += 61 }
-  elseif ($env:SWAP_SCENARIO -ne 'partial' -or $Milliseconds -ne 200) {
-    Microsoft.PowerShell.Utility\\Start-Sleep -Milliseconds $Milliseconds
-  }
+  else { Microsoft.PowerShell.Utility\\Start-Sleep -Milliseconds $Milliseconds }
 }
 if ($env:SWAP_SCENARIO -eq 'partial') {
   # Put sesh.exe last so that the helper has already been replaced.
@@ -202,7 +200,7 @@ exit $LASTEXITCODE
         },
         stdout: "ignore",
         stderr: "pipe",
-        timeout: 10000,
+        timeout: windowsProcessTimeout,
       })
       const completion = Promise.all([child.exited, new Response(child.stderr).text()])
       let acknowledged = false
@@ -233,5 +231,5 @@ exit $LASTEXITCODE
     } finally {
       await rm(work, { recursive: true, force: true })
     }
-  }, 15000)
+  }, windowsProcessTimeout + 5000)
 }
