@@ -48,4 +48,35 @@ describe("AWSClient", () => {
       expect(client.getRegion()).toBe("eu-west-1");
     });
   });
+
+  test("aborts an in-flight role page through the native transport", async () => {
+    const requested = Promise.withResolvers<void>();
+    const release = Promise.withResolvers<void>();
+    let pages = 0;
+    const server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      pages++;
+      const url = new URL(request.url);
+      if (!url.searchParams.has("next_token")) {
+        return Response.json({ roleList: [{ roleName: "ReadOnly" }], nextToken: "second" });
+      }
+      requested.resolve();
+      await release.promise;
+      return Response.json({ roleList: [{ roleName: "Admin" }], nextToken: "unexpected" });
+    } });
+    const previous = process.env.AWS_ENDPOINT_URL_SSO;
+    process.env.AWS_ENDPOINT_URL_SSO = server.url.href;
+    try {
+      const abort = new AbortController();
+      const pending = new AWSClient("us-east-1").listAccountRoles("synthetic-token", "123456789012", abort.signal);
+      await requested.promise;
+      abort.abort();
+      await expect(pending).rejects.toMatchObject({ name: "AbortError" });
+      expect(pages).toBe(2);
+    } finally {
+      release.resolve();
+      server.stop(true);
+      if (previous === undefined) delete process.env.AWS_ENDPOINT_URL_SSO;
+      else process.env.AWS_ENDPOINT_URL_SSO = previous;
+    }
+  });
 });

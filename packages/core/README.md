@@ -622,6 +622,9 @@ const data = await storage.read("key")
 `AWS_ENDPOINT_URL_SSO_OIDC`, or `AWS_ENDPOINT_URL`. Set
 `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true` to disable those overrides.
 `listAccountRoles` accepts an `AbortSignal`.
+Service errors expose their AWS error name and `$metadata.httpStatusCode`.
+Transport settings specific to the AWS JavaScript SDK, including its endpoint
+providers and exception classes, are not part of this native transport.
 
 ---
 

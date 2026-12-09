@@ -14,7 +14,12 @@ export namespace Storage {
       return text === null ? undefined : JSON.parse(text)
     }
     async function read<T>(key: string): Promise<T | undefined> {
-      return readIfPresent<T>(key).catch(() => undefined)
+      const text = await call<string | null>("readOptional", key)
+      try {
+        return text === null ? undefined : JSON.parse(text)
+      } catch {
+        return undefined
+      }
     }
     async function write<T>(key: string, value: T, atomic: boolean): Promise<void> {
       const text = JSON.stringify(value, null, 2)

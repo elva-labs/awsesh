@@ -86,6 +86,10 @@ fn dispatch_json_directory(
     args: &str,
 ) -> Result<String> {
     match operation {
+        "readOptional" => {
+            let [key] = string_arguments(args)?;
+            encode(directory.read_text(&key).unwrap_or_default())
+        }
         "read" => {
             let [key] = string_arguments(args)?;
             response(directory.read_text(&key))

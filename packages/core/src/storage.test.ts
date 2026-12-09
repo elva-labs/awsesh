@@ -30,6 +30,12 @@ describe("Storage", () => {
       const result = await storage.read<typeof data>("test-key");
       expect(result).toEqual(data);
     });
+
+    test("distinguishes a tolerant read from a strict read of malformed JSON", async () => {
+      await fs.writeFile(path.join(tempDir, "malformed.json"), "{\"");
+      expect(await storage.read("malformed")).toBeUndefined();
+      await expect(storage.readIfPresent("malformed")).rejects.toBeInstanceOf(SyntaxError);
+    });
   });
 
   describe("write", () => {
