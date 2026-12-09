@@ -22,9 +22,12 @@ async function updateHomebrewTap() {
   if (!directory) throw new Error("Verified staged artifacts are required")
   const release = await getRelease(`v${version}`)
   if (!release || release.draft) throw new Error("GitHub assets must be public before updating Homebrew")
+  // Homebrew supports x86-64 Linux hosts without AVX2.
+  const linuxX64Archive = "awsesh-linux-x64-baseline.tar.gz"
+  const macX64Archive = "awsesh-darwin-x64-baseline.zip"
   const arm64Sha = await digest(path.join(directory, "awsesh-linux-arm64.tar.gz"))
-  const x64Sha = await digest(path.join(directory, "awsesh-linux-x64.tar.gz"))
-  const macX64Sha = await digest(path.join(directory, "awsesh-darwin-x64.zip"))
+  const linuxX64Sha = await digest(path.join(directory, linuxX64Archive))
+  const macX64Sha = await digest(path.join(directory, macX64Archive))
   const macArm64Sha = await digest(path.join(directory, "awsesh-darwin-arm64.zip"))
 
   const channel = Script.channel
@@ -44,7 +47,7 @@ async function updateHomebrewTap() {
     "",
     "  on_macos do",
     "    if Hardware::CPU.intel?",
-    `      url "https://github.com/elva-labs/awsesh/releases/download/v${version}/awsesh-darwin-x64.zip"`,
+    `      url "https://github.com/elva-labs/awsesh/releases/download/v${version}/${macX64Archive}"`,
     `      sha256 "${macX64Sha}"`,
     "",
     "      def install",
@@ -65,8 +68,8 @@ async function updateHomebrewTap() {
     "",
     "  on_linux do",
     "    if Hardware::CPU.intel? and Hardware::CPU.is_64_bit?",
-    `      url "https://github.com/elva-labs/awsesh/releases/download/v${version}/awsesh-linux-x64.tar.gz"`,
-    `      sha256 "${x64Sha}"`,
+    `      url "https://github.com/elva-labs/awsesh/releases/download/v${version}/${linuxX64Archive}"`,
+    `      sha256 "${linuxX64Sha}"`,
     "      def install",
     '        bin.install "awsesh"',
     '        bin.install_symlink "awsesh" => "sesh"',
@@ -93,7 +96,7 @@ async function updateHomebrewTap() {
     name: formulaName,
     file: `Formula/${formulaName}.rb`,
     contents: homebrewFormula,
-    checksums: [arm64Sha, x64Sha, macX64Sha, macArm64Sha],
+    checksums: [arm64Sha, linuxX64Sha, macX64Sha, macArm64Sha],
   }]
   if (!Script.preview) {
     const desktopSha = await digest(path.join(directory, desktopArchive))
