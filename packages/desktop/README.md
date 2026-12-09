@@ -37,16 +37,20 @@ exists, the sidebar and Settings offer **Update and restart**, which is also in
 the command palette. Stable builds follow the latest stable release; beta
 builds also see newer betas.
 
-The desktop application downloads the platform archive, rejects it unless it matches the
-release's `SHA256SUMS`, and on macOS also requires a valid Developer ID
-signature from the same team that passes Gatekeeper. Sesh then quits, and a
-separate script waits for it to exit, swaps the new files in and starts Sesh
-again. macOS replaces the whole `Sesh.app`; Windows replaces the files inside
-the install folder. The previous version is kept until the new one starts and
-confirms startup. If a step fails, or the new version has not started
-within a minute, the script restores the previous version and starts it
-instead. The script logs to `sesh-update.log` in the user's temporary
-directory.
+After confirmation, a native worker downloads the platform archive and checks
+it against the release's `SHA256SUMS`. Checks and installation do not use the
+AWS workspace, even when WSL is selected. On macOS, the staged bundle must have
+the expected identifier, executable and release version, pass signature and
+Gatekeeper verification, and match the installed signing team when one is present.
+
+Sesh flushes preferences and quits. A separate script then replaces the whole
+`Sesh.app` on macOS or the packaged files in the portable folder on Windows.
+Windows PowerShell acknowledges the handoff before Sesh quits and relaunches
+Sesh through Explorer. The previous files are kept until the new application
+confirms its version-specific launch marker. If replacement or launch fails,
+or startup is not confirmed within a minute, the script attempts to restore
+and relaunch the previous version. See `sesh-update.log` in the user's temporary
+directory for the outcome.
 
 Homebrew and portable installs update in the app. The cask declares
 `auto_updates`, so `brew upgrade` leaves a self-updated app alone. Sesh never
@@ -228,6 +232,11 @@ Windows package.
   through `sesh-workspace`.
 - `src/update.rs`: update checks, install state and the restart once an update is
   staged.
+- `src/updater_release.rs` and `src/updater_install.rs`: release selection,
+  checksum verification, package and permission checks, staging and launch confirmation.
+- `update/`: the shell and PowerShell swap scripts embedded in the native
+  executable. `bridge/update.test.ts` exercises these same files with disposable
+  installations rather than launching a real app.
 - `build.rs`: Windows icon, application manifest and VERSIONINFO resources.
 - `bridge/`: Bun reference implementation and protocol checks.
 - `script/`: host dispatcher, per-platform packaging, package validation and the
