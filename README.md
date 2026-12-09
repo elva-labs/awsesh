@@ -1,22 +1,12 @@
 # awsesh
 
-A modern AWS SSO session manager based on an SDK, with an interactive TUI, powerful CLI and a desktop app.
+Manage AWS SSO sessions, find accounts and roles, and activate credentials from your terminal or desktop.
 
 ![awsesh hero](assets/hero.png)
 
-## Features
-
-- Interactive terminal UI for managing AWS SSO sessions
-- Interactive CLI if that's more your jam
-- Native desktop app (macOS and Windows) if you prefer to not use the terminal
-- Fast fuzzy search across accounts and roles
-- Multiple SSO profile support
-- Automatic credential management
-- Remappable keybindings
-- Browser integration for quick AWS Console access
-- Shell integration with environment variable exports
-- Reusable SDK for building your own tools
-- XDG Base Directory compliant
+Run `awsesh` to open the interactive picker, or `awsesh --help` for CLI commands.
+Both are part of the same native executable. You can also use the macOS or
+Windows desktop app, or build your own client with the [Rust or TypeScript SDK](#sdks).
 
 ## Installation
 
@@ -31,7 +21,7 @@ brew install awsesh
 
 Download the latest release from the [Releases page](https://github.com/elva-labs/awsesh/releases/latest).
 
-### MacOS Desktop Application
+### macOS Desktop Application
 
 ```sh
 brew install --cask elva-labs/elva/awsesh-desktop
@@ -39,7 +29,7 @@ brew install --cask elva-labs/elva/awsesh-desktop
 
 ### Windows Desktop Application
 
-Now also supports WSL!
+The Windows app supports both local and WSL workspaces.
 
 ```powershell
 scoop bucket add elva https://github.com/elva-labs/scoop-elva
@@ -77,20 +67,35 @@ AWSESH_CORE_PREBUILDS="$PWD/packages/core/src/prebuilds" bun run build:sdk
 
 ---
 
-## Shared Rust implementation
+## Architecture
 
-The terminal client uses OpenTUI and the desktop client uses Rune. Both call the
-same Rust workflow for SSO sign-in, account and role caching, and credential
-activation. The desktop runs local operations in-process. On Windows, selecting
-a WSL workspace routes AWS operations to a bundled Linux executable; it does not
-move desktop appearance settings into WSL.
+The two apps and both SDKs share the same Rust implementation of AWS and storage operations.
 
-The application still uses `$XDG_CONFIG_HOME/awsesh` and
-`$XDG_DATA_HOME/awsesh`, with the existing home-directory defaults. The TypeScript
-SDK keeps its own public interfaces for Node and Bun; see
-[`@awsesh/core`](packages/core/README.md) for native prebuilds and runtime support.
-The [component map](crates/README.md) describes the native boundaries and how
-to verify storage changes using isolated directories.
+```mermaid
+flowchart TD
+    CLI["Terminal commands<br/>sesh / awsesh"] --> Terminal
+    TUI["Interactive terminal UI<br/>OpenTUI"] --> Terminal
+    Terminal["One terminal executable · Rust"] --> Core
+
+    Desktop["Sesh Desktop · Rust / Rune"] -->|macOS or Windows workspace| Core
+    Desktop -->|WSL workspace| Helper["Linux helper · Rust"]
+    Helper --> Core
+
+    RustApp["Your Rust application"] --> RustSDK
+    JSApp["Your Node or Bun application"] --> TS["@awsesh/core<br/>TypeScript SDK"]
+    TS --> Binding["Native binding · Rust"]
+    Binding --> RustSDK["sesh-sdk<br/>Rust SDK"]
+    RustSDK --> Core
+
+    Core["Shared Rust implementation<br/>SSO login · sessions · credentials<br/>profiles · access sets · storage"]
+
+    classDef shared fill:#164e63,stroke:#0891b2,color:#fff
+    class Core shared
+```
+
+Local desktop operations run in-process. When you select a WSL workspace,
+AWS operations run inside that Linux distribution; appearance settings stay on
+Windows. See the [Rust component map](crates/README.md) for the individual crates.
 
 Linux GNU release artifacts must not require symbols newer than `GLIBC_2.17`.
 This is separate from the CPU requirement: the x64 baseline build must also run
@@ -99,13 +104,7 @@ compiler flags.
 
 ## Desktop Application
 
-The native macOS and Windows app is built with [Rune](https://github.com/anomalyco/rune).
-macOS installs through Homebrew; Windows
-installs through Scoop or an unsigned portable ZIP on the Releases page. See
-[packages/desktop/README.md](packages/desktop/README.md) for the package layout
-and build prerequisites.
-
-To build the desktop app for the current platform:
+To build the desktop app for your platform, see the [desktop prerequisites](packages/desktop/README.md) and run:
 
 ```sh
 bun run build:desktop
@@ -168,9 +167,7 @@ View and manage your active credential sessions:
 
 ## CLI
 
-Use awsesh directly from the command line for scripting and automation.
-
-![awsesh tui overview](assets/cli.gif)
+![awsesh CLI walkthrough](assets/cli.gif)
 
 ### Quick Usage
 
@@ -178,16 +175,13 @@ Use awsesh directly from the command line for scripting and automation.
 # Set credentials
 awsesh set
 
-# Set credentials for a specific role
-awsesh set <sso-profile> <account-name> <role-name>
-
-# Select a session, account, and role explicitly
+# Skip the prompts when you know the session, account, and role
 awsesh session <sso-session> <account-name> <role-name>
 
 # Check current identity
 awsesh whoami
 
-# List active sessions
+# List configured SSO sessions
 awsesh sessions
 
 # List cached accounts
@@ -307,7 +301,7 @@ Add this to your shell config for seamless environment variable integration:
 **Bash/Zsh:**
 
 ```bash
-sesh() { # i personally prefer "sesh" over "awsesh"
+sesh() {
     eval "$(command awsesh --eval "$@")"
 }
 ```
@@ -334,11 +328,13 @@ credentials plus session metadata:
 - `AWS_SESSION_TOKEN`
 - `AWS_SESSION_EXPIRATION`
 
-## SDK
+## SDKs
 
-The core functionality is available as a standalone SDK for building your own AWS SSO tools.
+**Rust:** Depend on [`sesh-sdk`](crates/sesh-sdk/) by path. It exposes workflows,
+SSO, credentials, profiles, and storage without Node or a frontend.
 
-### Installation
+**TypeScript:** Install `@awsesh/core` for Node or Bun. It calls the Rust SDK
+through a native addon; your application does not need the `awsesh` executable.
 
 ```sh
 npm install @awsesh/core
@@ -346,38 +342,24 @@ npm install @awsesh/core
 bun add @awsesh/core
 ```
 
-### Quick Start
-
 ```typescript
+import { homedir } from "node:os"
+import { join } from "node:path"
 import { createAwsesh } from "@awsesh/core"
 
+const home = homedir()
 const awsesh = createAwsesh({
-  configDir: "~/.config/awsesh",
-  dataDir: "~/.local/share/awsesh", 
-  awsDir: "~/.aws",
+  configDir: join(process.env.XDG_CONFIG_HOME || join(home, ".config"), "awsesh"),
+  dataDir: join(process.env.XDG_DATA_HOME || join(home, ".local/share"), "awsesh"),
+  awsDir: join(home, ".aws"),
 })
 
-// List SSO sessions
-const sessions = await awsesh.sessions.list()
-
-// Start SSO login
-const session = await awsesh.sessions.get("my-org")
-const loginInfo = await awsesh.sso.startLogin(session)
-console.log(`Open: ${loginInfo.verificationUriComplete}`)
-
-// Poll for token
-const token = await awsesh.sso.pollForToken(session, loginInfo)
-
-// List accounts
-const accounts = await awsesh.sso.listAccounts(session, token.token)
-
-// Get credentials
-const creds = await awsesh.sso.getCredentials(session, token.token, accountId, roleName)
+console.log(await awsesh.sessions.list())
 ```
 
-See the full [SDK Documentation](packages/core/README.md) for detailed API reference.
-
-For a complete working example, see the [awsesh-sdk-example](https://github.com/elva-labs/awsesh-sdk-example) repository.
+See the [TypeScript API reference](packages/core/README.md) or the
+[working example](https://github.com/elva-labs/awsesh-sdk-example) for sign-in,
+account selection, and credential retrieval.
 
 ---
 
