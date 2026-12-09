@@ -3665,6 +3665,7 @@ dependencies = [
  "futures",
  "regex",
  "serde",
+ "serde_json",
  "sesh-core",
  "sesh-credentials",
  "sesh-profile-access",
