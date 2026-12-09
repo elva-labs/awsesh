@@ -1,14 +1,27 @@
 # awsesh
 
-Manage AWS SSO sessions, find accounts and roles, and activate credentials from your terminal or desktop.
+A modern AWS SSO session manager based on an SDK, with an interactive TUI, powerful CLI and a desktop app.
 
 ![awsesh hero](assets/hero.png)
 
-Run `awsesh` to open the interactive picker, or `awsesh --help` for CLI commands.
-Both are part of the same native executable. You can also use the macOS or
-Windows desktop app, or build your own client with the [Rust or TypeScript SDK](#sdks).
+## Features
+
+- Interactive terminal UI for managing AWS SSO sessions
+- Interactive CLI if that's more your jam
+- Native desktop app (macOS and Windows) if you prefer to not use the terminal
+- Fast fuzzy search across accounts and roles
+- Multiple SSO profile support
+- Automatic credential management
+- Remappable keybindings
+- Browser integration for quick AWS Console access
+- Shell integration with environment variable exports
+- Reusable SDK for building your own tools
+- XDG Base Directory compliant
 
 ## Installation
+
+Homebrew, Scoop, and release downloads install published builds. The architecture
+and build instructions below describe the source in this checkout.
 
 ### Homebrew TUI/CLI (macOS/Linux)
 
@@ -20,8 +33,14 @@ brew install awsesh
 ### Pre-built Binaries
 
 Download the latest release from the [Releases page](https://github.com/elva-labs/awsesh/releases/latest).
+Extract `awsesh` (or `awsesh.exe`) from the terminal archive and put it on your
+`PATH`. On Linux, match your architecture and libc (GNU or musl); on x64
+without AVX2, choose a `-baseline` archive. Homebrew also installs `sesh` as a
+symlink to `awsesh`.
 
 ### macOS Desktop Application
+
+Sesh supports Apple Silicon on macOS 13 or later.
 
 ```sh
 brew install --cask elva-labs/elva/awsesh-desktop
@@ -29,7 +48,7 @@ brew install --cask elva-labs/elva/awsesh-desktop
 
 ### Windows Desktop Application
 
-The Windows app supports both local and WSL workspaces.
+On Windows 11 x64, Sesh supports both local and WSL workspaces.
 
 ```powershell
 scoop bucket add elva https://github.com/elva-labs/scoop-elva
@@ -38,14 +57,19 @@ scoop install elva/awsesh-desktop
 
 ### Build from Source
 
-Install [Bun](https://bun.sh) 1.4.4 and Rust 1.99 for native builds.
+The native build uses [Bun](https://bun.sh) 1.4.4, Rust 1.99.0, and a host
+toolchain: Xcode Command Line Tools on macOS, MSVC and the Windows SDK on
+Windows, or a C compiler on GNU/Linux. For musl, x64 needs Zig and ARM64
+needs a native ARM64 builder with `musl-gcc`.
 The terminal build downloads and checks the SHA-256 digest of the pinned
 OpenTUI native library. It requires Python 3 to extract that library.
 
 ```sh
 git clone https://github.com/elva-labs/awsesh.git
 cd awsesh
-bun install
+# Until the Rust migration lands on main:
+git switch feat/shared-rust-core
+bun install --frozen-lockfile
 bun run build
 bun run start --help
 ```
@@ -73,7 +97,7 @@ The two apps and both SDKs share the same Rust implementation of AWS and storage
 
 ```mermaid
 flowchart TD
-    CLI["Terminal commands<br/>sesh / awsesh"] --> Terminal
+    CLI["Terminal commands<br/>awsesh"] --> Terminal
     TUI["Interactive terminal UI<br/>OpenTUI"] --> Terminal
     Terminal["One terminal executable · Rust"] --> Core
 
@@ -104,7 +128,9 @@ compiler flags.
 
 ## Desktop Application
 
-To build the desktop app for your platform, see the [desktop prerequisites](packages/desktop/README.md) and run:
+To build the desktop app, follow the [platform prerequisites](packages/desktop/README.md#development)
+and run the command below. On Windows, packaging also requires `AWSESH_WSL_HELPER`
+to point to the matching Linux x64 musl helper.
 
 ```sh
 bun run build:desktop
@@ -130,8 +156,8 @@ awsesh
 |-----|--------|
 | `j` / `k` or arrows | Navigate up/down |
 | `Enter` | Select item |
-| `Esc` / `Backspace` | Go back |
-| `/` | Start fuzzy search |
+| `Esc` | Go back or clear the current filter |
+| `/` | Filter the current list |
 | `Ctrl+P` | Open command palette |
 | `?` | Show help |
 
@@ -141,10 +167,10 @@ awsesh
 
 | Key | Action |
 |-----|--------|
-| `n` | Add new SSO profile |
+| `a` | Add new SSO session |
 | `e` | Edit selected profile |
 | `d` | Delete selected profile |
-| `o` | Open SSO dashboard in browser |
+| `s` | Open access sets |
 
 ### Account & Role Selection
 
@@ -152,10 +178,10 @@ awsesh
 
 | Key | Action |
 |-----|--------|
-| `r` | Set custom region for account |
+| `r` | View roles for the selected account |
 | `R` | Refresh account list |
-| `b` | Open account in AWS Console |
-| `p` | Set custom profile name |
+| `o` | Choose a role to open in the AWS Console |
+| `Ctrl+P` | Find **Set Region** or **Set CLI Profile** |
 
 ### Active Sessions
 
@@ -175,8 +201,8 @@ View and manage your active credential sessions:
 # Set credentials
 awsesh set
 
-# Skip the prompts when you know the session, account, and role
-awsesh session <sso-session> <account-name> <role-name>
+# Example: use the Engineering session's ReadOnly role in the Payments account
+awsesh session Engineering Payments ReadOnly
 
 # Check current identity
 awsesh whoami
@@ -197,8 +223,8 @@ awsesh accounts --cached
 | `awsesh whoami` | Show the current role or access set recorded by awsesh |
 | `awsesh sessions` | List configured SSO sessions |
 | `awsesh accounts [session]` | List AWS accounts; use `--cached` to read only local data |
-| `awsesh credentials` | List credentials in ~/.aws/credentials |
-| `awsesh session <sso> <account> [role]` | Select credentials directly |
+| `awsesh credentials` | List active credentials tracked by awsesh |
+| `awsesh session <sso> <account> [role]` | Use a cached SSO login; omit the role only if the last selection matches this session and account |
 | `awsesh auth <sso>` | Authenticate with SSO |
 | `awsesh access-set list/define/replace/remove/exec` | Manage and assume saved AWS access sets |
 | `awsesh migrate` | Migrate from old awsesh config |
@@ -207,12 +233,12 @@ awsesh accounts --cached
 
 ### Options
 
-```sh
+```text
 awsesh [options]
 
 Options:
   -e, --eval              Output environment variables for shell eval
-  -b, --browser           Open AWS Console in browser
+  -b, --browser           Open the AWS Console for the active default profile
       --licenses          Print bundled license notices
   -v, --version           Show version
   -h, --help              Show help
@@ -223,10 +249,10 @@ Options:
 
 ### Access Sets
 
-- **Desktop:** Choose **Access sets** in the sidebar, then **Create set** or select
+- **Desktop:** Choose **Access sets** in the sidebar, then **Create access set** or select
   an existing set. Use **Add profile**, **Edit**, or **Remove** to manage its
   aliases. Double-click a saved set to assume it, or right-click it for
-  **Assume**, **Rename**, and **Delete**. Assuming obtains credentials for each
+  **Assume set**, **Edit access set…** (including rename), or **Delete access set…**. Assuming obtains credentials for each
   member under its alias.
 - **TUI:** Press `s` on the sessions screen. Press `a` to create a set, or
   `Enter` to inspect one. Inside a set, `a` adds a profile and `Enter` on a
@@ -259,8 +285,8 @@ aws --profile dev sts get-caller-identity
 aws --profile prod-read sts get-caller-identity
 ```
 
-Pass `--` followed by a command to assume the set, run the command once, and
-return its exit status:
+Pass `--` followed by a command to write the profiles to your normal AWS files,
+run the command once, and return its exit status:
 
 ```sh
 awsesh access-set exec delivery -- aws --profile dev sts get-caller-identity
@@ -296,26 +322,33 @@ a saved definition. `awsesh access-sets` and `awsesh profiles` are aliases.
 
 ### Shell Integration
 
-Add this to your shell config for seamless environment variable integration:
+To select a role in the picker and apply its exports to your current shell, add
+one of these helpers to your shell config. Use `awsesh` directly for commands
+that print listings or help.
 
 **Bash/Zsh:**
 
 ```bash
-sesh() {
-    eval "$(command awsesh --eval "$@")"
+awsesh_pick() {
+    local exports
+    exports=$(command awsesh --eval) || return "$?"
+    eval "$exports"
 }
 ```
 
 **Fish:**
 
 ```fish
-function sesh
-    eval (env SHELL=(status fish-path) awsesh --eval $argv | string collect)
+function awsesh_pick
+    set -l exports (env SHELL=(status fish-path) awsesh --eval)
+    or return $status
+    eval (string join \n -- $exports)
 end
 ```
 
-When you use `--eval` to select an individual role, awsesh exports AWS
-credentials plus session metadata:
+Selecting an individual role writes credentials and emits shell exports for the
+credentials and session metadata. For shell-scoped access sets, use
+`access-set exec --eval` as shown above.
 
 - `AWS_PROFILE`
 - `AWSESH_ACCOUNT_ID`
@@ -333,8 +366,10 @@ credentials plus session metadata:
 **Rust:** Depend on [`sesh-sdk`](crates/sesh-sdk/) by path. It exposes workflows,
 SSO, credentials, profiles, and storage without Node or a frontend.
 
-**TypeScript:** Install `@awsesh/core` for Node or Bun. It calls the Rust SDK
-through a native addon; your application does not need the `awsesh` executable.
+**TypeScript:** Install `@awsesh/core` for Node 20+ or Bun. In this source tree,
+the TypeScript package calls the Rust SDK through a native addon; your application
+does not need the `awsesh` executable. The install commands use the published
+package, not your local build.
 
 ```sh
 npm install @awsesh/core
@@ -357,16 +392,18 @@ const awsesh = createAwsesh({
 console.log(await awsesh.sessions.list())
 ```
 
-See the [TypeScript API reference](packages/core/README.md) or the
-[working example](https://github.com/elva-labs/awsesh-sdk-example) for sign-in,
-account selection, and credential retrieval.
+See the [TypeScript SDK quick start](packages/core/README.md#quick-start) for
+sign-in, account selection, and credential retrieval. The separate
+[example app](https://github.com/elva-labs/awsesh-sdk-example) pins its own SDK
+version; it does not automatically use this checkout.
 
 ---
 
 ## Themes
 
-Awsesh includes 35 themes shared by the TUI and native desktop app. The TUI's system
-theme uses your terminal colors; desktop uses its native palette. Both discover
+Awsesh includes 35 named themes shared by the TUI and native desktop app, plus
+`system`. The TUI uses terminal colors when the terminal supplies them; desktop
+uses its native palette in system mode. Both discover
 custom JSON definitions in `~/.config/awsesh/themes/`, with independent selections.
 In the TUI, open **Settings → Theme** and move through the list to preview each
 theme. Select one to save it, or dismiss the picker to restore your previous colors.
@@ -389,7 +426,7 @@ awsesh migrate
 Options:
 
 - `--dry-run` - Preview changes without applying
-- `--force` - Force migration even if config exists
+- `--force` - Migrate even if new-format sessions exist; same-name sessions can be overwritten
 
 The command saves the legacy `awsesh` definitions to `awsesh.bak` beside the
 original, writes JSON session records, and removes `awsesh`, `awsesh-tokens`,
@@ -401,13 +438,13 @@ or `credentials` files when troubleshooting a migration.
 
 ## Configuration
 
-awsesh follows XDG Base Directory specification:
+Set `XDG_CONFIG_HOME`, `XDG_DATA_HOME`, or `XDG_CACHE_HOME` to override these defaults:
 
 | Location | Purpose |
 |----------|---------|
 | `~/.config/awsesh/` | Configuration files |
 | `~/.local/share/awsesh/` | Data storage (tokens, cache, preferences) |
-| `~/.local/share/awsesh/logs/` | Log files |
+| `~/.cache/awsesh/access-sets/` | Scoped access-set configuration |
 
 ### Settings
 
@@ -415,8 +452,8 @@ Access settings via `Ctrl+P` > Settings in the TUI, or edit `~/.config/awsesh/co
 
 ```json
 {
-  "theme": "dark",
-  "logLevel": "info"
+  "theme": "github",
+  "theme_mode": "dark"
 }
 ```
 
@@ -424,16 +461,18 @@ Access settings via `Ctrl+P` > Settings in the TUI, or edit `~/.config/awsesh/co
 
 ## Releases
 
-Choose an unused version and run these steps in the same shell. Never move an
-existing tag or replace staged artifacts.
+Start from a clean checkout with GitHub CLI authenticated for this repository.
+Choose an unused version newer than the base and run these steps in the same
+Bash or Zsh shell. Never move an existing tag or replace staged artifacts.
 
 **1. Prepare a version PR**
 
 ```sh
-version=1.1.3
+read -r version  # Enter an unused version, for example 1.7.0 (without the v prefix).
 
 git fetch origin main
 git switch -c "release/v$version" origin/main
+bun install --frozen-lockfile
 bun run release:prepare "$version"
 git add package.json bun.lock packages/*/package.json packages/desktop/Cargo.{toml,lock} crates/sesh-cli/Cargo.{toml,lock}
 git commit -m "chore(release): prepare v$version"
