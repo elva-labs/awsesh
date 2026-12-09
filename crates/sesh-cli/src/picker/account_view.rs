@@ -26,7 +26,8 @@ pub(super) fn initial_account(snapshot: &Snapshot, favorites_collapsed: bool) ->
 
 pub(super) fn render(picker: &mut Picker, preferred: Option<&str>) {
     let input = picker.input.value();
-    let query = search_text(&input);
+    let mut query = String::new();
+    normalize_search(&input, &mut query);
     let query_changed = picker.filtering && input != picker.account_query;
     if picker.filtering {
         picker.account_query = input;
@@ -140,6 +141,7 @@ fn rows(picker: &Picker, query: &str) -> Vec<chrome::Row> {
     let accounts = &picker.snapshot.accounts;
     let grouped = has_groups(accounts);
     let mut entries = Vec::new();
+    let mut normalized = String::new();
     for account in accounts {
         let group = Group::account(account);
         let role =
@@ -160,6 +162,7 @@ fn rows(picker: &Picker, query: &str) -> Vec<chrome::Row> {
                     Some(&subtitle),
                 ],
                 query,
+                &mut normalized,
             ) else {
                 continue;
             };
@@ -222,17 +225,23 @@ fn rows(picker: &Picker, query: &str) -> Vec<chrome::Row> {
     rows
 }
 
-fn search_text(text: &str) -> String {
-    text.chars()
-        .filter(|character| !character.is_whitespace())
-        .flat_map(char::to_lowercase)
-        .collect()
+fn normalize_search(text: &str, normalized: &mut String) {
+    normalized.clear();
+    normalized.reserve(text.len());
+    for character in text.chars().filter(|character| !character.is_whitespace()) {
+        if character.is_ascii() {
+            normalized.push(character.to_ascii_lowercase());
+        } else {
+            normalized.extend(character.to_lowercase());
+        }
+    }
 }
 
-fn search_score(fields: [Option<&str>; 4], query: &str) -> Option<f64> {
+fn search_score(fields: [Option<&str>; 4], query: &str, normalized: &mut String) -> Option<f64> {
     let mut best = f64::NEG_INFINITY;
     for field in fields.into_iter().flatten() {
-        if let Some(score) = field_score(&search_text(field), query) {
+        normalize_search(field, normalized);
+        if let Some(score) = field_score(normalized, query) {
             if score > -1000.0 {
                 best = best.max((best + score) / 4.0);
             }
