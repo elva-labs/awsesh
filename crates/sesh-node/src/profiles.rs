@@ -24,7 +24,8 @@ pub async fn native_profiles(
     let args: Vec<Value> = serde_json::from_str(&args_json).map_err(error)?;
     let environment = serde_json::from_str(&environment).map_err(error)?;
     let sets = ProfileSets::new(
-        ProfileAccess::new(Storage::new(&config_dir, data_dir)).with_sso_environment(environment),
+        ProfileAccess::new(Storage::new(&config_dir, data_dir).with_tolerant_reads())
+            .with_sso_environment(environment),
     );
     let groups = ProfileGroups::new(Path::new(&config_dir).join("profile-groups"));
     let name = || {
@@ -39,7 +40,8 @@ pub async fn native_profiles(
     let value = match operation.as_str() {
         "resolve" => json!(sets.resolve(&bindings(0, false)?).await.map_err(error)?),
         "credentialProcess" => {
-            return Ok(match sets.credential_process(name()?).await {
+            let binding = args.first().cloned().unwrap_or_default();
+            return Ok(match sets.credential_process_value(binding).await {
                 Ok(output) => crate::sso::envelope(Ok(json!(output))),
                 Err(sesh_profiles::Error::Access(sesh_profiles::AccessError::Other(source))) => {
                     match source.downcast::<sesh_sdk::sso::Error>() {

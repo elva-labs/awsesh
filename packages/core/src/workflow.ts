@@ -219,8 +219,10 @@ export function createWorkflow(awsesh: Awsesh) {
     fetchRoles,
     selectCachedSession: (name: string) => snapshotOperation("selectSession", { name, cachedOnly: true }),
     selectSession: (name: string, refresh?: boolean) => snapshotOperation("selectSession", { name, refresh }),
-    saveSession: (value: SSOSession, creating?: boolean, originalName?: string) =>
-      snapshotOperation("saveSession", { ...value, creating, originalName }),
+    async saveSession(value: SSOSession, creating?: boolean, originalName?: string) {
+      new URL(value.startUrl)
+      return snapshotOperation("saveSession", { ...value, creating, originalName })
+    },
     removeSession: (name: string) => snapshotOperation("removeSession", { name }),
     startLogin: (name: string) => call<{ url: string; code: string }>("startLogin", { name }),
     pollLogin: (name: string) => call<{ complete: boolean }>("pollLogin", { name }),

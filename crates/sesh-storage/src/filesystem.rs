@@ -94,6 +94,16 @@ impl Storage {
             .map(|bytes| serde_json::from_slice(&bytes).map_err(|source| json_error(path, source)))
             .transpose()
     }
+
+    pub(super) fn read_optional_record<T: DeserializeOwned>(
+        &self,
+        path: &Path,
+    ) -> Result<Option<T>> {
+        match self.read(path) {
+            Err(Error::Json { .. } | Error::Io { .. }) if self.tolerant_reads => Ok(None),
+            result => result,
+        }
+    }
 }
 
 impl LockedStorage<'_> {

@@ -222,6 +222,16 @@ describe("createAwsesh", () => {
       const result = await awsesh.lastSelected.get();
       expect(result).toEqual({ session: "prod", account: "main" });
     });
+
+    test("repairs malformed preferences and clears explicitly undefined fields", async () => {
+      const directory = path.join(tempDataDir, "storage", "preference");
+      await fs.mkdir(directory, { recursive: true });
+      await fs.writeFile(path.join(directory, "last-selected.json"), "{");
+      expect(await awsesh.lastSelected.get()).toEqual({});
+      await awsesh.lastSelected.save({ session: "prod", account: "main" });
+      await awsesh.lastSelected.save({ session: undefined, role: "ReadOnly" });
+      expect(await awsesh.lastSelected.get()).toEqual({ account: "main", role: "ReadOnly" });
+    });
   });
 
   describe("lastSession", () => {

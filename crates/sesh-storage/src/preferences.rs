@@ -77,6 +77,25 @@ impl Storage {
         locked.write(&self.preference_path("last-selected"), &current)
     }
 
+    /// Merge supplied keys. An explicit `None` clears that selection.
+    pub fn patch_last_selected(
+        &self,
+        patch: &std::collections::BTreeMap<String, Option<String>>,
+    ) -> Result<()> {
+        let locked = self.lock_for_mutation()?;
+        let mut current = self.last_selected()?;
+        for (field, destination) in [
+            ("session", &mut current.session),
+            ("account", &mut current.account),
+            ("role", &mut current.role),
+        ] {
+            if let Some(value) = patch.get(field) {
+                destination.clone_from(value);
+            }
+        }
+        locked.write(&self.preference_path("last-selected"), &current)
+    }
+
     pub fn last_account(&self, session: &str) -> Result<Option<String>> {
         Ok(self.last_accounts()?.remove(session))
     }
@@ -252,7 +271,9 @@ impl Storage {
     }
 
     fn preference<T: DeserializeOwned + Default>(&self, key: &str) -> Result<T> {
-        Ok(self.read(&self.preference_path(key))?.unwrap_or_default())
+        Ok(self
+            .read_optional_record(&self.preference_path(key))?
+            .unwrap_or_default())
     }
 
     fn session_preference<T: DeserializeOwned + Default>(

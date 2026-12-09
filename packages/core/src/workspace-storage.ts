@@ -74,7 +74,8 @@ export function createStorageOperations({ configDir, dataDir }: AwseshOptions) {
     },
     lastSelected: {
       get: () => call<LastSelected>("lastSelected.get"),
-      save: (selected: Partial<LastSelected>) => write("lastSelected.save", selected),
+      save: (selected: Partial<LastSelected>) => write("lastSelected.save",
+        Object.fromEntries(Object.entries(selected).map(([field, value]) => [field, value ?? null]))),
     },
     lastSession: {
       get: () => get<string>("lastSession.get"),

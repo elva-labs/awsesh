@@ -109,7 +109,7 @@ impl Storage {
     }
 
     pub fn account_cache(&self, name: &str) -> Result<Option<AccountCache>> {
-        if let Some(cache) = self.read(&self.cache_path(name))? {
+        if let Some(cache) = self.read_optional_record(&self.cache_path(name))? {
             return Ok(Some(cache));
         }
         // A legacy filename can resolve to a different name on case-insensitive
@@ -194,7 +194,7 @@ impl Storage {
 
     fn legacy_account_cache(&self, name: &str) -> Result<Option<AccountCache>> {
         match legacy_file(&self.data_path("accounts"), name) {
-            Some(path) => self.read(&path),
+            Some(path) => self.read_optional_record(&path),
             None => Ok(None),
         }
     }

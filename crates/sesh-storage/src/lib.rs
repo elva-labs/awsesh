@@ -68,6 +68,7 @@ pub enum Error {
 pub struct Storage {
     sessions: PathBuf,
     data: PathBuf,
+    tolerant_reads: bool,
 }
 
 impl Storage {
@@ -76,6 +77,7 @@ impl Storage {
         Self {
             sessions: config_dir.as_ref().join("sessions"),
             data: data_dir.as_ref().join("storage"),
+            tolerant_reads: false,
         }
     }
 
@@ -85,7 +87,15 @@ impl Storage {
         Self {
             sessions: directory.clone(),
             data: directory,
+            tolerant_reads: false,
         }
+    }
+
+    /// Treat malformed or unreadable cache and preference records as absent.
+    /// Session records and unsafe filesystem paths still return an error.
+    pub fn with_tolerant_reads(mut self) -> Self {
+        self.tolerant_reads = true;
+        self
     }
 
     fn lock_for_mutation(&self) -> Result<filesystem::LockedStorage<'_>> {
@@ -137,7 +147,7 @@ impl Storage {
 
     fn read_token(&self, start_url: &str) -> Result<Option<TokenCache>> {
         let path = self.token_path(start_url);
-        let token: Option<TokenCache> = self.read(&path)?;
+        let token: Option<TokenCache> = self.read_optional_record(&path)?;
         if token
             .as_ref()
             .is_some_and(|value| value.start_url != start_url)

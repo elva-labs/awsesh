@@ -182,7 +182,16 @@ impl<A: ProfileSessionAccess> ProfileSets<A> {
         let decoded = decoder
             .decode(binding)
             .map_err(Error::InvalidBindingEncoding)?;
-        let profile = ProfileBinding::from_value(serde_json::from_slice(&decoded)?)?;
+        self.credential_process_value(serde_json::from_slice(&decoded)?)
+            .await
+    }
+
+    /// Resolve a decoded binding supplied by a host with its own JSON decoder.
+    pub async fn credential_process_value(
+        &self,
+        binding: serde_json::Value,
+    ) -> Result<CredentialProcessOutput, Error> {
+        let profile = ProfileBinding::from_value(binding)?;
         let session = self.session_for(&profile).await?;
         let token = self.access.get_token(&session.start_url).await?;
         let Some(token) =

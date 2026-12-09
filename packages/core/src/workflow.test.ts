@@ -500,6 +500,7 @@ describe("Full Workflow", () => {
 
   test("interactive workflow validates session and preference inputs before writing", async () => {
     const workflow = createWorkflow(workflowSdk);
+    await expect(workflow.saveSession({ ...sampleSession, startUrl: "invalid" })).rejects.toBeInstanceOf(TypeError);
     await expect(workflow.saveSession({ ...sampleSession, name: "   " })).rejects.toThrow("required");
     await expect(workflow.saveSession({ ...sampleSession, startUrl: "http://example.com" })).rejects.toThrow("HTTPS");
     await expect(workflow.saveSession({ ...sampleSession, ssoRegion: "invalid" })).rejects.toThrow("region");

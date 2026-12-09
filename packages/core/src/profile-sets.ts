@@ -21,7 +21,8 @@ export function createProfileOperations({ configDir, dataDir }: AwseshOptions) {
     profileSets: {
       resolve: (profiles: readonly ProfileBinding[]) => call<(ProfileBinding & { region: string })[]>("resolve", [profiles]),
       async credentialProcess(binding: string): Promise<CredentialProcessOutput> {
-        const output = ssoRecord(decodeSso(await call("credentialProcess", [binding]), "credentialProcess"))
+        const decoded: unknown = JSON.parse(Buffer.from(binding, "base64url").toString("utf8"))
+        const output = ssoRecord(decodeSso(await call("credentialProcess", [decoded]), "credentialProcess"))
         if (typeof output.Version !== "number") throw new Error("Invalid native credential process response")
         return {
           Version: output.Version,

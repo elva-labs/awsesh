@@ -3,8 +3,7 @@ use napi::{Error, Result, Status, Task};
 use napi_derive::napi;
 use serde::{de::DeserializeOwned, Serialize};
 use sesh_sdk::storage::{
-    self as sesh_storage, AccountCache, AccountLayout, JsonDirectory, LastSelected, Session,
-    Storage,
+    self as sesh_storage, AccountCache, AccountLayout, JsonDirectory, Session, Storage,
 };
 
 pub struct StorageTask {
@@ -60,7 +59,7 @@ fn dispatch_storage(
     }
 
     let storage = match data_dir {
-        Some(data_dir) => Storage::new(config_dir, data_dir),
+        Some(data_dir) => Storage::new(config_dir, data_dir).with_tolerant_reads(),
         None => Storage::from_sessions_directory(config_dir),
     };
     dispatch_workspace_storage(&storage, operation, args_json)
@@ -181,8 +180,8 @@ fn dispatch_workspace_storage(
             response(storage.last_selected())
         }
         "lastSelected.save" => {
-            let (selected,): (LastSelected,) = arguments(args_json)?;
-            response(storage.set_last_selected(&selected))
+            let (selected,) = arguments(args_json)?;
+            response(storage.patch_last_selected(&selected))
         }
         "lastSession.get" => {
             no_arguments(args_json)?;
