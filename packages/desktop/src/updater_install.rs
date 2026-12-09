@@ -45,7 +45,8 @@ mod native {
     const PACKAGED_BUILD: &str = "Updates can only be installed from a packaged Sesh build";
 
     pub async fn install(version: &str, asset: &str) -> Result<()> {
-        let executable = env::current_exe().context("Could not locate the running Sesh executable")?;
+        let executable =
+            env::current_exe().context("Could not locate the running Sesh executable")?;
         let target = platform::target(&executable).context(PACKAGED_BUILD)?;
         platform::validate_target(&executable, target)?;
         let root = tempfile::Builder::new()
@@ -57,7 +58,13 @@ mod native {
         fs::create_dir(&extracted).context("Could not create the update extraction directory")?;
         let staged = platform::extract(&archive, &extracted, target, version)?;
         fs::remove_file(archive).context("Could not remove the downloaded archive")?;
-        platform::start_swap(target, &staged, root.path(), &platform::marker(target), version)?;
+        platform::start_swap(
+            target,
+            &staged,
+            root.path(),
+            &platform::marker(target),
+            version,
+        )?;
         // The detached swap owns the staging directory after it has accepted the handoff.
         root.keep();
         Ok(())
@@ -82,7 +89,7 @@ mod native {
                     .modified()
                     .ok()
                     .and_then(|modified| modified.elapsed().ok())
-                    .is_ok_and(|age| age <= std::time::Duration::from_secs(60))
+                    .is_some_and(|age| age <= std::time::Duration::from_secs(60))
         }) && platform::has_legacy_backup(target)
         {
             remove_marker(marker, "");
@@ -99,7 +106,9 @@ mod native {
     }
 
     fn writable(path: &Path) -> bool {
-        tempfile::NamedTempFile::new_in(path).and_then(|probe| probe.close()).is_ok()
+        tempfile::NamedTempFile::new_in(path)
+            .and_then(|probe| probe.close())
+            .is_ok()
     }
 
     fn require_writable(
@@ -115,7 +124,10 @@ mod native {
     }
 
     fn isolated(command: &mut Command) -> &mut Command {
-        command.stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null())
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
     }
 
     fn run(command: &mut Command) -> Result<Output> {
@@ -151,6 +163,7 @@ mod native {
                 && binaries.file_name()? == "MacOS"
                 && contents.file_name()? == "Contents"
                 && bundle.extension()? == "app"
+                && fs::symlink_metadata(bundle).is_ok_and(|metadata| metadata.is_dir())
                 && contents.join("Info.plist").is_file())
             .then_some(bundle)
         }
@@ -165,7 +178,10 @@ mod native {
 
         // Keep the new and previous bundles on the same filesystem for atomic renames.
         pub fn staging_parent(target: &Path) -> Result<PathBuf> {
-            target.parent().map(Path::to_path_buf).context(PACKAGED_BUILD)
+            target
+                .parent()
+                .map(Path::to_path_buf)
+                .context(PACKAGED_BUILD)
         }
 
         pub fn marker(target: &Path) -> PathBuf {
@@ -200,9 +216,11 @@ mod native {
             key: &str,
             execute: impl Fn(&mut Command) -> Result<Output>,
         ) -> Result<String> {
-            let output = execute(Command::new("/usr/bin/plutil")
-                .args(["-extract", key, "raw", "-o", "-"])
-                .arg(bundle.join("Contents/Info.plist")))?;
+            let output = execute(
+                Command::new("/usr/bin/plutil")
+                    .args(["-extract", key, "raw", "-o", "-"])
+                    .arg(bundle.join("Contents/Info.plist")),
+            )?;
             Ok(String::from_utf8(output.stdout)?.trim().to_owned())
         }
 
@@ -210,9 +228,11 @@ mod native {
             bundle: &Path,
             execute: impl Fn(&mut Command) -> Result<Output>,
         ) -> Result<Option<String>> {
-            let output = execute(Command::new("/usr/bin/codesign")
-                .args(["-dv", "--verbose=2"])
-                .arg(bundle))?;
+            let output = execute(
+                Command::new("/usr/bin/codesign")
+                    .args(["-dv", "--verbose=2"])
+                    .arg(bundle),
+            )?;
             Ok(String::from_utf8_lossy(&output.stderr)
                 .lines()
                 .find_map(|line| line.strip_prefix("TeamIdentifier="))
@@ -220,8 +240,16 @@ mod native {
                 .map(str::to_owned))
         }
 
-        pub fn extract(archive: &Path, extracted: &Path, target: &Path, version: &str) -> Result<PathBuf> {
-            run(Command::new("/usr/bin/ditto").args(["-x", "-k"]).arg(archive).arg(extracted))?;
+        pub fn extract(
+            archive: &Path,
+            extracted: &Path,
+            target: &Path,
+            version: &str,
+        ) -> Result<PathBuf> {
+            run(Command::new("/usr/bin/ditto")
+                .args(["-x", "-k"])
+                .arg(archive)
+                .arg(extracted))?;
             let staged = extracted.join("Sesh.app");
             verify_bundle(&staged, target, version, run)?;
             Ok(staged)
@@ -241,8 +269,16 @@ mod native {
                     && staged.join("Contents/MacOS/sesh").is_file(),
                 "The downloaded update is not the expected Sesh release"
             );
-            execute(Command::new("/usr/bin/codesign").args(["--verify", "--deep", "--strict"]).arg(staged))?;
-            execute(Command::new("/usr/sbin/spctl").args(["--assess", "--type", "execute"]).arg(staged))?;
+            execute(
+                Command::new("/usr/bin/codesign")
+                    .args(["--verify", "--deep", "--strict"])
+                    .arg(staged),
+            )?;
+            execute(
+                Command::new("/usr/sbin/spctl")
+                    .args(["--assess", "--type", "execute"])
+                    .arg(staged),
+            )?;
             if let Some(team) = team_identifier(target, &execute)? {
                 ensure!(
                     team_identifier(staged, execute)?.as_deref() == Some(team.as_str()),
@@ -252,29 +288,37 @@ mod native {
             Ok(())
         }
 
-        pub fn start_swap(target: &Path, staged: &Path, root: &Path, marker: &Path, version: &str) -> Result<()> {
+        pub fn start_swap(
+            target: &Path,
+            staged: &Path,
+            root: &Path,
+            marker: &Path,
+            version: &str,
+        ) -> Result<()> {
             let script = root.join("swap.sh");
             fs::write(&script, SWAP).context("Could not write the update script")?;
-            isolated(Command::new("/bin/sh")
-                .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
-                .arg(script)
-                .arg(std::process::id().to_string())
-                .arg(target)
-                .arg(staged)
-                .arg(root)
-                .arg(marker)
-                .arg(version)
-                .process_group(0))
-                .spawn()
-                .context("Could not start the update script")?;
+            isolated(
+                Command::new("/bin/sh")
+                    .env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin")
+                    .arg(script)
+                    .arg(std::process::id().to_string())
+                    .arg(target)
+                    .arg(staged)
+                    .arg(root)
+                    .arg(marker)
+                    .arg(version)
+                    .process_group(0),
+            )
+            .spawn()
+            .context("Could not start the update script")?;
             Ok(())
         }
 
         #[cfg(test)]
         mod tests {
             use super::*;
-            use std::{cell::RefCell, process::ExitStatus};
             use std::os::unix::process::ExitStatusExt;
+            use std::{cell::RefCell, process::ExitStatus};
 
             fn bundle(path: &Path, id: &str, version: &str, executable: &str) -> Result<PathBuf> {
                 let contents = path.join("Contents");
@@ -310,10 +354,9 @@ mod native {
                 );
                 validate_target(&binary, &app)?;
                 for denied in [root.path(), app.as_path()] {
-                    let error = require_writable(&[root.path(), &app], BREW_COMMAND, |path| {
-                        path != denied
-                    })
-                    .expect_err("either location must be writable");
+                    let error =
+                        require_writable(&[root.path(), &app], BREW_COMMAND, |path| path != denied)
+                            .expect_err("either location must be writable");
                     assert_eq!(
                         error.to_string(),
                         "Sesh cannot replace itself here. Update with: brew upgrade --cask awsesh-desktop"
@@ -366,7 +409,9 @@ mod native {
                 assert!(verify("TEAM1", Some("--assess")).is_err());
                 assert_eq!(operations.take(), ["--verify", "--assess"]);
                 assert_eq!(
-                    verify("TEAM2", None).expect_err("developer must match").to_string(),
+                    verify("TEAM2", None)
+                        .expect_err("developer must match")
+                        .to_string(),
                     "The downloaded update is signed by a different developer"
                 );
                 assert_eq!(operations.take(), ["--verify", "--assess", "-dv", "-dv"]);
@@ -375,7 +420,8 @@ mod native {
             }
 
             #[test]
-            fn legacy_marker_requires_the_old_helper_backup_next_to_the_current_release() -> Result<()> {
+            fn legacy_marker_requires_the_old_helper_backup_next_to_the_current_release()
+            -> Result<()> {
                 let root = tempfile::tempdir()?;
                 let app = root.path().join("Sesh.app");
                 let previous = root.path().join(".sesh-update-previous.app");
@@ -414,7 +460,10 @@ mod native {
 
         pub fn target(executable: &Path) -> Option<&Path> {
             let directory = executable.parent()?;
-            (executable.file_name()?.to_str()?.eq_ignore_ascii_case("sesh.exe")
+            (executable
+                .file_name()?
+                .to_str()?
+                .eq_ignore_ascii_case("sesh.exe")
                 && directory.join("LICENSE").is_file()
                 && directory.join("awsesh-sdk-linux-x64").is_file())
             .then_some(directory)
@@ -446,13 +495,23 @@ mod native {
         }
 
         fn system_directory() -> PathBuf {
-            env::var_os("SystemRoot").map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from).join("System32")
+            env::var_os("SystemRoot")
+                .map_or_else(|| PathBuf::from(r"C:\Windows"), PathBuf::from)
+                .join("System32")
         }
 
-        pub fn extract(archive: &Path, extracted: &Path, _target: &Path, _version: &str) -> Result<PathBuf> {
+        pub fn extract(
+            archive: &Path,
+            extracted: &Path,
+            _target: &Path,
+            _version: &str,
+        ) -> Result<PathBuf> {
             run(Command::new(system_directory().join("tar.exe"))
                 .creation_flags(CREATE_NO_WINDOW)
-                .arg("-xf").arg(archive).arg("-C").arg(extracted))?;
+                .arg("-xf")
+                .arg(archive)
+                .arg("-C")
+                .arg(extracted))?;
             let staged = extracted.join("Sesh");
             ensure!(
                 fs::symlink_metadata(&staged).is_ok_and(|metadata| metadata.is_dir()
@@ -461,8 +520,9 @@ mod native {
             );
             for name in PACKAGE_FILES {
                 ensure!(
-                    fs::symlink_metadata(staged.join(name)).is_ok_and(|metadata| metadata.is_file()
-                        && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0),
+                    fs::symlink_metadata(staged.join(name))
+                        .is_ok_and(|metadata| metadata.is_file()
+                            && metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0),
                     "The downloaded update is missing {name}"
                 );
             }
@@ -473,36 +533,61 @@ mod native {
             Ok(staged)
         }
 
-        pub fn start_swap(target: &Path, staged: &Path, root: &Path, marker: &Path, version: &str) -> Result<()> {
+        pub fn start_swap(
+            target: &Path,
+            staged: &Path,
+            root: &Path,
+            marker: &Path,
+            version: &str,
+        ) -> Result<()> {
             let script = root.join("swap.ps1");
             let ready = root.join("ready");
             let acknowledgement = root.join("ack");
             fs::write(&script, SWAP).context("Could not write the update script")?;
-            let mut child = isolated(Command::new(system_directory().join(r"WindowsPowerShell\v1.0\powershell.exe"))
-                .creation_flags(CREATE_NO_WINDOW)
-                .args(["-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File"])
-                .arg(script)
-                .arg("-AppPid").arg(std::process::id().to_string())
-                .arg("-Target").arg(target)
-                .arg("-Staged").arg(staged)
-                .arg("-Root").arg(root)
-                .arg("-Marker").arg(marker)
-                .arg("-Ready").arg(&ready)
-                .arg("-Ack").arg(&acknowledgement)
-                .arg("-Version").arg(version))
-                .spawn()
-                .context("Could not start the update script")?;
+            let mut child = isolated(
+                Command::new(system_directory().join(r"WindowsPowerShell\v1.0\powershell.exe"))
+                    .creation_flags(CREATE_NO_WINDOW)
+                    .args([
+                        "-NoProfile",
+                        "-NonInteractive",
+                        "-ExecutionPolicy",
+                        "Bypass",
+                        "-File",
+                    ])
+                    .arg(script)
+                    .arg("-AppPid")
+                    .arg(std::process::id().to_string())
+                    .arg("-Target")
+                    .arg(target)
+                    .arg("-Staged")
+                    .arg(staged)
+                    .arg("-Root")
+                    .arg(root)
+                    .arg("-Marker")
+                    .arg(marker)
+                    .arg("-Ready")
+                    .arg(&ready)
+                    .arg("-Ack")
+                    .arg(&acknowledgement)
+                    .arg("-Version")
+                    .arg(version),
+            )
+            .spawn()
+            .context("Could not start the update script")?;
             let deadline = Instant::now() + Duration::from_secs(10);
             let result = loop {
                 match child.try_wait() {
                     Ok(None) => {}
                     Ok(Some(status)) => {
-                        break Err(anyhow::anyhow!("The update script exited before it was ready: {status}"));
+                        break Err(anyhow::anyhow!(
+                            "The update script exited before it was ready: {status}"
+                        ));
                     }
                     Err(error) => break Err(error).context("Could not check the update script"),
                 }
                 if ready.is_file() {
-                    break fs::write(&acknowledgement, "").context("Could not acknowledge the update script");
+                    break fs::write(&acknowledgement, "")
+                        .context("Could not acknowledge the update script");
                 }
                 if Instant::now() >= deadline {
                     break Err(anyhow::anyhow!("The update script did not become ready"));
@@ -530,7 +615,10 @@ mod native {
                 fs::write(root.path().join("LICENSE"), "")?;
                 assert_eq!(target(&binary), Some(root.path()));
                 assert_eq!(target(&root.path().join("awsesh-sdk.exe")), None);
-                assert_eq!(marker(root.path()), root.path().join(".sesh-update-pending"));
+                assert_eq!(
+                    marker(root.path()),
+                    root.path().join(".sesh-update-pending")
+                );
                 validate_target(&binary, root.path())?;
                 for prefix in ["", "scoop-"] {
                     let manifest = root.path().join(format!("{prefix}manifest.json"));
@@ -538,7 +626,9 @@ mod native {
                     fs::write(&manifest, "{}")?;
                     fs::write(&install, "{}")?;
                     assert_eq!(
-                        validate_target(&binary, root.path()).expect_err("Scoop owns the install").to_string(),
+                        validate_target(&binary, root.path())
+                            .expect_err("Scoop owns the install")
+                            .to_string(),
                         "Scoop manages this installation. Update with: scoop update awsesh-desktop"
                     );
                     fs::remove_file(manifest)?;
