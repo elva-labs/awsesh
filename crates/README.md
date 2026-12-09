@@ -2,6 +2,7 @@
 
 | Component | Responsibility |
 |---|---|
+| `sesh-sdk` | Rust SDK entry point for workflow, SSO, snapshots, credentials, storage, and profiles; usable without Node or a frontend |
 | `sesh-cli`, `sesh-command-service` | OpenTUI, terminal commands, shell exports, and CLI-specific AWS directory selection |
 | `sesh-workflow` | Session, account, credential, and access-set operations used by both native clients |
 | `sesh-core` | Read-only snapshots of application state. Desktop snapshots contain display metadata, not access keys or SSO tokens. |
@@ -11,6 +12,11 @@
 | `sesh-dispatch` | Desktop workflow request dispatch; also builds the Linux executable used for a WSL workspace |
 | `sesh-workspace`, `sesh-appearance` | Desktop workspace selection and WSL transport; local appearance preferences and theme resolution |
 | `sesh-node` | Node-API binding used by the TypeScript SDK on Node and Bun |
+
+Rust callers can depend on `sesh-sdk` by path and construct
+`sesh_sdk::Workflow` with explicit `SnapshotPaths` and an AWS directory.
+The `storage`, `sso`, `credentials`, and `profiles` modules also expose the
+lower-level APIs independently.
 
 The desktop binary is built from `packages/desktop`. On macOS and for the
 Windows-local workspace, Rune calls the workflow in-process. Only a selected
