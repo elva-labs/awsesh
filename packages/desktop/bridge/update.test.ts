@@ -44,7 +44,6 @@ if [ "$version" = new ]; then
 fi
 `, { mode: 0o755 })
       await writeFile(path.join(bin, "pkill"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
-      await writeFile(path.join(bin, "sleep"), "#!/bin/sh\nexit 0\n", { mode: 0o755 })
       if (interrupted) {
         await writeFile(path.join(bin, "mv"), `#!/bin/sh
 if [ "$1" = "$STAGED" ]; then
@@ -57,7 +56,12 @@ exec /bin/mv "$@"
 `, { mode: 0o755 })
       }
 
-      const child = Bun.spawn(["/bin/sh", path.join(scripts, "macos-swap.sh"), absentPid, target, staged, root, marker, version], {
+      // Exercise the real polling loop without a subprocess for each synthetic delay.
+      const wrapper = 'sleep() { :; }; script=$1; shift; . "$script"'
+      const child = Bun.spawn([
+        "/bin/sh", "-c", wrapper, "swap-fixture", path.join(scripts, "macos-swap.sh"),
+        absentPid, target, staged, root, marker, version,
+      ], {
         env: {
           ...process.env,
           PATH: `${bin}:/usr/bin:/bin`,
@@ -144,24 +148,32 @@ function Get-Date([string]$Format) {
   if ($Format) { Microsoft.PowerShell.Utility\\Get-Date -Format $Format }
   else { (Microsoft.PowerShell.Utility\\Get-Date).AddSeconds($global:Elapsed) }
 }
+# Retry runs to completion for the injected copy failure, even if a fixture
+# assertion fails before the partial executable is written.
 function Start-Sleep([int]$Milliseconds) {
   if ($global:ConfirmationPending) { $global:Elapsed += 61 }
-  elseif (-not $global:CopyInterrupted) { Microsoft.PowerShell.Utility\\Start-Sleep -Milliseconds $Milliseconds }
+  elseif ($env:SWAP_SCENARIO -ne 'partial' -or $Milliseconds -ne 200) {
+    Microsoft.PowerShell.Utility\\Start-Sleep -Milliseconds $Milliseconds
+  }
 }
 if ($env:SWAP_SCENARIO -eq 'partial') {
-  # Put sesh.exe last regardless of the filesystem's enumeration order.
+  # Put sesh.exe last so that the helper has already been replaced.
   function Get-ChildItem([string]$LiteralPath, [switch]$File) {
-    Microsoft.PowerShell.Management\\Get-ChildItem -LiteralPath $LiteralPath -File:$File | Sort-Object Name
+    foreach ($Name in 'awsesh-sdk-linux-x64', 'LICENSE', 'sesh.exe') {
+      Microsoft.PowerShell.Management\\Get-Item -LiteralPath (Join-Path $LiteralPath $Name)
+    }
   }
   function Copy-Item([string]$LiteralPath, [string]$Destination, [switch]$Force) {
     if ($LiteralPath -eq (Join-Path $env:STAGED 'sesh.exe')) {
-      $helper = Get-Content -LiteralPath (Join-Path $env:TARGET 'awsesh-sdk-linux-x64') -Raw
-      $license = Get-Content -LiteralPath (Join-Path $env:TARGET 'LICENSE') -Raw
-      if ($helper -ne 'new WSL helper' -or $license -ne 'new license') {
-        throw 'Fixture did not reach a partial swap'
+      if (-not $global:CopyInterrupted) {
+        $helper = Get-Content -LiteralPath (Join-Path $env:TARGET 'awsesh-sdk-linux-x64') -Raw
+        $license = Get-Content -LiteralPath (Join-Path $env:TARGET 'LICENSE') -Raw
+        if ($helper -ne 'new WSL helper' -or $license -ne 'new license') {
+          throw 'Fixture did not reach a partial swap'
+        }
+        [IO.File]::WriteAllText($Destination, 'partial executable')
+        $global:CopyInterrupted = $true
       }
-      [IO.File]::WriteAllText($Destination, 'partial executable')
-      $global:CopyInterrupted = $true
       throw 'Fixture copy interrupted after writing part of sesh.exe'
     }
     Microsoft.PowerShell.Management\\Copy-Item -LiteralPath $LiteralPath -Destination $Destination -Force:$Force
@@ -203,7 +215,9 @@ exit $LASTEXITCODE
         await Bun.sleep(20)
       }
       const [code, stderr] = await completion
-      expect({ code, stderr }).toEqual({ code: starts ? 0 : 1, stderr: "" })
+      const log = await readFile(path.join(work, "sesh-update.log"), "utf8").catch(() => "")
+      expect({ code, stderr, swap: log.includes(scenario.windowsLog) ? scenario.windowsLog : log })
+        .toEqual({ code: starts ? 0 : 1, stderr: "", swap: scenario.windowsLog })
       expect(acknowledged).toBe(true)
       expect(await readFile(path.join(target, "sesh.exe"), "utf8")).toBe(starts ? "new" : "old")
       expect(await readFile(path.join(target, "awsesh-sdk-linux-x64"), "utf8")).toBe(starts ? "new WSL helper" : "old WSL helper")
@@ -211,8 +225,6 @@ exit $LASTEXITCODE
       expect(await readFile(path.join(target, "awsesh-sdk.exe"), "utf8")).toBe("legacy helper")
       expect(await readFile(path.join(target, "preferences.txt"), "utf8")).toBe("user preferences")
       expect((await readFile(calls, "utf8")).trim().split(/\r?\n/)).toEqual(expectedLaunches)
-      const log = await readFile(path.join(work, "sesh-update.log"), "utf8")
-      expect(log).toContain(scenario.windowsLog)
       const installed = ["awsesh-sdk-linux-x64", "awsesh-sdk.exe", "preferences.txt", "sesh.exe"]
       if (!interrupted) installed.unshift("LICENSE")
       expect((await readdir(target)).sort()).toEqual(installed)
