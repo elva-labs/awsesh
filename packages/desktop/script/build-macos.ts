@@ -9,7 +9,10 @@ export async function buildMacos() {
   const { version, base, number } = await desktopMetadata()
   const contents = path.join(app, "Contents")
   const binaries = path.join(contents, "MacOS")
-  await run(["cargo", "build", "--release", "--locked", "--target", "aarch64-apple-darwin"], { MACOSX_DEPLOYMENT_TARGET: "13.0" })
+  await run(["cargo", "build", "--release", "--locked", "--target", "aarch64-apple-darwin"], {
+    AWSESH_RELEASE_VERSION: version,
+    MACOSX_DEPLOYMENT_TARGET: "13.0",
+  })
   await rm(app, { recursive: true, force: true })
   await mkdir(binaries, { recursive: true })
   await mkdir(path.join(contents, "Resources"), { recursive: true })
