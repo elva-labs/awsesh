@@ -131,6 +131,9 @@ jobs:
       - name: Test Rust application
         run: cargo test --manifest-path packages/desktop/Cargo.toml --locked
 
+      - name: Exercise macOS update swap and rollback
+        run: bun test ./packages/desktop/bridge/update.test.ts
+
       - name: Build ad-hoc desktop bundle
         run: bun run build:desktop
 
