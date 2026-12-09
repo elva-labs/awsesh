@@ -1,5 +1,11 @@
 use anyhow::{Result, anyhow, ensure};
 use chrono::{DateTime, Local, Utc};
+use crossterm::{
+    cursor::MoveToColumn,
+    event::{self, Event, KeyCode, KeyEventKind, KeyModifiers},
+    queue,
+    terminal::{self, Clear, ClearType},
+};
 use icu_collator::{Collator, CollatorBorrowed};
 use serde::Serialize;
 use std::{
@@ -9,6 +15,7 @@ use std::{
     process::{Command, Stdio},
     sync::OnceLock,
 };
+use unicode_width::UnicodeWidthChar;
 
 /// Match the original terminal's default locale comparison for displayed names.
 pub fn display_collation() -> &'static CollatorBorrowed<'static> {
@@ -263,12 +270,24 @@ pub fn copy_to_clipboard(text: &str) -> bool {
     }
 }
 
+struct RawPrompt;
+
+impl Drop for RawPrompt {
+    fn drop(&mut self) {
+        let _ = terminal::disable_raw_mode();
+    }
+}
+
+/// Prompt for a choice with arrow keys or a row number using the requested output stream.
 pub fn choose<'a, T>(
     label: &str,
     options: &'a [T],
     show: impl Fn(&T) -> String,
     quiet: bool,
 ) -> Result<Option<&'a T>> {
+    if options.is_empty() {
+        return Ok(None);
+    }
     let mut output: Box<dyn Write> = if quiet {
         Box::new(io::stderr().lock())
     } else {
@@ -285,26 +304,73 @@ pub fn choose<'a, T>(
             "Select {label} in a terminal or specify it on the command line."
         ));
     }
-    writeln!(output, "Select {label}:")?;
+    terminal::enable_raw_mode()?;
+    let _mode = RawPrompt;
+    write!(output, "Select {label} (↑/↓, Enter, Esc):\r\n")?;
     for (index, option) in options.iter().enumerate() {
-        writeln!(output, "  {}. {}", index + 1, display(&show(option)))?;
+        write!(output, "  {}. {}\r\n", index + 1, display(&show(option)))?;
     }
+    let mut selected = 0;
+    let mut number = String::new();
     loop {
-        write!(output, "Number (Enter to cancel): ")?;
+        queue!(output, MoveToColumn(0), Clear(ClearType::CurrentLine))?;
+        let line = if number.is_empty() {
+            format!("> {}. {}", selected + 1, display(&show(&options[selected])))
+        } else {
+            format!("Number: {number}")
+        };
+        let columns = terminal::size().map_or(80, |(columns, _)| usize::from(columns));
+        let mut width = 0;
+        let end = line
+            .char_indices()
+            .find_map(|(index, character)| {
+                width += character.width().unwrap_or_default();
+                (width >= columns).then_some(index)
+            })
+            .unwrap_or(line.len());
+        output.write_all(line[..end].as_bytes())?;
         output.flush()?;
-        let mut line = String::new();
-        io::stdin().read_line(&mut line)?;
-        let value = line.trim();
-        if value.is_empty() {
-            return Ok(None);
+        let Event::Key(key) = event::read()? else {
+            continue;
+        };
+        if key.kind == KeyEventKind::Release {
+            continue;
         }
-        if let Some(option) = value
-            .parse::<usize>()
-            .ok()
-            .and_then(|index| index.checked_sub(1))
-            .and_then(|index| options.get(index))
-        {
-            return Ok(Some(option));
+        match key.code {
+            KeyCode::Esc => break,
+            KeyCode::Char('c' | 'd') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
+            KeyCode::Enter => {
+                let index = if number.is_empty() {
+                    Some(selected)
+                } else {
+                    number
+                        .parse::<usize>()
+                        .ok()
+                        .and_then(|index| index.checked_sub(1))
+                };
+                if let Some(option) = index.and_then(|index| options.get(index)) {
+                    write!(output, "\r\n")?;
+                    return Ok(Some(option));
+                }
+                number.clear();
+            }
+            KeyCode::Up | KeyCode::Down => {
+                selected = if key.code == KeyCode::Up {
+                    selected.checked_sub(1).unwrap_or(options.len() - 1)
+                } else {
+                    (selected + 1) % options.len()
+                };
+                number.clear();
+            }
+            KeyCode::Char(digit) if digit.is_ascii_digit() && number.len() < 20 => {
+                number.push(digit)
+            }
+            KeyCode::Backspace => {
+                number.pop();
+            }
+            _ => continue,
         }
     }
+    write!(output, "\r\n")?;
+    Ok(None)
 }

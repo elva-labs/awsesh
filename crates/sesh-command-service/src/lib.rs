@@ -4,7 +4,7 @@ mod identity;
 mod platform;
 
 pub use platform::{
-    aws_directory, copy_to_clipboard, display_collation, open_browser, run_picker_eval,
+    aws_directory, choose, copy_to_clipboard, display_collation, open_browser, run_picker_eval,
 };
 
 use anyhow::{Result, anyhow};

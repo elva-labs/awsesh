@@ -224,9 +224,13 @@ describe("CLI", () => {
       fetch(request) {
         switch (new URL(request.url).pathname) {
           case "/assignment/accounts":
-            return Response.json({ accountList: [{ accountId: "123456789012", accountName: "Example" }] });
+            return Response.json({ accountList: [
+              { accountId: "123456789013", accountName: "Fleet-Portal" },
+              { accountId: "123456789012", accountName: "Fleet Pórtal" },
+              { accountId: "123456789014", accountName: "Åland" },
+            ] });
           case "/assignment/roles":
-            return Response.json({ roleList: [{ roleName: "Admin" }] });
+            return Response.json({ roleList: [{ roleName: "Ops::Nordic" }] });
           case "/federation/credentials":
             return Response.json({ roleCredentials: {
               accessKeyId: "fixture-key",
@@ -240,9 +244,21 @@ describe("CLI", () => {
       },
     });
     try {
+      const serviceEnv = testEnv({ AWS_ENDPOINT_URL: server.url.href });
+      const accounts = await runCli(["accounts", "example", "--json"], serviceEnv);
+      expect(accounts.exitCode).toBe(0);
+      expect(JSON.parse(accounts.stdout)).toMatchObject([
+        { name: "Åland" }, { name: "Fleet Pórtal" }, { name: "Fleet-Portal" },
+      ]);
+      const missing = await runCli(["session", "example", "Fleet Portal", "Ops::Nordic"], serviceEnv);
+      expect(missing.exitCode).toBe(1);
+      expect(missing.stderr).toContain("Account 'Fleet Portal' not found");
+      const wrongCase = await runCli(["session", "example", "Fleet Pórtal", "ops::nordic"], serviceEnv);
+      expect(wrongCase.exitCode).toBe(1);
+      expect(wrongCase.stderr).toContain("Role 'ops::nordic' not found");
       const { stdout, stderr, exitCode } = await runCli(
-        ["--eval", "session", "example", "Example", "Admin"],
-        testEnv({ AWS_ENDPOINT_URL: server.url.href }),
+        ["--eval", "session", "example", "Fleet Pórtal", "Ops::Nordic"],
+        serviceEnv,
       );
       expect(stderr).toBe("");
       expect(exitCode).toBe(0);
@@ -257,10 +273,15 @@ describe("CLI", () => {
       const plain = await runCli(["whoami"], testEnv({ FORCE_COLOR: "1", NO_COLOR: "1" }));
       expect(plain.exitCode).toBe(0);
       expect(plain.stdout).not.toContain("\x1b[");
-      for (const field of ["example", "Example", "123456789012", "Admin", "eu-north-1"]) {
+      for (const field of ["example", "Fleet Pórtal", "123456789012", "Ops::Nordic", "eu-north-1"]) {
         expect(plain.stdout).toContain(field);
       }
       expect(plain.stdout).not.toContain("Profile");
+
+      const set = await runCli(["set", "example", "Fleet Pórtal", "ops::nordic", "--json"], serviceEnv);
+      expect(set.exitCode).toBe(0);
+      expect(set.stderr).toBe("");
+      expect(JSON.parse(set.stdout)).toMatchObject({ accountName: "Fleet Pórtal", roleName: "Ops::Nordic" });
     } finally {
       server.stop(true);
     }

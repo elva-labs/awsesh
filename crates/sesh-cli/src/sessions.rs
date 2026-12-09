@@ -1,7 +1,8 @@
-use crate::{Context, choose, shell::open_browser, snapshot::display, write_json};
+use crate::{Context, shell::open_browser, snapshot::display, write_json};
 use anyhow::{Result, anyhow, bail};
 use chrono::SecondsFormat;
 use serde::Serialize;
+use sesh_command_service::choose;
 use sesh_storage::{Account, Session};
 use sesh_workflow::Workflow;
 use std::io;
@@ -85,9 +86,12 @@ fn select(context: &Context, name: Option<&str>, cached: bool) -> Result<Option<
             {
                 return Ok(Some(session.clone()));
             }
-            Ok(choose("an SSO session", &sessions, |session| {
-                format!("{} ({})", session.name, session.start_url)
-            })?
+            Ok(choose(
+                "an SSO session",
+                &sessions,
+                |session| format!("{} ({})", session.name, session.start_url),
+                true,
+            )?
             .cloned())
         }
     }

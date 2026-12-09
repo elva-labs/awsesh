@@ -140,45 +140,6 @@ fn write_json(output: &mut impl Write, value: &impl Serialize) -> Result<()> {
     Ok(())
 }
 
-fn choose<'a, T>(
-    label: &str,
-    options: &'a [T],
-    display_option: impl Fn(&T) -> String,
-) -> Result<Option<&'a T>> {
-    ensure!(
-        io::stdin().is_terminal() && io::stderr().is_terminal(),
-        "specify {label} on the command line"
-    );
-    let mut output = io::stderr().lock();
-    writeln!(output, "Select {label}:")?;
-    for (index, option) in options.iter().enumerate() {
-        writeln!(
-            output,
-            "  {}. {}",
-            index + 1,
-            snapshot::display(&display_option(option))
-        )?;
-    }
-    loop {
-        write!(output, "Number (Enter to cancel): ")?;
-        output.flush()?;
-        let mut input = String::new();
-        io::stdin().read_line(&mut input)?;
-        if input.trim().is_empty() {
-            return Ok(None);
-        }
-        if let Some(value) = input
-            .trim()
-            .parse::<usize>()
-            .ok()
-            .and_then(|index| index.checked_sub(1))
-            .and_then(|index| options.get(index))
-        {
-            return Ok(Some(value));
-        }
-    }
-}
-
 async fn run(cli: Cli) -> Result<i32> {
     if cli.licenses {
         ensure!(
