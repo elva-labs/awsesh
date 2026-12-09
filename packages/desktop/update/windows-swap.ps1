@@ -24,11 +24,15 @@ try {
     throw 'A previous update is pending or has not been restored'
   }
   $process = Get-Process -Id $AppPid
+  # Hold the original process handle before authorizing Sesh to exit.
+  $null = $process.Handle
   $null = $process.Handle
   [IO.File]::WriteAllText($Ready, '')
   $deadline = (Get-Date).AddSeconds(10)
   while (-not (Test-Path -LiteralPath $Ack)) {
-    if ($process.HasExited -or (Get-Date) -gt $deadline) { throw 'Sesh did not acknowledge the update' }
+    if (($process.HasExited -or (Get-Date) -gt $deadline) -and -not (Test-Path -LiteralPath $Ack)) {
+      throw 'Sesh did not acknowledge the update'
+    }
     Start-Sleep -Milliseconds 100
   }
   if (-not $process.WaitForExit(120000)) { throw 'Sesh did not exit' }
