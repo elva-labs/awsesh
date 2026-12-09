@@ -1,6 +1,6 @@
 import { homedir } from "node:os"
 import path from "node:path"
-import { loadNativeFunction } from "./native-addon"
+import { loadNativeFunction } from "./native-addon.js"
 
 export type NativeSnapshot =
   | null

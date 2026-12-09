@@ -1,6 +1,6 @@
 import path from "node:path"
 import fs from "node:fs/promises"
-import { isMissingFile, listJsonFiles, readJsonFile, writeJsonFile, writePrivateFileAtomically } from "./filesystem"
+import { isMissingFile, listJsonFiles, readJsonFile, writeJsonFile, writePrivateFileAtomically } from "./filesystem.js"
 
 export interface StorageOptions {
   dir: string

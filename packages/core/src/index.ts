@@ -1,20 +1,20 @@
-export * from "./types"
-export { AWSClient } from "./client"
-export { Credentials } from "./credentials"
-export { Sessions } from "./sessions"
-export { Storage } from "./storage"
-export { createWorkflow } from "./workflow"
+export * from "./types.js"
+export { AWSClient } from "./client.js"
+export { Credentials } from "./credentials.js"
+export { Sessions } from "./sessions.js"
+export { Storage } from "./storage.js"
+export { createWorkflow } from "./workflow.js"
 export { readNativeSnapshot, type NativeSnapshot } from "./native-snapshot.js"
 
 import { createHash, randomUUID } from "node:crypto"
 import path from "node:path"
-import { AWSClient } from "./client"
-import { Credentials } from "./credentials"
-import { Sessions } from "./sessions"
-import { legacySessionKey, readJsonFile, sessionStorageKey } from "./filesystem"
-import { createWorkspaceStorage } from "./native-storage"
-import { createProfileSets, readProfileBindings, validateUniqueProfileAccounts } from "./profile-sets"
-import { createProfileGroups } from "./profile-groups"
+import { AWSClient } from "./client.js"
+import { Credentials } from "./credentials.js"
+import { Sessions } from "./sessions.js"
+import { legacySessionKey, readJsonFile, sessionStorageKey } from "./filesystem.js"
+import { createWorkspaceStorage } from "./native-storage.js"
+import { createProfileSets, readProfileBindings, validateUniqueProfileAccounts } from "./profile-sets.js"
+import { createProfileGroups } from "./profile-groups.js"
 import {
   activateCredentials,
   createCredentialState,
@@ -25,7 +25,7 @@ import {
   selectSingle,
   type CredentialActivation,
   type CredentialState,
-} from "./credential-state"
+} from "./credential-state.js"
 import type {
   AwseshOptions,
   SSOSession,
@@ -41,7 +41,7 @@ import type {
   SetCredentialOptions,
   SetCredentialResult,
   ProfileBinding,
-} from "./types"
+} from "./types.js"
 
 interface TokenCacheStored {
   token: string

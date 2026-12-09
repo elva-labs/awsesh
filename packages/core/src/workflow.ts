@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto"
 import { setTimeout } from "node:timers/promises"
-import type { Awsesh } from "./index"
-import { validateUniqueProfileAccounts } from "./profile-sets"
-import type { AccountCache, ActiveCredential, ProfileBinding, SSOLoginInfo, SSOSession, TokenCache } from "./types"
+import type { Awsesh } from "./index.js"
+import { validateUniqueProfileAccounts } from "./profile-sets.js"
+import type { AccountCache, ActiveCredential, ProfileBinding, SSOLoginInfo, SSOSession, TokenCache } from "./types.js"
 
 function roleScope(session: SSOSession, token: TokenCache) {
   return createHash("sha256").update(JSON.stringify([

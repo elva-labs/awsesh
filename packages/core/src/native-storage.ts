@@ -1,6 +1,6 @@
 import path from "node:path"
-import { loadNativeFunction } from "./native-addon"
-import { Storage } from "./storage"
+import { loadNativeFunction } from "./native-addon.js"
+import { Storage } from "./storage.js"
 
 let nativeStorage: ReturnType<typeof loadNativeFunction> | null | undefined
 

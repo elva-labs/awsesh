@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto"
-import type { Storage } from "./storage"
-import type { ActiveCredential, CurrentCredentialSelection, LastSetCredential } from "./types"
+import type { Storage } from "./storage.js"
+import type { ActiveCredential, CurrentCredentialSelection, LastSetCredential } from "./types.js"
 
 type TrackedCredential = ActiveCredential & { activationId?: string }
 type Selection =

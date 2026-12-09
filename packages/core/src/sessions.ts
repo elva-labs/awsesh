@@ -1,7 +1,7 @@
 import path from "node:path"
 import fs from "node:fs/promises"
-import type { SSOSession } from "./types"
-import { fileExists, legacySessionKey, listJsonFiles, readJsonFile, sessionStorageKey, writeJsonFile } from "./filesystem"
+import type { SSOSession } from "./types.js"
+import { fileExists, legacySessionKey, listJsonFiles, readJsonFile, sessionStorageKey, writeJsonFile } from "./filesystem.js"
 
 export interface SessionsOptions {
   dir: string

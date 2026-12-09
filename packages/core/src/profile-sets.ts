@@ -1,7 +1,7 @@
 import fs from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import type { ProfileBinding, RoleCredentials, SSOSession, TokenCache } from "./types"
+import type { ProfileBinding, RoleCredentials, SSOSession, TokenCache } from "./types.js"
 
 const namePattern = /^[a-zA-Z0-9_-]{1,128}$/
 const inheritedCredentialVariables = new Set([

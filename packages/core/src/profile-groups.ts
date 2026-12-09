@@ -1,8 +1,8 @@
 import fs from "node:fs/promises"
 import path from "node:path"
-import { isMissingFile, listJsonFiles, readJsonFile, writePrivateFileAtomically } from "./filesystem"
-import { readProfileBindings, validateUniqueProfileAccounts } from "./profile-sets"
-import type { ProfileBinding, ProfileGroup } from "./types"
+import { isMissingFile, listJsonFiles, readJsonFile, writePrivateFileAtomically } from "./filesystem.js"
+import { readProfileBindings, validateUniqueProfileAccounts } from "./profile-sets.js"
+import type { ProfileBinding, ProfileGroup } from "./types.js"
 
 let groupChanges = Promise.resolve()
 

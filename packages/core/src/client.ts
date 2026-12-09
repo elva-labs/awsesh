@@ -10,8 +10,8 @@ import {
   StartDeviceAuthorizationCommand,
   CreateTokenCommand,
 } from "@aws-sdk/client-sso-oidc"
-import { callNativeSso, ssoDate, ssoRecord, ssoString, trackDefaultSsoClient } from "./native-sso"
-import type { SSOLoginInfo, Account, RoleCredentials, TokenResult } from "./types"
+import { callNativeSso, ssoDate, ssoRecord, ssoString, trackDefaultSsoClient } from "./native-sso.js"
+import type { SSOLoginInfo, Account, RoleCredentials, TokenResult } from "./types.js"
 
 export class AWSClient {
   private sso?: SSOClient

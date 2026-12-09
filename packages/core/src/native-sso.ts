@@ -1,7 +1,7 @@
 import { SSOClient } from "@aws-sdk/client-sso"
 import { SSOOIDCClient } from "@aws-sdk/client-sso-oidc"
-import { loadNativeFunction } from "./native-addon"
-import { nativeSsoError } from "./native-sso-errors"
+import { loadNativeFunction } from "./native-addon.js"
+import { nativeSsoError } from "./native-sso-errors.js"
 
 type Client = SSOClient | SSOOIDCClient
 type Operation = "startSSOLogin" | "pollForToken" | "listAccounts" | "listAccountRoles" | "getRoleCredentials"

@@ -63,7 +63,7 @@ await copyFile(path.join(dir, "README.md"), path.join(distDir, "README.md"))
 
 await $`bun build ./src/index.ts --outdir ${distDir} --target node --format esm --external @aws-sdk/client-sso --external @aws-sdk/client-sso-oidc`
 
-await $`bun run tsc --declaration --emitDeclarationOnly --outDir ${distDir}`
+await $`bun run tsc --project tsconfig.build.json --emitDeclarationOnly --outDir ${distDir}`
 
 if (prebuilds.length) {
   const destination = path.join(distDir, "prebuilds")

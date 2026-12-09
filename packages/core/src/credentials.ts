@@ -1,7 +1,7 @@
 import path from "node:path"
 import fs from "node:fs/promises"
-import { isMissingFile, writePrivateFileAtomically } from "./filesystem"
-import type { RoleCredentials } from "./types"
+import { isMissingFile, writePrivateFileAtomically } from "./filesystem.js"
+import type { RoleCredentials } from "./types.js"
 
 export interface WriteCredentialsOptions {
   awsDir: string
