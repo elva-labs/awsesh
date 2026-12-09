@@ -3,8 +3,8 @@ mod credentials;
 mod storage;
 
 use chrono::{DateTime, SecondsFormat, Utc};
-use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::{Map, Value};
 use std::{collections::BTreeMap, env, path::PathBuf, time::SystemTime};
 
 pub use access_sets::{AccessProfile, AccessSet};
@@ -187,7 +187,37 @@ struct Layout {
     collapsed: Vec<String>,
 }
 
+struct AccountPreferences {
+    preferred_roles: Map<String, Value>,
+    regions: Map<String, Value>,
+    last_profiles: Map<String, Value>,
+    profile_names: Map<String, Value>,
+    layouts: Map<String, Value>,
+    last_accounts: Settings<String>,
+}
+
+fn take_session_preference<T: DeserializeOwned + Default>(
+    values: &mut Map<String, Value>,
+    session: &str,
+) -> T {
+    values
+        .remove(session)
+        .and_then(|value| serde_json::from_value(value).ok())
+        .unwrap_or_default()
+}
+
 impl Storage<'_> {
+    fn account_preferences(&self) -> AccountPreferences {
+        AccountPreferences {
+            preferred_roles: self.preference("preferred-roles").unwrap_or_default(),
+            regions: self.preference("preferred-regions").unwrap_or_default(),
+            last_profiles: self.preference("last-profiles").unwrap_or_default(),
+            profile_names: self.preference("profile-names").unwrap_or_default(),
+            layouts: self.preference("account-layout").unwrap_or_default(),
+            last_accounts: self.preference("last-accounts").unwrap_or_default(),
+        }
+    }
+
     fn snapshot(&self, name: Option<&str>, startup: bool) -> Result<Snapshot, String> {
         let now = DateTime::from(SystemTime::now());
         let mut sessions = self.sessions();
@@ -202,9 +232,12 @@ impl Storage<'_> {
         let tracked = self.credentials(now)?;
         let selected = name.map(|name| self.session(name)).transpose()?;
         let active = match &selected {
-            Some(session) => {
-                self.account_view(session, self.token(session, now).as_ref(), &tracked)?
-            }
+            Some(session) => self.account_view(
+                session,
+                self.token(session, now).as_ref(),
+                &tracked,
+                &mut self.account_preferences(),
+            )?,
             None => AccountView::default(),
         };
         let last_selected: LastSelected = self.preference("last-selected").unwrap_or_default();
@@ -225,13 +258,18 @@ impl Storage<'_> {
             access_sets_error: None,
         };
         if startup {
+            let mut preferences = None;
             result.account_views = Some(
                 result
                     .sessions
                     .iter()
                     .filter_map(|session| {
                         let token = tokens.get(&session.name).and_then(Option::as_ref);
-                        let view = self.account_view(session, token, &tracked).ok()?;
+                        let preferences =
+                            preferences.get_or_insert_with(|| self.account_preferences());
+                        let view = self
+                            .account_view(session, token, &tracked, preferences)
+                            .ok()?;
                         (view.cached || !session.authenticated)
                             .then(|| (session.name.clone(), view))
                     })
@@ -251,18 +289,19 @@ impl Storage<'_> {
         session: &Session,
         token: Option<&Token>,
         credentials: &credentials::LiveCredentials,
+        preferences: &mut AccountPreferences,
     ) -> Result<AccountView, String> {
         let name = &session.name;
         let cache = self.account_cache(name);
-        let preferred_roles: Settings<String> = self.session_preference("preferred-roles", name);
-        let regions: Settings<String> = self.session_preference("preferred-regions", name);
-        let last_profiles: Settings<String> = self.session_preference("last-profiles", name);
+        let preferred_roles: Settings<String> =
+            take_session_preference(&mut preferences.preferred_roles, name);
+        let regions: Settings<String> = take_session_preference(&mut preferences.regions, name);
+        let last_profiles: Settings<String> =
+            take_session_preference(&mut preferences.last_profiles, name);
         let profile_names: Settings<Settings<String>> =
-            self.session_preference("profile-names", name);
-        let layout: Layout = self.session_preference("account-layout", name);
-        let last_account = self
-            .preference::<Settings<String>>("last-accounts")
-            .and_then(|mut accounts| accounts.remove(name));
+            take_session_preference(&mut preferences.profile_names, name);
+        let layout: Layout = take_session_preference(&mut preferences.layouts, name);
+        let last_account = preferences.last_accounts.remove(name);
         let active_profiles: BTreeMap<_, _> = credentials
             .active
             .iter()

@@ -43,17 +43,6 @@ impl<'a> Storage<'a> {
         self.read(&format!("preference/{name}"))
     }
 
-    pub(super) fn session_preference<T: DeserializeOwned + Default>(
-        &self,
-        key: &str,
-        session: &str,
-    ) -> T {
-        self.preference::<serde_json::Map<String, Value>>(key)
-            .and_then(|mut data| data.remove(session))
-            .and_then(|value| serde_json::from_value(value).ok())
-            .unwrap_or_default()
-    }
-
     pub(super) fn sessions(&self) -> Vec<Session> {
         let directory = self.config.join("sessions");
         let listed = collect_json_files(&directory, true, self.sorted_entries).and_then(|files| {
