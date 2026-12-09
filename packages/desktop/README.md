@@ -29,6 +29,33 @@ Alternatively, download `awsesh-desktop-win32-x64.zip` from the
 it, and run `Sesh\sesh.exe`. See
 [Windows package](#windows-package).
 
+### Updates
+
+Sesh checks GitHub Releases shortly after launch and every six hours. Settings
+shows the installed version with **Check for updates**; when a newer release
+exists, the sidebar and Settings offer **Update and restart**, which is also in
+the command palette. Stable builds follow the latest stable release; beta
+builds also see newer betas.
+
+The desktop application downloads the platform archive, rejects it unless it matches the
+release's `SHA256SUMS`, and on macOS also requires a valid Developer ID
+signature from the same team that passes Gatekeeper. Sesh then quits, and a
+separate script waits for it to exit, swaps the new files in and starts Sesh
+again. macOS replaces the whole `Sesh.app`; Windows replaces the files inside
+the install folder. The previous version is kept until the new one starts and
+confirms startup. If a step fails, or the new version has not started
+within a minute, the script restores the previous version and starts it
+instead. The script logs to `sesh-update.log` in the user's temporary
+directory.
+
+Homebrew and portable installs update in the app. The cask declares
+`auto_updates`, so `brew upgrade` leaves a self-updated app alone. Sesh never
+replaces files that Scoop manages: when it finds Scoop's `scoop-manifest.json`
+and `scoop-install.json` next to itself, it shows `scoop update awsesh-desktop` and copies
+the command instead. If Sesh cannot write to its install location, it shows the
+package-manager command to run instead. Updates only install from packaged
+builds; `dev:desktop` can check but not install.
+
 ## Development
 
 Requires Rust 1.99.0 and Bun 1.4.4. From the repository root:
@@ -199,6 +226,8 @@ Windows package.
 - `src/sdk.rs`: local workflow routing through `sesh-dispatch`, appearance through
   `sesh-appearance`, and Windows workspace selection and Linux helper transport
   through `sesh-workspace`.
+- `src/update.rs`: update checks, install state and the restart once an update is
+  staged.
 - `build.rs`: Windows icon, application manifest and VERSIONINFO resources.
 - `bridge/`: Bun reference implementation and protocol checks.
 - `script/`: host dispatcher, per-platform packaging, package validation and the
