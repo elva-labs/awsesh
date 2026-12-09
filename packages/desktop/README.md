@@ -60,6 +60,14 @@ the command instead. If Sesh cannot write to its install location, it shows the
 package-manager command to run instead. Updates only install from packaged
 builds; `dev:desktop` can check but not install.
 
+If you ran an unreleased Windows portable build from #156, upgrade manually
+once: quit Sesh and extract the new ZIP into a fresh folder. The old updater
+requires `awsesh-sdk.exe`, which the new package omits. Scoop installs still
+update with `scoop update awsesh-desktop`. Published builds through v1.6.2
+predate that updater. On macOS, the native app recognizes the old updater's
+fresh temporary launch marker for a standard `Sesh.app` when the expected
+backup is present.
+
 ## Development
 
 Requires Rust 1.99.0 and Bun 1.4.4. From the repository root:
