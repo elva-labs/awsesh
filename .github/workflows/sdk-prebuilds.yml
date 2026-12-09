@@ -68,7 +68,7 @@ jobs:
           package-manager-cache: false
 
       - name: Install Rust toolchain
-        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        if: matrix.target != 'aarch64-unknown-linux-gnu' && !endsWith(matrix.target, '-musl')
         run: |
           rustup toolchain install 1.99.0 --profile minimal --target "$RUST_TARGET"
           rustup default 1.99.0
@@ -88,31 +88,42 @@ jobs:
         if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           linker="$RUNNER_TEMP/sdk-gnu-linker"
+          archiver="$RUNNER_TEMP/sdk-gnu-archiver"
           cat > "$linker" <<'EOF'
           #!/bin/sh
-          exec zig cc -target x86_64-linux-gnu.2.17 "$@"
+          # cc-rs supplies a target; keep the versioned Zig target last.
+          exec zig cc "$@" -target x86_64-linux-gnu.2.17
           EOF
-          chmod +x "$linker"
+          cat > "$archiver" <<'EOF'
+          #!/bin/sh
+          exec zig ar "$@"
+          EOF
+          chmod +x "$linker" "$archiver"
           {
             echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$linker"
             echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C target-cpu=x86-64 -C linker-flavor=gcc -C linker-features=-lld'
             echo "CC_x86_64_unknown_linux_gnu=$linker"
-          } >> "$GITHUB_ENV"
-
-      - name: Configure musl dynamic linking
-        if: endsWith(matrix.target, '-musl')
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y musl-tools
-          {
-            echo 'CARGO_TARGET_AARCH64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc'
-            echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER=musl-gcc'
-            echo 'RUSTFLAGS=-C target-feature=-crt-static -C link-self-contained=no'
+            echo "AR_x86_64_unknown_linux_gnu=$archiver"
           } >> "$GITHUB_ENV"
 
       - name: Build native SDK addon
-        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        if: matrix.target != 'aarch64-unknown-linux-gnu' && !endsWith(matrix.target, '-musl')
         run: bun run packages/core/script/build-native.ts "$RUST_TARGET" sdk-prebuild
+
+      - name: Build musl SDK addon with Alpine
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          mkdir -p sdk-prebuild
+          docker run --rm -i --env RUST_TARGET --env SDK_PLATFORM \
+            --volume "$PWD:/source:ro" --volume "$PWD/sdk-prebuild:/prebuilds" --workdir /source \
+            rust:1.99.0-alpine@sha256:0cce0a5e0e8ba67b455257a3a02a1d99005f382748789d6464460028810f1627 \
+            sh -eu <<'BUILDER'
+          apk add --no-cache gcc musl-dev
+          export RUSTFLAGS="-C target-feature=-crt-static -C link-self-contained=no"
+          cargo build --release --locked --manifest-path crates/sesh-node/Cargo.toml \
+            --target "$RUST_TARGET" --target-dir /tmp/sdk-target
+          cp "/tmp/sdk-target/$RUST_TARGET/release/libsesh_node.so" "/prebuilds/sesh-node-$SDK_PLATFORM.node"
+          BUILDER
 
       - name: Build ARM64 GNU SDK addon with manylinux2014
         if: matrix.target == 'aarch64-unknown-linux-gnu'
