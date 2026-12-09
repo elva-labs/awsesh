@@ -115,6 +115,46 @@ describe("CLI", () => {
       expect(exitCode).toBe(1);
       expect(stderr).toContain("No active credentials found for profile 'default'");
     });
+
+    test.skipIf(process.platform === "win32")("respects browser opt-out and headless environments", async () => {
+      const { XDG_CONFIG_HOME, XDG_DATA_HOME } = testEnv();
+      await Bun.write(path.join(XDG_CONFIG_HOME, "awsesh/sessions/example.json"), JSON.stringify({
+        name: "example",
+        startUrl: "https://example.awsapps.com/start",
+        ssoRegion: "us-east-1",
+        defaultRegion: "us-east-1",
+      }));
+      await Bun.write(path.join(XDG_DATA_HOME, "awsesh/storage/credentials/active.json"), JSON.stringify([{
+        profileName: "default",
+        accountId: "123456789012",
+        accountName: "Example",
+        roleName: "Admin",
+        sessionName: "example",
+        expiration: "2099-01-01T00:00:00.000Z",
+        isDefault: true,
+      }]));
+      const opener = process.platform === "darwin" ? "open" : "xdg-open";
+      await fs.writeFile(path.join(homeDir, opener), '#!/bin/sh\nprintf "%s\\n" "$1" > "$BROWSER_DESTINATION"\n', { mode: 0o700 });
+      const allowed = { PATH: homeDir, DISPLAY: ":99", AWSESH_NO_BROWSER: "" };
+      const expected = path.join(homeDir, "opened");
+      const opened = await runCli(["-b"], testEnv({ ...allowed, BROWSER_DESTINATION: expected }));
+      expect(opened.exitCode).toBe(0);
+      const deadline = Date.now() + 2000;
+      while (!(await Bun.file(expected).exists()) && Date.now() < deadline) await Bun.sleep(10);
+      expect(await Bun.file(expected).text()).toContain("account_id=123456789012&role_name=Admin");
+
+      const denied = path.join(homeDir, "denied");
+      const disabled: Record<string, string>[] = [
+        { AWSESH_NO_BROWSER: "1" },
+        { CI: "1" },
+      ];
+      if (process.platform === "linux") disabled.push({ DISPLAY: "" });
+      for (const override of disabled) {
+        const result = await runCli(["-b"], testEnv({ ...allowed, BROWSER_DESTINATION: denied, ...override }));
+        expect(result.exitCode).toBe(0);
+      }
+      expect(await Bun.file(denied).exists()).toBe(false);
+    });
   });
 
   describe("session command", () => {

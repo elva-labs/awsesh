@@ -209,6 +209,7 @@ jobs:
               python3 - "$TERMINAL_EMULATOR" "${command[@]}" <<'PY'
           import errno
           import fcntl
+          import hashlib
           import json
           import os
           from pathlib import Path
@@ -299,7 +300,7 @@ jobs:
               if list((config / "sessions").glob("**/*.json")):
                   raise AssertionError("Enter saved the form despite the remapped binding")
               send(b"\x07")
-              expect_screen("Sign in with L")
+              expect_screen("refresh accounts or use roles")
               send(b"\x1b")
               expect_screen("SSO Sessions", "1 sessions")
               send(b"e")
@@ -313,7 +314,46 @@ jobs:
           sessions = json.loads(listing)
           if [session["name"] for session in sessions] != [name + " renamed"]:
               raise AssertionError(f"Unicode session was not saved and renamed: {sessions!r}")
-          print("The packaged picker rendered, resized, and saved and renamed a Unicode session")
+
+          name += " renamed"
+          storage = Path(os.environ["XDG_DATA_HOME"]) / "awsesh/storage"
+          accounts = storage / "accounts/by-name"
+          accounts.mkdir(parents=True, exist_ok=True)
+          cache_key = hashlib.sha256(name.encode()).hexdigest()
+          (accounts / f"{cache_key}.json").write_text(json.dumps({
+              "lastUpdated": 0,
+              "accounts": [
+                  {"name": "Beacon", "accountId": "123456789011"},
+                  {"name": "FilteredTarget", "accountId": "123456789012"},
+                  {"name": "NorthernRestricted", "accountId": "987654321098"},
+              ],
+          }))
+          layout_file = storage / "preference/account-layout.json"
+          layout_file.write_text(json.dumps({name: {
+              "pinned": ["123456789011"],
+              "groups": {
+                  "123456789011": "Favorites",
+                  "123456789012": "Favorites",
+                  "987654321098": "Operations",
+              },
+              "collapsed": ["Favorites", "Operations"],
+          }}))
+          (config / "config.json").write_text(json.dumps({
+              "keybinds": {"select": ["ctrl+g"], "nav_down": ["n"], "filter": ["f"]},
+          }))
+
+          def grouped_accounts(expect_screen, send, _resize):
+              expect_screen("Beacon", "Operations", "3 accounts")
+              send(b"n\x07")
+              expect_screen("FilteredTarget")
+              send(b"fnort")
+              expect_screen("987654321098")
+              send(b"\x03")
+
+          picker(["tui", name], grouped_accounts)
+          if json.loads(layout_file.read_text())[name]["collapsed"] != ["Operations"]:
+              raise AssertionError("Group navigation and filtering changed the wrong collapsed section")
+          print("The packaged picker passed session editing and grouped account navigation checks")
           PY
           fi
           if [[ -z "$TERMINAL_EMULATOR" ]]; then
