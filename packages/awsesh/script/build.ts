@@ -21,8 +21,6 @@ const { values } = parseArgs({
   },
   args: process.argv.slice(2),
 })
-// The legacy publish script imports this module and archives the resulting binaries itself.
-const forArchive = values.archive || !import.meta.main
 
 const onHost = allTargets.filter((item) => item.os === process.platform && item.arch === process.arch)
 const host = values.native && !values.target && !values.single ? await rustHost() : undefined
@@ -43,7 +41,7 @@ for (const item of candidates) {
 }
 
 if (!values["skip-install"]) {
-  await $`bun install --frozen-lockfile --os="*" --cpu="*" --libc="*"`.cwd(directory)
+  await $`bun install --frozen-lockfile`.cwd(directory)
 }
 
 function rustTarget(item: (typeof allTargets)[number]) {
@@ -53,7 +51,6 @@ function rustTarget(item: (typeof allTargets)[number]) {
   return `${arch}-pc-windows-msvc`
 }
 
-const binaries: Record<string, string> = {}
 await mkdir(distribution, { recursive: true })
 for (const item of candidates) {
   const name = targetName(item)
@@ -65,7 +62,7 @@ for (const item of candidates) {
     const binary = path.join(bin, executable)
     const compiled = await buildRust(rustTarget(item), {
       baseline: item.avx2 === false,
-      archive: forArchive,
+      archive: values.archive,
       environment: {
         ...process.env,
         AWSESH_VERSION: Script.version,
@@ -99,10 +96,7 @@ for (const item of candidates) {
     const destination = path.join(distribution, name)
     await rm(destination, { recursive: true, force: true })
     await rename(staging, destination)
-    binaries[name] = Script.version
   } finally {
     await rm(staging, { recursive: true, force: true })
   }
 }
-
-export { binaries }

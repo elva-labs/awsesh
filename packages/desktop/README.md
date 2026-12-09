@@ -220,10 +220,10 @@ read-modify-write race limitation.
 For development, build the bundled Linux helper with `bun run build:desktop`
 before enabling WSL mode in `dev:desktop`.
 
-CI opens the packaged Windows app with sample data. Its Ubuntu WSL 2 checks run
-the packaged Linux helper against temporary workspaces and use the Bun bridge as
-a protocol reference. Release staging runs the same checks before uploading the
-Windows package.
+CI opens the packaged Windows app with sample data. Its Ubuntu WSL 2 checks use
+the native desktop service to switch into temporary workspaces with the packaged
+Linux helper. They also verify recovery after a helper exits during a mutation.
+Release staging runs the same checks before uploading the Windows package.
 
 ## Architecture
 
@@ -243,10 +243,9 @@ Windows package.
 - `src/updater_release.rs` and `src/updater_install.rs`: release selection,
   checksum verification, package and permission checks, staging and launch confirmation.
 - `update/`: the shell and PowerShell swap scripts embedded in the native
-  executable. `bridge/update.test.ts` exercises these same files with disposable
+  executable. `script/update.test.ts` exercises these same files with disposable
   installations rather than launching a real app.
 - `build.rs`: Windows icon, application manifest and VERSIONINFO resources.
-- `bridge/`: Bun reference implementation and protocol checks.
 - `script/`: host dispatcher, per-platform packaging, package validation and the
   Scoop manifest generator.
 

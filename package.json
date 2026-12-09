@@ -9,24 +9,19 @@
   ],
   "scripts": {
     "dev": "bun run packages/awsesh/script/run-terminal.ts",
-    "dev:watch:legacy": "bun run --cwd packages/awsesh dev:watch:legacy",
     "start": "bun run packages/awsesh/script/run-terminal.ts",
     "build": "bun run --filter awsesh build",
     "build:rust": "bun run packages/awsesh/script/build-rust.ts",
     "dev:desktop": "bun run --cwd packages/desktop dev",
     "build:desktop": "bun run --cwd packages/desktop build",
     "typecheck": "bun run --filter '*' typecheck",
-    "test": "bun test",
+    "test": "bun test ./packages/core ./packages/desktop/script",
+    "test:cli": "bun test ./packages/awsesh/test/cli-integration.test.ts",
     "build:sdk": "bun run --filter '@awsesh/core' build",
     "release:prepare": "bun run packages/scripts/prepare-release.ts"
   },
   "devDependencies": {
     "@awsesh/script": "workspace:*"
-  },
-  "overrides": {
-    "minimatch": "11.0.1",
-    "glob": "14.0.2",
-    "@aws-sdk/xml-builder": "3.972.43"
   },
   "repository": {
     "type": "git",

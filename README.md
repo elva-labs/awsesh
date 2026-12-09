@@ -64,6 +64,16 @@ bun run start --help
 the Rust code. Installed terminal archives contain the executable itself and do
 not require Bun. Run `awsesh --licenses` to see the bundled native notices.
 
+Run `bun run test:cli` after building the terminal, or set `AWSESH_CLI_BINARY`
+to an extracted executable to test a specific archive. To run the SDK and desktop
+packaging tests, build the native SDK addon for your host into
+`packages/core/src/prebuilds` before running `bun run test`. For example, on macOS ARM64:
+
+```sh
+bun run packages/core/script/build-native.ts aarch64-apple-darwin packages/core/src/prebuilds
+bun run test
+```
+
 ---
 
 ## Shared Rust implementation

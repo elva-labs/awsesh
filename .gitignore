@@ -14,6 +14,7 @@ crates/*/Cargo.lock
 *.js.map
 *.bun-build
 .bun-cache/
+packages/core/src/prebuilds/
 
 # Logs
 logs/

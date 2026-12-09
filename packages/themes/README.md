@@ -1,8 +1,8 @@
 # Shared awsesh themes
 
-`@awsesh/themes` contains the bundled catalog, custom-file discovery and validated
-color resolution. It is independent of the AWS SDK and both rendering libraries.
-The TUI creates OpenTUI colors; the desktop helper sends resolved hex palettes to Rune.
+The bundled JSON catalog is embedded by `sesh-appearance`. The terminal and
+desktop resolve the same definitions in Rust and render them with OpenTUI
+and Rune respectively.
 
 ## Install a custom theme
 
