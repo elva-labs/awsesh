@@ -6,6 +6,9 @@ mod sdk;
 mod select;
 mod theme;
 mod ui;
+mod update;
+mod updater_install;
+mod updater_release;
 mod window_state;
 
 use rune::{App, AppSpec, Key, KeyEvent, TextEdit, Tx, Waker};
@@ -62,6 +65,8 @@ enum Command {
     Appearance(String),
     Theme(String),
     OpenThemeDirectory,
+    CheckForUpdates,
+    InstallUpdate,
     Translucency(f32),
     ToggleSidebar,
     SidebarWidth(f32),
@@ -211,6 +216,7 @@ struct Response {
 enum SdkMessage {
     Response(Response),
     AccountRefresh(sdk::RefreshEvent),
+    Update(update::Event),
 }
 
 struct AccountRefresh {
@@ -317,6 +323,7 @@ struct Sesh {
     recorders: BTreeMap<&'static str, ShortcutRecorderState>,
     wsl_available: bool,
     wsl_enabled: bool,
+    updates: update::Updates,
     clock: f64,
     refresh_due: f64,
     window: Option<rune::WindowHandle>,
@@ -385,6 +392,7 @@ impl Default for Sesh {
                 .collect(),
             wsl_available: false,
             wsl_enabled: false,
+            updates: update::Updates::default(),
             clock: 0.,
             refresh_due: 30.,
             window: None,
@@ -474,6 +482,15 @@ impl Sesh {
             self.error = true;
             self.message = "SDK worker stopped. Restart Sesh.".into();
         }
+    }
+
+    fn quit(&self, tx: &mut Tx) {
+        if !self.preview
+            && let Some(window) = &self.window
+        {
+            window_state::save(window);
+        }
+        tx.quit();
     }
 
     fn account_refresh_event(&mut self, event: sdk::RefreshEvent) {
@@ -1968,6 +1985,12 @@ impl Sesh {
                 let Some(form) = &self.form else { return };
                 if form.submission.is_some() { return; }
                 let (id, operation, mut args) = (form.id, form.operation, form.args.clone());
+                if operation == "installUpdate" {
+                    if let Some(version) = args["version"].as_str() {
+                        self.install_confirmed_update(version);
+                    }
+                    return;
+                }
                 for (key, edit) in &form.fields {
                     args[key] = json!(if key == "startUrl" { sso_start_url(&edit.text) }
                         else if matches!(key.as_str(), "name" | "sessionName") { edit.text.to_owned() } else { edit.text.trim().to_owned() });
@@ -2020,6 +2043,8 @@ impl Sesh {
             Command::Appearance(mode) => self.request("setAppearance", json!({"mode": mode})),
             Command::Theme(theme) => self.request("setAppearance", json!({"theme": theme})),
             Command::OpenThemeDirectory => self.request("openThemeDirectory", json!({})),
+            Command::CheckForUpdates => self.check_for_updates(true),
+            Command::InstallUpdate => self.offer_update_install(tx),
             Command::Translucency(value) => {
                 self.appearance.translucency = value.clamp(0., 100.);
                 self.save_appearance("translucency", json!(self.appearance.translucency), tx);
@@ -2158,6 +2183,18 @@ impl Sesh {
                 Command::ToggleSidebar,
             ),
         ];
+        if self.updates.can_check() {
+            commands.push(("Check for updates".into(), Command::CheckForUpdates));
+        }
+        if self.updates.can_install()
+            && let Some(release) = &self.updates.available
+        {
+            let label = match release.command {
+                Some(_) => format!("Copy the Sesh {} update command", release.version),
+                None => format!("Update to Sesh {} and restart", release.version),
+            };
+            commands.push((label, Command::InstallUpdate));
+        }
         if self.screen == Screen::AccessSets {
             commands.push(("Create access set…".into(), Command::NewAccessSet));
             if let Some(set) = self.access_sets.selected() {
@@ -2311,6 +2348,17 @@ fn setup(state: &mut Sesh, waker: Waker) {
     let (responses, receiver) = mpsc::channel();
     state.sender = Some(sender);
     state.receiver = Some(receiver);
+    let reply = move |message| {
+        let sent = responses.send(message).is_ok();
+        if sent {
+            waker();
+        }
+        sent
+    };
+    let update_reply = reply.clone();
+    state.updates.sender = Some(update::start_worker(move |event| {
+        update_reply(SdkMessage::Update(event))
+    }));
     std::thread::spawn(move || {
         let worker = sdk::DesktopService::new().and_then(|service| {
             let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -2319,13 +2367,6 @@ fn setup(state: &mut Sesh, waker: Waker) {
                 .build()?;
             Ok((service, runtime))
         });
-        let reply = move |message| {
-            let sent = responses.send(message).is_ok();
-            if sent {
-                waker();
-            }
-            sent
-        };
         while let Ok(request) = requests.recv() {
             let refreshing = request.operation == "revalidateAccounts";
             let result = match &worker {
@@ -2392,6 +2433,10 @@ fn poll(state: &mut Sesh, clock: f64, tx: &mut Tx) -> bool {
         match message {
             SdkMessage::Response(response) => state.receive(response, tx),
             SdkMessage::AccountRefresh(event) => state.account_refresh_event(event),
+            SdkMessage::Update(update::Event::Ready) => state.updates.worker_ready(),
+            SdkMessage::Update(update::Event::Complete(id, result)) => {
+                state.update_event(id, result)
+            }
         }
         changed = true;
     }
@@ -2419,7 +2464,7 @@ fn poll(state: &mut Sesh, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    if clock >= state.refresh_due && !state.preview {
+    if clock >= state.refresh_due && !state.preview && !state.updates.restarting {
         state.refresh_due = clock + 30.;
         if !state.busy() && !state.modal() {
             if state.initialized {
@@ -2440,6 +2485,7 @@ fn poll(state: &mut Sesh, clock: f64, tx: &mut Tx) -> bool {
             window_state::save(window);
         }
     }
+    changed |= state.poll_updates(tx);
     tx.wake_after(Duration::from_millis(500));
     changed
 }
@@ -2457,12 +2503,7 @@ fn on_key(state: &mut Sesh, event: &KeyEvent, tx: &mut Tx) -> bool {
         return true;
     }
     if rune::Chord::parse("mod+q").is_ok_and(|chord| chord.matches_tx(event, tx)) {
-        if !state.preview
-            && let Some(window) = &state.window
-        {
-            window_state::save(window);
-        }
-        tx.quit();
+        state.quit(tx);
         return true;
     }
     if let Some(action) = platform::shortcut_action(event, tx, &state.appearance.shortcuts) {
@@ -2608,6 +2649,16 @@ fn main() {
             ("settings", |s| {
                 ui::preview(s);
                 s.screen = Screen::Settings;
+            }),
+            ("update", |s| {
+                ui::preview_authenticated(s);
+                s.screen = Screen::Settings;
+                s.updates.checked = true;
+                s.updates.available = Some(update::Release {
+                    version: "9.9.9".into(),
+                    url: "https://github.com/elva-labs/awsesh/releases".into(),
+                    command: None,
+                });
             }),
             ("credentials", |s| {
                 ui::preview_authenticated(s);
@@ -3410,6 +3461,197 @@ mod tests {
         let saved = requests.try_recv().expect("Profile preference request");
         assert_eq!(saved.operation, "setProfile");
         assert_eq!(saved.args["profile"], "galleri-readonlyaccess");
+    }
+
+    #[test]
+    fn update_launch_confirmation_does_not_depend_on_workspace_startup() {
+        for result in [
+            Err("WSL workspace unavailable".into()),
+            Ok(json!({"sessions": "invalid"})),
+        ] {
+            let mut state = Sesh::default();
+            let mut tx = Tx::default();
+            let (workflow, requests) = mpsc::channel();
+            let (responses, receiver) = mpsc::channel();
+            state.sender = Some(workflow);
+            assert!(!state.updates.confirm_startup(false, true));
+
+            state.request("desktopStartup", json!({}));
+            let request = requests.try_recv().unwrap();
+            responses
+                .send(SdkMessage::Response(Response { request, result }))
+                .unwrap();
+            responses
+                .send(SdkMessage::Update(update::Event::Ready))
+                .unwrap();
+            state.receiver = Some(receiver);
+            poll(&mut state, 1., &mut tx);
+
+            assert!(state.error);
+            assert!(!state.initialized);
+            assert!(!state.updates.confirm_startup(true, true));
+            assert!(!state.updates.confirm_startup(false, false));
+            assert!(state.updates.confirm_startup(false, true));
+            assert!(!state.updates.confirm_startup(false, true));
+        }
+    }
+
+    #[test]
+    fn update_checks_offer_and_install_releases_from_background_replies() {
+        let mut state = Sesh::default();
+        let mut tx = Tx::default();
+        let (workflow, workflow_requests) = mpsc::channel();
+        let (updates, requests) = mpsc::channel();
+        state.sender = Some(workflow);
+        state.updates.sender = Some(updates);
+        state.request("snapshot", json!({}));
+        assert_eq!(workflow_requests.try_recv().unwrap().operation, "snapshot");
+
+        state.clock = 1.;
+        state.poll_updates(&mut tx);
+        assert!(requests.try_recv().is_err());
+        state.clock = 6.;
+        state.poll_updates(&mut tx);
+        let check = requests.try_recv().unwrap();
+        assert_eq!(check.operation, update::Operation::Check);
+        assert_eq!(state.updates.status(), "Checking for updates…");
+        assert!(state.busy());
+        state.poll_updates(&mut tx);
+        assert!(requests.try_recv().is_err());
+
+        state.update_event(
+            check.id,
+            update::Response::Checked(Err(anyhow::anyhow!("offline"))),
+        );
+        assert!(!state.error);
+        assert!(state.message.is_empty());
+        assert!(state.updates.can_check());
+
+        state.dispatch(Command::CheckForUpdates, &mut tx);
+        let check = requests.try_recv().unwrap();
+        state.update_event(
+            check.id,
+            update::Response::Checked(Ok(updater_release::Check {
+                supported: true,
+                available: false,
+                version: Some(update::VERSION.into()),
+                url: Some("https://github.com/elva-labs/awsesh/releases/tag/v1.0.0".into()),
+                command: None,
+            })),
+        );
+        assert_eq!(state.message, "Sesh is up to date");
+        assert!(state.updates.available.is_none());
+
+        state.dispatch(Command::CheckForUpdates, &mut tx);
+        let check = requests.try_recv().unwrap();
+        state.update_event(
+            check.id,
+            update::Response::Checked(Ok(updater_release::Check {
+                supported: true,
+                available: true,
+                version: Some("9.9.9".into()),
+                url: Some("https://github.com/elva-labs/awsesh/releases/tag/v9.9.9".into()),
+                command: None,
+            })),
+        );
+        assert_eq!(state.updates.status(), "Sesh 9.9.9 is available");
+        assert!(state.commands().iter().any(|(label, command)| {
+            label == "Update to Sesh 9.9.9 and restart" && matches!(command, Command::InstallUpdate)
+        }));
+
+        state.dispatch(Command::InstallUpdate, &mut tx);
+        assert!(requests.try_recv().is_err());
+        state.dispatch(Command::Cancel, &mut tx);
+        assert!(requests.try_recv().is_err());
+        state.dispatch(Command::InstallUpdate, &mut tx);
+        state.dispatch(Command::Confirm, &mut tx);
+        let install = requests.try_recv().unwrap();
+        assert_eq!(
+            install.operation,
+            update::Operation::Install("9.9.9".into())
+        );
+        assert!(state.busy());
+        assert!(state.updates.installing());
+        state.dispatch(Command::InstallUpdate, &mut tx);
+        state.dispatch(Command::CheckForUpdates, &mut tx);
+        assert!(requests.try_recv().is_err());
+
+        state.update_event(install.id, update::Response::Installed(Ok(())));
+        assert!(state.updates.restarting);
+        state.clock = 15.;
+        assert!(!state.poll_updates(&mut tx));
+        state.clock = 16.;
+        assert!(state.poll_updates(&mut tx));
+        assert!(requests.try_recv().is_err());
+    }
+
+    #[test]
+    fn package_managed_updates_copy_the_command_instead_of_installing() {
+        let mut state = Sesh::default();
+        let mut tx = Tx::default();
+        let (sender, requests) = mpsc::channel();
+        state.updates.sender = Some(sender);
+
+        state.dispatch(Command::CheckForUpdates, &mut tx);
+        let check = requests.try_recv().unwrap();
+        state.update_event(
+            check.id,
+            update::Response::Checked(Ok(updater_release::Check {
+                supported: true,
+                available: true,
+                version: Some("9.9.9".into()),
+                url: Some("https://github.com/elva-labs/awsesh/releases/tag/v9.9.9".into()),
+                command: Some("scoop update awsesh-desktop".into()),
+            })),
+        );
+        assert_eq!(
+            state.updates.status(),
+            "Sesh 9.9.9 is available. Update with: scoop update awsesh-desktop"
+        );
+        assert!(state.commands().iter().any(|(label, command)| {
+            label == "Copy the Sesh 9.9.9 update command"
+                && matches!(command, Command::InstallUpdate)
+        }));
+
+        state.dispatch(Command::InstallUpdate, &mut tx);
+        assert!(requests.try_recv().is_err());
+        assert!(!state.updates.installing());
+        assert!(state.message.contains("scoop update awsesh-desktop"));
+    }
+
+    #[test]
+    fn failed_update_installs_report_the_error_and_can_be_retried() {
+        let mut state = Sesh::default();
+        let mut tx = Tx::default();
+        let (sender, requests) = mpsc::channel();
+        state.updates.sender = Some(sender);
+        state.updates.available = Some(update::Release {
+            version: "9.9.9".into(),
+            url: "https://github.com/elva-labs/awsesh/releases/tag/v9.9.9".into(),
+            command: None,
+        });
+
+        state.dispatch(Command::InstallUpdate, &mut tx);
+        state.dispatch(Command::Confirm, &mut tx);
+        let install = requests.try_recv().unwrap();
+        state.update_event(
+            install.id,
+            update::Response::Installed(Err(anyhow::anyhow!("checksum mismatch"))),
+        );
+        assert!(state.error);
+        assert_eq!(
+            state.message,
+            "Cannot install the update: checksum mismatch"
+        );
+        assert!(!state.updates.installing());
+
+        state.dispatch(Command::InstallUpdate, &mut tx);
+        drop(requests);
+        state.dispatch(Command::Confirm, &mut tx);
+        assert!(state.error);
+        assert_eq!(state.message, "Update worker stopped. Restart Sesh.");
+        assert!(!state.updates.installing());
+        assert!(!state.updates.restarting);
     }
 
     #[test]

@@ -1,5 +1,5 @@
 use crate::{
-    AccountDrag, Command, ContextMenu, Entry, Screen, Sesh, platform, select, shared_group,
+    AccountDrag, Command, ContextMenu, Entry, Screen, Sesh, platform, select, shared_group, update,
 };
 use rune::{Color, Cx, El, Icon, Key, Phase, ScrollSpec, TextStyle, col, el, icon, row, text};
 use rune_kit::{
@@ -99,6 +99,11 @@ static REFRESH: Icon = Icon {
     name: "refresh",
     view: 24.,
     body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7"><path d="M4 10a8 8 0 1 1 0 5M4 3v7h7"/></g>"#,
+};
+static DOWNLOAD: Icon = Icon {
+    name: "download",
+    view: 24.,
+    body: r#"<g fill="none" stroke="currentColor" stroke-width="1.7"><path d="M12 3v12m-5-5 5 5 5-5M4 17v4h16v-4"/></g>"#,
 };
 static PLUS: Icon = Icon {
     name: "add",
@@ -237,7 +242,8 @@ fn switch(key: &str, title: &str, checked: bool, command: Command, c: &crate::th
         .child(label(title, c.text))
 }
 
-fn external_link(key: &str, title: &str, url: &'static str, c: &crate::theme::Colors) -> El {
+fn external_link(key: &str, title: &str, url: &str, c: &crate::theme::Colors) -> El {
+    let url = url.to_owned();
     row()
         .key(key)
         .h(30.)
@@ -246,13 +252,13 @@ fn external_link(key: &str, title: &str, url: &'static str, c: &crate::theme::Co
         .focusable(true)
         .role("link")
         .label(title)
-        .help(url)
+        .help(&url)
         .hover(c.text.alpha(0.05))
         .radius(5.)
         .px(6.)
         .child(label(title, c.info))
         .child(icon(&EXTERNAL, 13.).color(c.info))
-        .on_press_tx(move |s: &mut Sesh, tx| s.open_url(url, tx))
+        .on_press_tx(move |s: &mut Sesh, tx| s.open_url(&url, tx))
 }
 
 fn label(value: impl Into<String>, color: Color) -> El {
@@ -836,6 +842,26 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
             .child(label("Add SSO session", c.text))
             .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::NewSession, tx)),
     );
+    let update = s.updates.available.as_ref().map(|release| {
+        let installing = s.updates.installing();
+        let title = if installing {
+            "Updating Sesh…".to_owned()
+        } else {
+            format!("Update to {}", release.version)
+        };
+        let help = if release.command.is_some() {
+            "Copy the command that updates Sesh"
+        } else {
+            "Download the update and restart Sesh"
+        };
+        sidebar_item("update-navigation", &title, false, c)
+            .help(help)
+            .disabled(!s.updates.can_install())
+            .focus_ring(2., 1., c.accent)
+            .child(icon(&DOWNLOAD, 17.).color(c.accent))
+            .child(label(title, c.accent).grow(1.).min_w(0.))
+            .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::InstallUpdate, tx))
+    });
     let credentials = sidebar_item(
         "credentials-navigation",
         "Credentials",
@@ -901,6 +927,7 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
                 .gap(SIDEBAR_ROW_GAP)
                 .px(10.)
                 .py(NAV_PADDING)
+                .children(update)
                 .child(credentials)
                 .child(access_sets)
                 .child(settings),
@@ -2505,13 +2532,7 @@ fn settings(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -
                 )
                 .child(small("AWS Session Manager by Elva", c.muted)),
         )
-        .child(label(
-            format!(
-                "Version {}",
-                option_env!("AWSESH_RELEASE_VERSION").unwrap_or(env!("CARGO_PKG_VERSION"))
-            ),
-            c.muted,
-        ))
+        .child(update_row(s, k, c))
         .child(
             row()
                 .gap(16.)
@@ -2543,6 +2564,54 @@ fn settings(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -
                 })
                 .child(content),
         )
+}
+
+fn update_row(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
+    let updates = &s.updates;
+    let status = updates.status();
+    let ready = updates.can_install();
+    let mut content = row().key("update-row").w_full().gap(12.).center_y().child(
+        col()
+            .grow(1.)
+            .min_w(0.)
+            .gap(2.)
+            .child(label(format!("Version {}", update::VERSION), c.muted))
+            .children(
+                (!status.is_empty())
+                    .then(|| small(status, if ready { c.accent } else { c.muted }).role("status")),
+            ),
+    );
+    if let Some(release) = &updates.available {
+        content = content
+            .child(external_link(
+                "release-notes",
+                "Release notes",
+                &release.url,
+                c,
+            ))
+            .child(
+                Button::new(if release.command.is_some() {
+                    "Copy command"
+                } else {
+                    "Update and restart"
+                })
+                .variant(ButtonVariant::Contrast)
+                .disabled(!ready)
+                .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::InstallUpdate, tx))
+                .build(k)
+                .key("install-update"),
+            );
+    } else {
+        content = content.child(
+            Button::new("Check for updates")
+                .variant(ButtonVariant::Outline)
+                .disabled(!updates.can_check())
+                .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::CheckForUpdates, tx))
+                .build(k)
+                .key("check-updates"),
+        );
+    }
+    content
 }
 
 fn translucency_slider(s: &Sesh, c: &crate::theme::Colors) -> El {
@@ -2941,6 +3010,8 @@ fn form(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -> Op
         "form-confirm",
         if form.submission.is_some() {
             "Saving…"
+        } else if form.operation == "installUpdate" {
+            "Update"
         } else if form.destructive {
             "Confirm"
         } else {
