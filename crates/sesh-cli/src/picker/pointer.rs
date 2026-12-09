@@ -25,6 +25,7 @@ struct Press {
     y: u16,
     sessions: bool,
     filtering: bool,
+    refreshing_accounts: bool,
     target: Target,
 }
 
@@ -83,7 +84,7 @@ pub(super) fn bind(state: &Rc<RefCell<Picker>>, app: &App) {
 }
 
 fn available(picker: &Picker) -> bool {
-    picker.pending.is_none()
+    (picker.pending.is_none() || picker.refreshing_accounts())
         && picker.authentication.is_none()
         && (commands::choosing_theme(picker)
             || matches!(picker.screen, Screen::Sessions | Screen::Accounts)
@@ -106,6 +107,8 @@ fn hit(picker: &Picker, event: &MouseEvent) -> Option<Press> {
         Target::Row(picker.visible.get(index)?.clone())
     } else if picker.input.is_shown() && picker.input.rect().contains(f64::from(x), f64::from(y)) {
         Target::Filter
+    } else if picker.refreshing_accounts() {
+        return None;
     } else {
         Target::Footer(picker.chrome.footer_action_at(x, y)?)
     };
@@ -114,6 +117,7 @@ fn hit(picker: &Picker, event: &MouseEvent) -> Option<Press> {
         y,
         sessions: matches!(picker.screen, Screen::Sessions),
         filtering: picker.filtering,
+        refreshing_accounts: picker.refreshing_accounts(),
         target,
     })
 }
@@ -153,15 +157,15 @@ fn activate(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, target: Target) {
             if picker.filtering {
                 picker.finish_filter(cx);
             }
+            if picker.refreshing_accounts() {
+                return;
+            }
             drop(picker);
             actions::submit(state, cx);
         }
         Target::Filter => {
             if !picker.filtering {
-                picker.filtering = true;
-                let highlight = picker.highlighted().map(str::to_owned);
-                picker.render(highlight.as_deref());
-                picker.input.focus();
+                picker.start_filter();
             }
         }
         Target::Footer(action) => {

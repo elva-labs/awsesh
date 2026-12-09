@@ -107,18 +107,19 @@ pub(super) fn refresh(state: &Rc<RefCell<Picker>>, app: &App) {
     let Some((workflow, name)) = session(state) else {
         return;
     };
-    remember_account_view(&mut state.borrow_mut());
     run(
         state,
         app,
-        Operation::Browse,
+        Operation::RefreshAccounts,
         "Refreshing accounts…",
         async move {
             workflow.refresh_accounts(&name).await?;
             workflow.snapshot(Some(&name), false)
         },
         |state, _, snapshot| {
-            update_accounts(&mut state.borrow_mut(), snapshot, "Accounts refreshed.")
+            let mut picker = state.borrow_mut();
+            remember_account_view(&mut picker);
+            update_accounts(&mut picker, snapshot, "Accounts refreshed.");
         },
     );
 }

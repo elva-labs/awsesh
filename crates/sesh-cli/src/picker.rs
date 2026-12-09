@@ -95,6 +95,7 @@ struct HelpView {
 
 enum Operation {
     Browse,
+    RefreshAccounts,
     SignIn(String),
     Write,
 }
@@ -303,8 +304,10 @@ impl Picker {
     }
 
     fn show_accounts(&mut self) {
+        if !matches!(self.screen, Screen::Accounts) || self.input.value() != self.account_query {
+            self.input.set_value(&self.account_query);
+        }
         self.screen = Screen::Accounts;
-        self.input.set_value(&self.account_query);
         let highlight = self
             .account_highlight
             .as_deref()
@@ -332,6 +335,46 @@ impl Picker {
         cx.app().blur();
         let highlight = self.highlighted().map(str::to_owned);
         self.render(highlight.as_deref());
+    }
+
+    fn start_filter(&mut self) {
+        self.filtering = true;
+        let highlight = self.highlighted().map(str::to_owned);
+        self.render(highlight.as_deref());
+        self.input.focus();
+    }
+
+    fn edit_filter(&mut self, cx: &mut Cx<'_>, key: &KeyEvent, back: bool, select: bool) -> bool {
+        if !back && !select {
+            return false;
+        }
+        if key.kind == KeyEventKind::Press {
+            if back && !self.input.value().is_empty() {
+                self.input.set_value("");
+                self.render(None);
+            } else {
+                self.finish_filter(cx);
+            }
+        }
+        true
+    }
+
+    fn navigation_action(&self, key: &KeyEvent) -> Option<SelectAction> {
+        if self.keybindings.matches("nav_up", key) {
+            Some(SelectAction::MoveUp)
+        } else if self.keybindings.matches("nav_down", key) {
+            Some(SelectAction::MoveDown)
+        } else if self.keybindings.matches("nav_page_up", key) {
+            Some(SelectAction::PageUp)
+        } else if self.keybindings.matches("nav_page_down", key) {
+            Some(SelectAction::PageDown)
+        } else {
+            None
+        }
+    }
+
+    fn refreshing_accounts(&self) -> bool {
+        matches!(self.pending, Some((Operation::RefreshAccounts, _)))
     }
 
     fn navigate(&mut self, action: SelectAction) {
@@ -372,6 +415,19 @@ impl Picker {
         let back = picker.keybindings.matches("back", key);
         let select = picker.keybindings.matches("select", key);
         if let Some((operation, _)) = &picker.pending {
+            if picker.refreshing_accounts() && !quit && (picker.filtering || !back) {
+                if picker.filtering {
+                    return picker.edit_filter(cx, key, back, select);
+                }
+                if let Some(action) = picker.navigation_action(key) {
+                    picker.navigate(action);
+                    return true;
+                }
+                if key.kind == KeyEventKind::Press && picker.keybindings.matches("filter", key) {
+                    picker.start_filter();
+                    return true;
+                }
+            }
             if matches!(operation, Operation::Write) || key.kind != KeyEventKind::Press {
                 return true;
             }
@@ -425,32 +481,9 @@ impl Picker {
             return handle_key(state, cx, key);
         }
         if picker.filtering {
-            if select || back {
-                if key.kind == KeyEventKind::Repeat {
-                    return true;
-                }
-                if back && !picker.input.value().is_empty() {
-                    picker.input.set_value("");
-                    picker.render(None);
-                } else {
-                    picker.finish_filter(cx);
-                }
-                return true;
-            }
-            return false;
+            return picker.edit_filter(cx, key, back, select);
         }
-        let navigation = if picker.keybindings.matches("nav_up", key) {
-            Some(SelectAction::MoveUp)
-        } else if picker.keybindings.matches("nav_down", key) {
-            Some(SelectAction::MoveDown)
-        } else if picker.keybindings.matches("nav_page_up", key) {
-            Some(SelectAction::PageUp)
-        } else if picker.keybindings.matches("nav_page_down", key) {
-            Some(SelectAction::PageDown)
-        } else {
-            None
-        };
-        if let Some(action) = navigation {
+        if let Some(action) = picker.navigation_action(key) {
             picker.navigate(action);
             return true;
         }
@@ -463,10 +496,7 @@ impl Picker {
                 Screen::Sessions | Screen::Accounts | Screen::Roles { .. }
             )
         {
-            picker.filtering = true;
-            let highlight = picker.highlighted().map(str::to_owned);
-            picker.render(highlight.as_deref());
-            picker.input.focus();
+            picker.start_filter();
         } else if back {
             match picker.screen {
                 Screen::Confirm(_) | Screen::Roles { .. } => {
