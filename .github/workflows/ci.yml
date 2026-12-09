@@ -60,14 +60,14 @@ jobs:
                  ...allTargets.map((target) => "terminal-build / " + targetName(target)),
                ]))
              ') &&
-             jq -e --argjson native_jobs "$native_jobs" '((["ci", "desktop", "desktop-windows"] + $native_jobs) - [.jobs[] | select(.conclusion == "success") | .name]) | length == 0' <<< "$jobs" >/dev/null; then
+             jq -e --argjson native_jobs "$native_jobs" '((["ci", "workspace", "desktop", "wsl-helper / build", "desktop-windows", "desktop-wsl"] + $native_jobs) - [.jobs[] | select(.conclusion == "success") | .name]) | length == 0' <<< "$jobs" >/dev/null; then
             echo "Verified version-only change to $version on fully tested base $BASE"
             echo "verified=true" >> "$GITHUB_OUTPUT"
           else
             echo "Full CI is required"
           fi
 
-  ci:
+  workspace:
     needs: release-version
     if: ${{ !cancelled() && needs.release-version.outputs.verified != 'true' }}
     runs-on: ubuntu-latest
@@ -271,3 +271,25 @@ jobs:
         run: Expand-Archive -Path packages/desktop/dist/awsesh-desktop-win32-x64.zip -DestinationPath packages/desktop/dist
 
       - uses: ./.github/actions/verify-wsl
+
+  # Branch rules require the "ci" check. Report success only after every
+  # platform gate passes, or after verifying a version-only change above.
+  ci:
+    needs: [release-version, workspace, sdk-prebuilds, terminal-build, desktop, wsl-helper, desktop-windows, desktop-wsl]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all verification jobs
+        env:
+          JOBS: ${{ toJSON(needs) }}
+        run: |
+          jq -e '
+            .["release-version"] as $version |
+            del(.["release-version"]) |
+            if $version.result == "success" and $version.outputs.verified == "true" then
+              all(.[]; .result == "skipped")
+            else
+              ($version.result == "success" or $version.result == "skipped") and
+              all(.[]; .result == "success")
+            end
+          ' <<< "$JOBS"
