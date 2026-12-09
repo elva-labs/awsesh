@@ -174,12 +174,9 @@ jobs:
               assert.deepEqual(snapshot.accounts, [])
               assert.deepEqual(snapshot.credentials, [])
 
-              const key = "preference/last-session"
-              const storageFile = path.join(dataDir, "storage", key + ".json")
-              const contents = JSON.stringify({ session: "verification" })
-              fs.mkdirSync(path.dirname(storageFile), { recursive: true })
-              fs.writeFileSync(storageFile, contents)
-              assert.equal(JSON.parse(await nativeStorage(configDir, dataDir, "storage.readText", JSON.stringify([key]))), contents)
+               const session = "verification"
+               await nativeStorage(configDir, dataDir, "lastSession.save", JSON.stringify([session]))
+               assert.equal(JSON.parse(await nativeStorage(configDir, dataDir, "lastSession.get", "[]")), session)
             }
             verify().finally(() => fs.rmSync(fixture, { recursive: true, force: true }))
               .catch((error) => { console.error(error); process.exitCode = 1 })
