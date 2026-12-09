@@ -298,51 +298,69 @@ fn rows(picker: &Picker, query: &str) -> Vec<chrome::Row> {
 }
 
 pub(super) fn normalize_search(text: &str, normalized: &mut String) {
+    let fold_ascii = |character: char| match character {
+        '\t'..='\r' | ' ' => None,
+        '\\' => Some('/'),
+        '"' | '`' => Some('\''),
+        character => Some(character.to_ascii_lowercase()),
+    };
     normalized.clear();
     normalized.reserve(text.len());
     if text.is_ascii() {
         for byte in text.bytes() {
-            let folded = match byte {
-                b'\t'..=b'\r' | b' ' => continue,
-                b'\\' => '/',
-                b'"' | b'`' => '\'',
-                byte => char::from(byte.to_ascii_lowercase()),
-            };
-            normalized.push(folded);
+            if let Some(folded) = fold_ascii(char::from(byte)) {
+                normalized.push(folded);
+            }
         }
         return;
     }
+    let lowercased;
+    let text = if text.contains('Σ') {
+        lowercased = text.to_lowercase();
+        lowercased.as_str()
+    } else {
+        text
+    };
     let normalizer = DecomposingNormalizerBorrowed::new_nfkd();
     // Keep Fuzzysort's one-character substitutions so match offsets and ties stay stable.
-    normalized.extend(text.to_lowercase().chars().filter_map(|character| {
-        let folded = match character {
-            '\u{feff}' => return None,
-            character if character.is_whitespace() && character != '\u{85}' => return None,
-            '\\' | '⁄' | '∕' => '/',
-            '"' | '`' | '‘' | '’' | '‚' | '‛' | '“' | '”' | '„' | '‟' | '«' | '»' | '‹' | '›' => {
-                '\''
+    for character in text.chars() {
+        if character.is_ascii() {
+            if let Some(folded) = fold_ascii(character) {
+                normalized.push(folded);
             }
-            '‐' | '–' | '—' | '−' => '-',
-            '…' => '.',
-            'ø' => 'o',
-            'ł' => 'l',
-            'đ' | 'ð' => 'd',
-            'ı' => 'i',
-            'ħ' => 'h',
-            'ŧ' => 't',
-            character if character.is_ascii() || character.len_utf16() != 1 => character,
-            character => {
-                let mut decomposed = normalizer
-                    .normalize_iter(std::iter::once(character))
-                    .filter(|part| !matches!(part, '\u{300}'..='\u{36f}'));
-                match (decomposed.next(), decomposed.next()) {
-                    (Some(part), None) if part.len_utf16() == 1 => part,
-                    _ => character,
+            continue;
+        }
+        for character in character.to_lowercase() {
+            let folded = match character {
+                '\u{feff}' => continue,
+                character if character.is_whitespace() && character != '\u{85}' => continue,
+                '⁄' | '∕' => '/',
+                '‘' | '’' | '‚' | '‛' | '“' | '”' | '„' | '‟' | '«' | '»' | '‹' | '›' => {
+                    '\''
                 }
-            }
-        };
-        Some(folded)
-    }));
+                '‐' | '–' | '—' | '−' => '-',
+                '…' => '.',
+                'ø' => 'o',
+                'ł' => 'l',
+                'đ' | 'ð' => 'd',
+                'ı' => 'i',
+                'ħ' => 'h',
+                'ŧ' => 't',
+                '·' => '·',
+                character if character.is_ascii() || character.len_utf16() != 1 => character,
+                character => {
+                    let mut decomposed = normalizer
+                        .normalize_iter(std::iter::once(character))
+                        .filter(|part| !matches!(part, '\u{300}'..='\u{36f}'));
+                    match (decomposed.next(), decomposed.next()) {
+                        (Some(part), None) if part.len_utf16() == 1 => part,
+                        _ => character,
+                    }
+                }
+            };
+            normalized.push(folded);
+        }
+    }
 }
 
 fn search_score(fields: [Option<&str>; 4], query: &str, normalized: &mut String) -> Option<f64> {
@@ -400,7 +418,10 @@ fn field_score(target: &str, query: &str) -> Option<f64> {
         return Some(score - length_penalty);
     }
 
-    // A non-contiguous match can meet the threshold when each run begins at a word boundary.
+    // A non-contiguous match needs a word boundary between its runs.
+    if target.bytes().all(|byte| byte.is_ascii_alphanumeric()) {
+        return None;
+    }
     let mut remaining = query.chars();
     let mut next = remaining.next()?;
     let mut first = None;
