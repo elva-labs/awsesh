@@ -3,20 +3,75 @@ use napi_derive::napi;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use serde_json::{json, Value};
 use sesh_sso::{Account, AwsClient, Error as SsoError, SsoLoginInfo};
+use tokio_util::sync::CancellationToken;
 
-/// Run a low-level AWSClient operation with positional JSON arguments.
-#[napi(js_name = "nativeSso")]
-pub async fn native_sso(
-    region: String,
-    operation: String,
-    args_json: String,
-    endpoint: Option<String>,
-) -> String {
-    let envelope = match invoke(region, &operation, &args_json, endpoint.as_deref()).await {
+#[napi]
+pub struct NativeSsoRequest {
+    cancellation: CancellationToken,
+}
+
+#[napi]
+pub fn create_native_sso_request() -> NativeSsoRequest {
+    NativeSsoRequest {
+        cancellation: CancellationToken::new(),
+    }
+}
+
+#[napi]
+impl NativeSsoRequest {
+    #[napi]
+    pub fn cancel(&self) {
+        self.cancellation.cancel();
+    }
+
+    #[napi]
+    pub async fn run(
+        &self,
+        region: String,
+        operation: String,
+        args_json: String,
+        endpoint: Option<String>,
+    ) -> String {
+        let result = tokio::select! {
+            biased;
+            _ = self.cancellation.cancelled() => Err(AdapterError {
+                name: "AbortError",
+                message: "Request aborted".into(),
+                status: None,
+            }),
+            result = invoke(region, &operation, &args_json, endpoint.as_deref()) => result,
+        };
+        envelope(result)
+    }
+}
+
+fn envelope(result: Result<Value, AdapterError>) -> String {
+    let envelope = match result {
         Ok(result) => json!({ "result": result }),
         Err(error) => json!({ "error": error }),
     };
     envelope.to_string()
+}
+
+#[napi]
+pub fn native_sso_url(operation: String, args_json: String) -> String {
+    let result = (|| match operation.as_str() {
+        "getDashboardURL" => {
+            let (start_url,): (String,) = arguments(&args_json)?;
+            Ok(json!(sesh_sso::dashboard_url(&start_url)))
+        }
+        "getAccountURL" => {
+            let (account_id, start_url, role_name): (String, String, String) =
+                arguments(&args_json)?;
+            Ok(json!(sesh_sso::account_url(
+                &account_id,
+                &start_url,
+                &role_name
+            )))
+        }
+        _ => Err(AdapterError::invalid_arguments()),
+    })();
+    envelope(result)
 }
 
 async fn invoke(
@@ -72,22 +127,6 @@ async fn invoke(
                 "sessionToken": credentials.session_token,
                 "expiration": timestamp(credentials.expiration),
             }))
-        }
-        "getRegion" => {
-            let []: [Value; 0] = arguments(args)?;
-            Ok(json!(region))
-        }
-        "getDashboardURL" => {
-            let (start_url,): (String,) = arguments(args)?;
-            Ok(json!(client()?.get_dashboard_url(&start_url)))
-        }
-        "getAccountURL" => {
-            let (account_id, start_url, role_name): (String, String, String) = arguments(args)?;
-            Ok(json!(client()?.get_account_url(
-                &account_id,
-                &start_url,
-                &role_name
-            )))
         }
         _ => Err(AdapterError {
             name: "TypeError",

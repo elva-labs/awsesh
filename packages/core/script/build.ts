@@ -61,7 +61,7 @@ const distPkg = {
 await Bun.file(path.join(distDir, "package.json")).write(JSON.stringify(distPkg, null, 2))
 await copyFile(path.join(dir, "README.md"), path.join(distDir, "README.md"))
 
-await $`bun build ./src/index.ts --outdir ${distDir} --target node --format esm --external @aws-sdk/client-sso --external @aws-sdk/client-sso-oidc`
+await $`bun build ./src/index.ts --outdir ${distDir} --target node --format esm`
 
 await $`bun run tsc --project tsconfig.build.json --emitDeclarationOnly --outDir ${distDir}`
 

@@ -15,10 +15,6 @@
     "build": "bun run ./script/build.ts",
     "build:native": "bun run ./script/build-native.ts"
   },
-  "dependencies": {
-    "@aws-sdk/client-sso": "^3.1171.0",
-    "@aws-sdk/client-sso-oidc": "^3.1171.0"
-  },
   "devDependencies": {
     "@awsesh/script": "workspace:*",
     "@types/bun": "1.4.4",

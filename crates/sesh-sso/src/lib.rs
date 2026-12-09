@@ -318,14 +318,11 @@ impl AwsClient {
     }
 
     pub fn get_dashboard_url(&self, start_url: &str) -> String {
-        format!("{}/start/#/?tab=accounts", portal_url(start_url))
+        dashboard_url(start_url)
     }
 
     pub fn get_account_url(&self, account_id: &str, start_url: &str, role_name: &str) -> String {
-        format!(
-            "{}/start/#/console?account_id={account_id}&role_name={role_name}",
-            portal_url(start_url)
-        )
+        account_url(account_id, start_url, role_name)
     }
 
     fn oidc_request(&self, path: &str) -> RequestBuilder {
@@ -337,6 +334,17 @@ impl AwsClient {
             .get(&self.portal_endpoint, path)
             .header(SSO_BEARER_HEADER, access_token)
     }
+}
+
+pub fn dashboard_url(start_url: &str) -> String {
+    format!("{}/start/#/?tab=accounts", portal_url(start_url))
+}
+
+pub fn account_url(account_id: &str, start_url: &str, role_name: &str) -> String {
+    format!(
+        "{}/start/#/console?account_id={account_id}&role_name={role_name}",
+        portal_url(start_url)
+    )
 }
 
 fn nonempty(value: Option<String>) -> Option<String> {
