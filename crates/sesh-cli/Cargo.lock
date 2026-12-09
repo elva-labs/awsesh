@@ -1251,6 +1251,7 @@ dependencies = [
  "anyhow",
  "chrono",
  "clap",
+ "icu_normalizer",
  "opentui",
  "serde",
  "serde_json",

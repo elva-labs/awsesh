@@ -632,8 +632,13 @@ impl Picker {
 }
 
 fn matches_query(text: &str, query: &str) -> bool {
-    let text = text.to_lowercase();
-    query.split_whitespace().all(|term| text.contains(term))
+    let mut normalized = String::new();
+    let mut needle = String::new();
+    account_view::normalize_search(text, &mut normalized);
+    query.split_whitespace().all(|term| {
+        account_view::normalize_search(term, &mut needle);
+        normalized.contains(&needle)
+    })
 }
 
 pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Option<Selection>> {

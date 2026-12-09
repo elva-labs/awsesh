@@ -325,7 +325,7 @@ jobs:
               "accounts": [
                   {"name": "Beacon", "accountId": "123456789011"},
                   {"name": "FilteredTarget", "accountId": "123456789012"},
-                  {"name": "NorthernRestricted", "accountId": "987654321098"},
+                  {"name": "Fleet Pórtal", "accountId": "987654321098"},
               ],
           }))
           layout_file = storage / "preference/account-layout.json"
@@ -334,24 +334,24 @@ jobs:
               "groups": {
                   "123456789011": "Favorites",
                   "123456789012": "Favorites",
-                  "987654321098": "Operations",
+                  "987654321098": "Ops::Nordic",
               },
-              "collapsed": ["Favorites", "Operations"],
+              "collapsed": ["Favorites", "Ops::Nordic"],
           }}))
           (config / "config.json").write_text(json.dumps({
-              "keybinds": {"select": ["ctrl+g"], "nav_down": ["n"], "filter": ["f"]},
+              "keybinds": {"select": ["ctrl+g"], "nav_down": ["p"], "filter": ["f"]},
           }))
 
           def grouped_accounts(expect_screen, send, _resize):
-              expect_screen("Beacon", "Operations", "3 accounts")
-              send(b"n\x07")
+              expect_screen("Beacon", "Ops::Nordic", "3 accounts")
+              send(b"p\x07")
               expect_screen("FilteredTarget")
-              send(b"fnort")
+              send(b"ffleetportal")
               expect_screen("987654321098")
               send(b"\x03")
 
           picker(["tui", name], grouped_accounts)
-          if json.loads(layout_file.read_text())[name]["collapsed"] != ["Operations"]:
+          if json.loads(layout_file.read_text())[name]["collapsed"] != ["Ops::Nordic"]:
               raise AssertionError("Group navigation and filtering changed the wrong collapsed section")
           print("The packaged picker passed session editing and grouped account navigation checks")
           PY

@@ -1,6 +1,7 @@
-use super::{Picker, RoleIntent, Screen, actions, chrome, dialog, matches_query};
+use super::{Picker, RoleIntent, Screen, actions, chrome, dialog};
 use crate::snapshot::display;
 use chrono::{DateTime, Utc};
+use icu_normalizer::DecomposingNormalizerBorrowed;
 use opentui::{
     input::{KeyEvent, KeyEventKind},
     prelude::*,
@@ -274,16 +275,52 @@ fn rows(picker: &Picker, query: &str) -> Vec<chrome::Row> {
     rows
 }
 
-fn normalize_search(text: &str, normalized: &mut String) {
+pub(super) fn normalize_search(text: &str, normalized: &mut String) {
     normalized.clear();
     normalized.reserve(text.len());
-    for character in text.chars().filter(|character| !character.is_whitespace()) {
-        if character.is_ascii() {
-            normalized.push(character.to_ascii_lowercase());
-        } else {
-            normalized.extend(character.to_lowercase());
-        }
+    if text.is_ascii() {
+        normalized.extend(
+            text.bytes()
+                .filter(|byte| !matches!(byte, b'\t'..=b'\r' | b' '))
+                .map(|byte| match byte {
+                    b'\\' => '/',
+                    b'"' | b'`' => '\'',
+                    byte => char::from(byte.to_ascii_lowercase()),
+                }),
+        );
+        return;
     }
+    let normalizer = DecomposingNormalizerBorrowed::new_nfkd();
+    // Keep Fuzzysort's one-character substitutions so match offsets and ties stay stable.
+    normalized.extend(text.to_lowercase().chars().filter_map(|character| {
+        let folded = match character {
+            '\u{feff}' => return None,
+            character if character.is_whitespace() && character != '\u{85}' => return None,
+            '\\' | '⁄' | '∕' => '/',
+            '"' | '`' | '‘' | '’' | '‚' | '‛' | '“' | '”' | '„' | '‟' | '«' | '»' | '‹' | '›' => {
+                '\''
+            }
+            '‐' | '–' | '—' | '−' => '-',
+            '…' => '.',
+            'ø' => 'o',
+            'ł' => 'l',
+            'đ' | 'ð' => 'd',
+            'ı' => 'i',
+            'ħ' => 'h',
+            'ŧ' => 't',
+            character if character.is_ascii() => character,
+            character => {
+                let mut decomposed = normalizer
+                    .normalize_iter(std::iter::once(character))
+                    .filter(|part| !matches!(part, '\u{300}'..='\u{36f}'));
+                match (decomposed.next(), decomposed.next()) {
+                    (Some(part), None) if part.len_utf16() == 1 => part,
+                    _ => character,
+                }
+            }
+        };
+        Some(folded)
+    }));
 }
 
 fn search_score(fields: [Option<&str>; 4], query: &str, normalized: &mut String) -> Option<f64> {
@@ -454,12 +491,18 @@ pub(super) fn render_roles(picker: &mut Picker, app: &App, preferred: Option<&st
         RoleIntent::Prefer | RoleIntent::Activate => "Select Role",
         RoleIntent::Console => "Select Role for AWS Console",
     };
-    let query = picker.dialog.input.value().to_lowercase();
+    let query = picker.dialog.input.value();
+    let mut normalized = String::new();
+    let mut needle = String::new();
+    normalize_search(&query, &mut needle);
     let rows: Vec<_> = picker
         .account(account_id)
         .into_iter()
         .flat_map(|account| &account.roles)
-        .filter(|role| matches_query(role, &query))
+        .filter(|role| {
+            needle.is_empty()
+                || search_score([Some(role), None, None, None], &needle, &mut normalized).is_some()
+        })
         .map(|role| dialog::Row::new(role, display(role)))
         .collect();
     let selected = preferred
