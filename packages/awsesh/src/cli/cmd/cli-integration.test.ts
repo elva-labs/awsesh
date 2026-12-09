@@ -19,7 +19,10 @@ function makeEnv(overrides: Record<string, string> = {}) {
 }
 
 async function runCli(args: string[], env: Record<string, string> = {}) {
-  const result = await Bun.spawn(["bun", "run", CLI, ...args], {
+  const command = process.env.AWSESH_CLI_BINARY
+    ? [process.env.AWSESH_CLI_BINARY, ...args]
+    : ["bun", "run", CLI, ...args];
+  const result = await Bun.spawn(command, {
     env: makeEnv(env),
     stderr: "pipe",
     stdout: "pipe",

@@ -2,8 +2,11 @@ import { $ } from "bun"
 import { Script, releaseMetadata } from "@awsesh/script"
 import { createHash } from "node:crypto"
 import { createReadStream } from "node:fs"
+import { mkdtemp, rm } from "node:fs/promises"
+import { tmpdir } from "node:os"
 import path from "node:path"
 import { allTargets, targetName } from "../awsesh/script/targets"
+import { validateSdkArchive } from "./sdk-prebuilds"
 
 export const repository = "elva-labs/awsesh"
 export const root = path.resolve(import.meta.dir, "../..")
@@ -22,24 +25,32 @@ export function requireRepository() {
   if (process.env.GITHUB_REPOSITORY !== repository) throw new Error(`Releases must run in ${repository}`)
 }
 
-export async function desktopManifests() {
+async function cargoPackageFiles(directory: string, name: string) {
   return Promise.all(["Cargo.toml", "Cargo.lock"].map(async (file) => {
-    const location = path.join(root, "packages/desktop", file)
+    const location = path.join(root, directory, file)
     const contents = await Bun.file(location).text()
     const manifest: unknown = Bun.TOML.parse(contents)
     if (!manifest || typeof manifest !== "object" || !("package" in manifest)) throw new Error(`Missing Cargo package: ${file}`)
     const entries: unknown[] = Array.isArray(manifest.package) ? manifest.package : [manifest.package]
-    const matches = entries.filter((entry) => entry && typeof entry === "object" && "name" in entry && entry.name === "awsesh-desktop")
+    const matches = entries.filter((entry) => entry && typeof entry === "object" && "name" in entry && entry.name === name)
     const entry = matches[0]
     if (matches.length !== 1 || !entry || typeof entry !== "object" || !("version" in entry) || typeof entry.version !== "string") {
-      throw new Error(`Missing or duplicate desktop Cargo version: ${file}`)
+      throw new Error(`Missing or duplicate Cargo version for ${name}: ${file}`)
     }
     const pattern = file === "Cargo.toml"
       ? /^(\[package\][\s\S]*?^version = ")([^"\r\n]+)(")/m
-      : /^(\[\[package\]\]\r?\nname = "awsesh-desktop"\r?\nversion = ")([^"\r\n]+)(")/m
+      : new RegExp(`^(\\[\\[package\\]\\]\\r?\\nname = "${name}"\\r?\\nversion = ")([^"\\r\\n]+)(")`, "m")
     if (pattern.exec(contents)?.[2] !== entry.version) throw new Error(`Unsupported Cargo version formatting: ${file}`)
     return { location, contents, pattern, version: entry.version }
   }))
+}
+
+export async function distributableCargoFiles() {
+  const packages = await Promise.all([
+    cargoPackageFiles("packages/desktop", "awsesh-desktop"),
+    cargoPackageFiles("crates/sesh-cli", "sesh-cli"),
+  ])
+  return packages.flat()
 }
 
 export async function validateTag() {
@@ -57,7 +68,7 @@ export async function validateTag() {
       throw new Error(`Manifest version does not match ${tag}: ${file}`)
     }
   }
-  for (const manifest of await desktopManifests()) {
+  for (const manifest of await distributableCargoFiles()) {
     if (manifest.version !== Script.version) throw new Error(`Cargo version does not match ${tag}: ${manifest.location}`)
   }
   return { tag, commit }
@@ -123,7 +134,9 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
         with archive.open(entry) as stream:
             require(stream.read(4) == b"\x00\x05\x16\x07", "Invalid AppleDouble metadata")
     require(archive.testzip() is None, "Corrupt desktop ZIP contents")
-    required = ["Sesh.app/Contents/Info.plist", "Sesh.app/Contents/MacOS/sesh", "Sesh.app/Contents/MacOS/awsesh-sdk"]
+    executable = "Sesh.app/Contents/MacOS/sesh"
+    require([name for name in names if name.startswith("Sesh.app/Contents/MacOS/") and name != "Sesh.app/Contents/MacOS/"] == [executable], "Unexpected macOS bundle executable layout")
+    required = ["Sesh.app/Contents/Info.plist", executable]
     for name in required:
         require(name in names and archive.getinfo(name).file_size > 0 and not archive.getinfo(name).is_dir(), "Missing or empty desktop bundle member: " + name)
     require(archive.getinfo(required[0]).file_size <= 1048576, "Oversized desktop Info.plist")
@@ -143,13 +156,12 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
         require(plist.get(key) == value, "Desktop bundle metadata mismatch: " + key)
     build = plist.get("CFBundleVersion")
     require(isinstance(build, str) and (build == base or (re.fullmatch(r"[1-9][0-9]*", build) is not None and int(build) <= 9007199254740991)), "Invalid numeric Apple build version")
-    for name in required[1:]:
-        require(archive.getinfo(name).external_attr >> 16 & 0o111, "Desktop binary is not executable: " + name)
-        with archive.open(name) as stream:
-            header = stream.read(32)
-        require(len(header) == 32, "Truncated Mach-O header: " + name)
-        magic, cpu, subtype, filetype, commands, size, flags, reserved = struct.unpack("<8I", header)
-        require(magic == 0xfeedfacf and cpu == 0x0100000c and filetype == 2, "Desktop binary must be ARM64 Mach-O: " + name)
+    require(archive.getinfo(executable).external_attr >> 16 & 0o111, "Desktop binary is not executable")
+    with archive.open(executable) as stream:
+        header = stream.read(32)
+    require(len(header) == 32, "Truncated desktop Mach-O header")
+    magic, cpu, subtype, filetype, commands, size, flags, reserved = struct.unpack("<8I", header)
+    require(magic == 0xfeedfacf and cpu == 0x0100000c and filetype == 2, "Desktop binary must be ARM64 Mach-O")
 `
   await $`python3 -c ${validation} ${file} ${version}`.quiet()
 }
@@ -180,7 +192,7 @@ def read_release_version(data):
         cursor += 2
     return "".join(value)
 
-required = ["Sesh/awsesh-sdk.exe", "Sesh/awsesh-sdk-linux-x64", "Sesh/LICENSE", "Sesh/sesh.exe"]
+required = ["Sesh/awsesh-sdk-linux-x64", "Sesh/LICENSE", "Sesh/sesh.exe"]
 
 with zipfile.ZipFile(sys.argv[1]) as archive:
     infos = archive.infolist()
@@ -209,6 +221,33 @@ with zipfile.ZipFile(sys.argv[1]) as archive:
     require(len(linux) == 64 and linux[:6] == b"\x7fELF\x02\x01" and struct.unpack_from("<H", linux, 18)[0] == 62, "Linux SDK helper must be x86_64 ELF")
 `
   await $`python3 -c ${validation} ${file} ${version}`.quiet()
+}
+
+async function validateLinuxArtifacts(directory: string) {
+  const temporary = await mkdtemp(path.join(tmpdir(), "awsesh-linux-verification-"))
+  const inspector = path.join(root, "packages", "scripts", "verify-linux-elf.py")
+  try {
+    for (const target of allTargets) {
+      if (target.os !== "linux" || target.abi === "musl") continue
+      const name = targetName(target)
+      const binary = path.join(temporary, name)
+      await $`tar -xOf ${path.join(directory, `${name}.tar.gz`)} awsesh > ${binary}`
+      await $`python3 ${inspector} abi ${target.arch} ${binary}`
+      if (target.arch === "arm64" || target.avx2 === false) {
+        await $`python3 ${inspector} cpu-notes ${target.arch} ${binary}`
+      }
+    }
+
+    for (const architecture of ["arm64", "x64"]) {
+      const name = `sesh-node-linux-${architecture}-gnu.node`
+      const addon = path.join(temporary, name)
+      await $`tar -xOf ${path.join(directory, sdkArchive)} package/prebuilds/${name} > ${addon}`
+      await $`python3 ${inspector} abi ${architecture} ${addon}`
+      await $`python3 ${inspector} cpu-notes ${architecture} ${addon}`
+    }
+  } finally {
+    await rm(temporary, { recursive: true, force: true })
+  }
 }
 
 export async function validateArtifacts(directory: string, tag: string, commit: string) {
@@ -240,13 +279,8 @@ export async function validateArtifacts(directory: string, tag: string, commit: 
   }
   await validateDesktopArchive(path.join(directory, desktopArchive))
   await validateWindowsDesktopArchive(path.join(directory, desktopWindowsArchive))
-  const archive = path.join(directory, sdkArchive)
-  const sdk: unknown = JSON.parse(await $`tar -xOf ${archive} package/package.json`.text())
-  if (!sdk || typeof sdk !== "object" || !("name" in sdk) || sdk.name !== "@awsesh/core"
-    || !("version" in sdk) || sdk.version !== Script.version) throw new Error("SDK package metadata mismatch")
-  for (const name of ["index.js", "index.d.ts"]) {
-    if (!(await $`tar -xOf ${archive} package/${name}`.text()).trim()) throw new Error(`SDK is missing ${name}`)
-  }
+  await validateSdkArchive(path.join(directory, sdkArchive), Script.version)
+  await validateLinuxArtifacts(directory)
 }
 
 export async function downloadArtifacts(tag: string, commit: string, directory: string) {

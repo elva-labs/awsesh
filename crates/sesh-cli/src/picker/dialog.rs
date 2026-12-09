@@ -1,0 +1,455 @@
+use super::{Picker, Screen, access_sets, commands, preferences, sessions};
+use opentui::prelude::*;
+use std::{cell::RefCell, rc::Rc};
+
+const SEARCH_LIST_MINIMUM_ROWS: u16 = 5;
+
+pub(super) struct Dialog {
+    backdrop: View,
+    panel: ScrollBox,
+    content: View,
+    status: Text,
+    pub(super) input: Input,
+    selected: usize,
+    offset: usize,
+    ids: Vec<String>,
+    visible_rows: Vec<(usize, View)>,
+}
+
+impl Dialog {
+    pub(super) fn new(app: &App) -> Self {
+        let backdrop = View::new(app)
+            .absolute()
+            .position(Edge::Left, 0)
+            .position(Edge::Top, 0)
+            .width(Length::percent(100.0))
+            .height(Length::percent(100.0))
+            .align_items(Align::Center)
+            .justify(Justify::Center)
+            .z_index(10)
+            .bg(Color::rgba(0, 0, 0, 150))
+            .visible(false);
+        let content = View::new(app).padding(1).shrink(0.0);
+        let panel = ScrollBox::new(app).scrollbars(false);
+        panel.add(&content);
+        backdrop.add(&panel);
+        app.root().add(&backdrop);
+        Self {
+            backdrop,
+            panel,
+            content,
+            status: Text::new(app, "").wrap(WrapMode::Word).visible(false),
+            input: Input::new(app),
+            selected: 0,
+            offset: 0,
+            ids: Vec::new(),
+            visible_rows: Vec::new(),
+        }
+    }
+
+    pub(super) fn bind(state: &Rc<RefCell<Picker>>, app: &App) {
+        let dialog = &state.borrow().dialog;
+        let input = dialog.input.clone();
+        let content = dialog.content.clone();
+        let picker = Rc::downgrade(state);
+        content.on_resize(move |_, rect| {
+            if let Some(state) = picker.upgrade() {
+                state.borrow().dialog.panel.height(rect.height.max(1.0));
+            }
+        });
+        let picker = Rc::downgrade(state);
+        input.on_change(move |cx, _| {
+            if let Some(state) = picker.upgrade() {
+                let mut picker = state.borrow_mut();
+                if picker.overlay.is_some() {
+                    commands::filter(&mut picker, cx.app());
+                } else if matches!(picker.screen, Screen::Preferences(_)) {
+                    preferences::filter(&mut picker, cx.app());
+                } else if matches!(
+                    picker.screen,
+                    Screen::Roles { .. }
+                        | Screen::AccessSets(
+                            access_sets::View::Sessions(_)
+                                | access_sets::View::Accounts(..)
+                                | access_sets::View::Roles(..)
+                                | access_sets::View::ProfileActions(..),
+                        )
+                ) {
+                    picker.dialog.reset_list();
+                    picker.render(None);
+                }
+            }
+        });
+        let picker = Rc::downgrade(state);
+        app.on_resize(move |cx, _, _| {
+            if let Some(state) = picker.upgrade() {
+                let mut picker = state.borrow_mut();
+                picker.dialog.resize(cx.app());
+                if picker.overlay.is_some() {
+                    commands::resize(&mut picker, cx.app());
+                } else {
+                    match picker.screen {
+                        Screen::Preferences(_) => preferences::resize(&mut picker, cx.app()),
+                        Screen::SessionForm(_) => sessions::resize(&picker, cx.app()),
+                        Screen::Roles { .. } | Screen::AccessSets(_) | Screen::Credentials(_)
+                            if picker.dialog.active() =>
+                        {
+                            let selected = picker.dialog.selected_id().map(str::to_owned);
+                            picker.render(selected.as_deref());
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        });
+    }
+
+    pub(super) fn active(&self) -> bool {
+        self.backdrop.is_visible()
+    }
+
+    pub(super) fn editing(&self) -> bool {
+        self.input.is_focused()
+    }
+
+    pub(super) fn close(&mut self) {
+        self.backdrop.visible(false);
+        self.panel.scroll_to(0.0, 0.0);
+        self.content.clear();
+        self.status("");
+        self.selected = 0;
+        self.offset = 0;
+        self.ids.clear();
+        self.visible_rows.clear();
+    }
+
+    pub(super) fn reset_list(&mut self) {
+        self.selected = 0;
+        self.offset = 0;
+    }
+
+    fn resize(&self, app: &App) {
+        let (width, height) = app.size();
+        self.panel.width(width.saturating_sub(2).clamp(1, 60));
+        self.panel.max_height(height.max(1));
+    }
+
+    pub(super) fn show(&self, app: &App, body: &impl Widget) {
+        self.resize(app);
+        self.content.clear().add(body).add(&self.status);
+        self.content.bg(app.theme().background);
+        self.status.fg(app.theme().muted);
+        self.backdrop.visible(true);
+    }
+
+    pub(super) fn status(&self, message: &str) {
+        self.status
+            .set_text(message)
+            .margin_x(2)
+            .margin_edge(Edge::Top, 1)
+            .visible(!message.is_empty());
+    }
+
+    pub(super) fn header(app: &App, title: &str, back: &str, color: Color) -> View {
+        View::new(app)
+            .row()
+            .gap(1)
+            .justify(Justify::SpaceBetween)
+            .child(&Text::new(app, title).bold().fg(color).truncate(true))
+            .child(&Text::new(app, back).fg(app.theme().muted).shrink(0.0))
+    }
+
+    pub(super) fn edit_colors(input: &Input, theme: Theme, search: bool) {
+        let foreground = if search {
+            theme.muted
+        } else {
+            theme.foreground
+        };
+        input
+            .colors(foreground, theme.background)
+            .focused_colors(foreground, theme.background)
+            .cursor_color(theme.highlight_bg)
+            .placeholder_color(Color::rgb(102, 102, 102));
+    }
+
+    pub(super) fn focus_field(&self, input: &Input) {
+        input.focus();
+        input.perform(EditorAction::BufferEnd);
+        self.panel.scroll_into_view(input);
+    }
+
+    pub(super) fn footer(app: &App, hint: impl Into<Content>, confirm: &str, color: Color) -> View {
+        let theme = app.theme();
+        let buttons = View::new(app)
+            .row()
+            .gap(1)
+            .shrink(0.0)
+            .child(&Text::new(app, " Cancel ").fg(theme.muted))
+            .child(
+                &Text::new(app, format!(" {confirm} "))
+                    .fg(theme.background)
+                    .bg(color),
+            );
+        View::new(app)
+            .row()
+            .gap(1)
+            .padding_edge(Edge::Bottom, 1)
+            .justify(Justify::SpaceBetween)
+            .child(&Text::new(app, hint).fg(theme.muted).truncate(true))
+            .child(&buttons)
+    }
+
+    pub(super) fn selected_id(&self) -> Option<&str> {
+        self.ids.get(self.selected).map(String::as_str)
+    }
+
+    pub(super) fn contains(&self, x: u16, y: u16) -> bool {
+        self.panel.rect().contains(f64::from(x), f64::from(y))
+    }
+
+    pub(super) fn row_at(&self, x: u16, y: u16) -> Option<&str> {
+        if !self.contains(x, y) {
+            return None;
+        }
+        let (index, _) = self
+            .visible_rows
+            .iter()
+            .find(|(_, row)| row.is_shown() && row.rect().contains(f64::from(x), f64::from(y)))?;
+        self.ids.get(*index).map(String::as_str)
+    }
+
+    pub(super) fn selected(&self) -> usize {
+        self.selected
+    }
+
+    pub(super) fn row_count(&self) -> usize {
+        self.ids.len()
+    }
+
+    pub(super) fn select(&mut self, index: usize) {
+        self.selected = index;
+    }
+
+    pub(super) fn selected_starts_scrolled_list(&self) -> bool {
+        self.offset > 0 && self.offset == self.selected
+    }
+
+    pub(super) fn scroll_to_selection(&mut self) {
+        self.offset = self.selected;
+    }
+
+    pub(super) fn move_selection(&mut self, count: usize, delta: isize) {
+        if count == 0 {
+            return;
+        }
+        let next = self.selected as isize + delta;
+        self.selected = if next < 0 {
+            count - 1
+        } else if next as usize >= count {
+            0
+        } else {
+            next as usize
+        };
+        if self.selected == 0 {
+            self.offset = 0;
+        }
+    }
+
+    pub(super) fn list(
+        &mut self,
+        app: &App,
+        title: &str,
+        back: &str,
+        placeholder: Option<&str>,
+        rows: &[Row],
+    ) {
+        self.show_list(app, title, back, placeholder, rows, None);
+    }
+
+    pub(super) fn list_roles(&mut self, app: &App, title: &str, back: &str, rows: &[Row]) {
+        self.search_list(app, title, back, "Search", rows);
+    }
+
+    pub(super) fn search_list(
+        &mut self,
+        app: &App,
+        title: &str,
+        back: &str,
+        placeholder: &str,
+        rows: &[Row],
+    ) {
+        self.show_list(
+            app,
+            title,
+            back,
+            Some(placeholder),
+            rows,
+            Some(SEARCH_LIST_MINIMUM_ROWS),
+        );
+    }
+
+    fn show_list(
+        &mut self,
+        app: &App,
+        title: &str,
+        back: &str,
+        placeholder: Option<&str>,
+        rows: &[Row],
+        minimum_rows: Option<u16>,
+    ) {
+        let theme = app.theme();
+        let search = placeholder.is_some();
+        let focused = self.input.is_focused();
+        let header = View::new(app)
+            .margin_edge(Edge::Left, 3)
+            .margin_edge(Edge::Right, 2)
+            .child(&Self::header(app, title, back, theme.foreground));
+        if let Some(placeholder) = placeholder {
+            Self::edit_colors(&self.input, theme, true);
+            self.input.placeholder(placeholder);
+            header.add(&self.input.margin_y(1));
+        }
+        let body = View::new(app).gap(1).child(&header);
+        let list = View::new(app).margin_x(2);
+        if let Some(minimum_rows) = minimum_rows {
+            list.min_height(minimum_rows);
+        }
+        body.add(&list);
+
+        let mut lines = Vec::new();
+        let mut category = "";
+        let mut active_line = 0;
+        for (index, row) in rows.iter().enumerate() {
+            if row.category != category {
+                category = row.category;
+                if index > 0 {
+                    lines.push(Line::Space);
+                }
+                lines.push(Line::Category(category));
+            }
+            if index == self.selected {
+                active_line = lines.len();
+            }
+            lines.push(Line::Option(index, row));
+        }
+        if rows.is_empty() {
+            lines.push(Line::Empty);
+        }
+        let height = usize::from(app.size().1);
+        let limit = if search {
+            (height * 3 / 5)
+                .saturating_sub(6)
+                .max(usize::from(SEARCH_LIST_MINIMUM_ROWS))
+        } else {
+            (height / 2).saturating_sub(4).max(1)
+        };
+        if self.offset == 0
+            && active_line >= limit
+            && rows
+                .get(self.selected)
+                .is_some_and(|row| row.current == Some(true))
+        {
+            self.offset = active_line;
+        }
+        self.offset = self
+            .offset
+            .min(active_line)
+            .min(lines.len().saturating_sub(limit))
+            .max((active_line + 1).saturating_sub(limit));
+        self.visible_rows.clear();
+        for line in lines.into_iter().skip(self.offset).take(limit) {
+            let widget = match line {
+                Line::Space => View::new(app).height(1),
+                Line::Category(name) => View::new(app)
+                    .padding_x(1)
+                    .child(&Text::new(app, name).fg(theme.accent).bold().truncate(true)),
+                Line::Empty => View::new(app)
+                    .padding_x(1)
+                    .child(&Text::new(app, "No matches").fg(theme.muted)),
+                Line::Option(index, row) => {
+                    let widget = row.widget(app, theme, index == self.selected, search);
+                    self.visible_rows.push((index, widget.clone()));
+                    widget
+                }
+            };
+            list.add(&widget);
+        }
+        self.show(app, &body);
+        self.ids = rows.iter().map(|row| row.id.clone()).collect();
+        if focused && search {
+            self.input.focus();
+        }
+    }
+}
+
+enum Line<'a> {
+    Space,
+    Category(&'a str),
+    Empty,
+    Option(usize, &'a Row),
+}
+
+pub(super) struct Row {
+    pub(super) id: String,
+    pub(super) title: String,
+    pub(super) category: &'static str,
+    pub(super) description: String,
+    pub(super) shortcut: String,
+    pub(super) current: Option<bool>,
+}
+
+impl Row {
+    pub(super) fn new(id: impl Into<String>, title: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            title: title.into(),
+            category: "",
+            description: String::new(),
+            shortcut: String::new(),
+            current: None,
+        }
+    }
+
+    fn widget(&self, app: &App, theme: Theme, active: bool, search: bool) -> View {
+        let primary = theme.highlight_bg;
+        let foreground = if !active && self.current == Some(true) {
+            primary
+        } else if !active {
+            theme.foreground
+        } else if !search {
+            theme.highlight_fg
+        } else if 299 * u32::from(primary.r)
+            + 587 * u32::from(primary.g)
+            + 114 * u32::from(primary.b)
+            > 127_500
+        {
+            Color::rgb(0, 0, 0)
+        } else {
+            Color::rgb(255, 255, 255)
+        };
+        let muted = if active { foreground } else { theme.muted };
+        let label = Text::new(
+            app,
+            [
+                self.title.as_str().fg(foreground),
+                self.description.as_str().fg(muted),
+            ],
+        )
+        .grow(1.0)
+        .truncate(true);
+        let row = View::new(app).row().gap(1).padding_x(1);
+        if let Some(current) = self.current {
+            let marker = if current { "● " } else { "  " };
+            row.add(&Text::new(app, marker).fg(foreground).shrink(0.0));
+        }
+        row.add(&label);
+        if active {
+            label.bold();
+            row.bg(primary);
+        }
+        if !self.shortcut.is_empty() {
+            row.add(&Text::new(app, &self.shortcut).fg(muted).shrink(0.0));
+        }
+        row
+    }
+}

@@ -12,8 +12,8 @@
       "name": "awsesh",
       "version": "1.6.2",
       "bin": {
-        "awsesh": "./src/index.ts",
-        "sesh": "./src/index.ts",
+        "awsesh": "./script/run-terminal.ts",
+        "sesh": "./script/run-terminal.ts",
       },
       "dependencies": {
         "@awsesh/core": "workspace:*",

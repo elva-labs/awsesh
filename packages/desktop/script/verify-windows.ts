@@ -1,6 +1,6 @@
 import { unzipSync } from "fflate"
 
-const requiredFiles = ["Sesh/LICENSE", "Sesh/awsesh-sdk-linux-x64", "Sesh/awsesh-sdk.exe", "Sesh/sesh.exe"]
+const requiredFiles = ["Sesh/LICENSE", "Sesh/awsesh-sdk-linux-x64", "Sesh/sesh.exe"]
 
 function centralDirectoryNames(bytes: Uint8Array): string[] {
   const view = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
@@ -97,6 +97,13 @@ export function validatePackageNames(names: string[]) {
   }
 }
 
+export function validateLinuxHelper(image: Uint8Array | undefined) {
+  if (!image || image.length < 64 || image[0] !== 0x7f || image[1] !== 0x45 || image[2] !== 0x4c || image[3] !== 0x46
+    || image[4] !== 2 || image[5] !== 1 || new DataView(image.buffer, image.byteOffset).getUint16(18, true) !== 62) {
+    throw new Error("Missing or invalid x86_64 Linux SDK helper")
+  }
+}
+
 export async function verifyWindowsPackage(_staging: string, archive: string, version: string) {
   const bytes = new Uint8Array(await Bun.file(archive).arrayBuffer())
   validatePackageNames(centralDirectoryNames(bytes))
@@ -106,12 +113,5 @@ export async function verifyWindowsPackage(_staging: string, archive: string, ve
   if (subsystem(exe) !== 2) throw new Error("sesh.exe is not a GUI subsystem binary")
   const field = releaseVersionField(exe)
   if (field !== version) throw new Error(`sesh.exe AWSESHReleaseVersion is ${field ?? "missing"}, expected ${version}`)
-  const helper = entries["Sesh/awsesh-sdk.exe"]
-  if (!helper || helper.length === 0) throw new Error("Missing awsesh-sdk.exe")
-  subsystem(helper)
-  const linux = entries["Sesh/awsesh-sdk-linux-x64"]
-  if (!linux || linux.length < 64 || linux[0] !== 0x7f || linux[1] !== 0x45 || linux[2] !== 0x4c || linux[3] !== 0x46
-    || linux[4] !== 2 || linux[5] !== 1 || new DataView(linux.buffer, linux.byteOffset).getUint16(18, true) !== 62) {
-    throw new Error("Missing or invalid x86_64 Linux SDK helper")
-  }
+  validateLinuxHelper(entries["Sesh/awsesh-sdk-linux-x64"])
 }

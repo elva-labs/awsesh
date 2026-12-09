@@ -419,12 +419,6 @@ impl Sesh {
         self.active.is_some() || !self.requests.is_empty()
     }
 
-    fn accounts_loading(&self) -> bool {
-        self.account_refreshes
-            .values()
-            .any(|refresh| self.data.session.as_ref() == Some(&refresh.name))
-    }
-
     fn account_list_known(&self) -> bool {
         self.data
             .accounts_cached
@@ -483,20 +477,7 @@ impl Sesh {
     }
 
     fn account_refresh_event(&mut self, event: sdk::RefreshEvent) {
-        let sdk::RefreshEvent::Complete(id, result) = event else {
-            let navigation_disconnected = self
-                .session_navigation
-                .is_some_and(|id| self.account_refreshes.contains_key(&id));
-            if navigation_disconnected {
-                self.session_navigation = None;
-            }
-            if navigation_disconnected || self.accounts_loading() {
-                self.error = true;
-                self.message = "The SDK helper stopped unexpectedly. Restart Sesh.".into();
-            }
-            self.account_refreshes.clear();
-            return;
-        };
+        let sdk::RefreshEvent(id, result) = event;
         let Some(AccountRefresh { name, manual }) = self.account_refreshes.remove(&id) else {
             return;
         };
@@ -2331,43 +2312,61 @@ fn setup(state: &mut Sesh, waker: Waker) {
     state.sender = Some(sender);
     state.receiver = Some(receiver);
     std::thread::spawn(move || {
-        let mut sdk = None;
+        let worker = sdk::DesktopService::new().and_then(|service| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()?;
+            Ok((service, runtime))
+        });
+        let reply = move |message| {
+            let sent = responses.send(message).is_ok();
+            if sent {
+                waker();
+            }
+            sent
+        };
         while let Ok(request) = requests.recv() {
-            let result = (|| -> anyhow::Result<Value> {
-                if sdk.is_none() {
-                    let responses = responses.clone();
-                    let waker = waker.clone();
-                    sdk = Some(sdk::Sdk::start(move |event| {
-                        if responses.send(SdkMessage::AccountRefresh(event)).is_ok() {
-                            waker();
-                        }
-                    })?);
-                }
-                let sdk = sdk
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("SDK unavailable"))?;
-                if request.operation == "revalidateAccounts" {
-                    sdk.revalidate_accounts(request.id, request.args.clone())?;
-                    Ok(Value::Null)
-                } else {
-                    sdk.request(request.operation, request.args.clone())
-                }
-            })();
-            let message = if request.operation == "revalidateAccounts" {
-                if result.is_ok() {
+            let refreshing = request.operation == "revalidateAccounts";
+            let result = match &worker {
+                Ok((service, runtime)) if refreshing => {
+                    let workspace = runtime.block_on(service.uses_wsl_workspace());
+                    let service = service.clone();
+                    let reply = reply.clone();
+                    runtime.spawn(async move {
+                        let result = match workspace {
+                            Ok(use_wsl) => {
+                                service
+                                    .revalidate_accounts(request.id, request.args, use_wsl)
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        reply(SdkMessage::AccountRefresh(sdk::RefreshEvent(
+                            request.id, result,
+                        )));
+                    });
                     continue;
                 }
-                SdkMessage::AccountRefresh(sdk::RefreshEvent::Complete(request.id, result))
+                Ok((service, runtime)) => {
+                    runtime.block_on(service.request(request.operation, request.args.clone()))
+                }
+                Err(error) => Err(anyhow::anyhow!("{error}")),
+            };
+            let message = if refreshing {
+                SdkMessage::AccountRefresh(sdk::RefreshEvent(request.id, result))
             } else {
                 SdkMessage::Response(Response {
                     request,
                     result: result.map_err(|error| error.to_string()),
                 })
             };
-            if responses.send(message).is_err() {
+            if !reply(message) {
                 break;
             }
-            waker();
+        }
+        if let Ok((service, runtime)) = worker {
+            runtime.block_on(service.close());
         }
     });
     state.request("getAppearance", json!({}));
@@ -3447,7 +3446,7 @@ mod tests {
 
         let failed = requests.try_recv().unwrap();
         assert_eq!(failed.operation, "revalidateAccounts");
-        state.account_refresh_event(sdk::RefreshEvent::Complete(
+        state.account_refresh_event(sdk::RefreshEvent(
             failed.id,
             Err(anyhow::anyhow!("Service unavailable")),
         ));
@@ -3458,7 +3457,7 @@ mod tests {
         let previous = requests.try_recv().unwrap();
         state.refresh_accounts("Example".into(), true);
         let refresh = requests.try_recv().unwrap();
-        state.account_refresh_event(sdk::RefreshEvent::Complete(
+        state.account_refresh_event(sdk::RefreshEvent(
             previous.id,
             Err(anyhow::anyhow!("Obsolete account refresh")),
         ));
@@ -3468,7 +3467,7 @@ mod tests {
         state.request("snapshot", json!({"name": "Example"}));
         respond(&mut state, "snapshot", Ok(snapshot("Cached")));
         assert_eq!(state.data.accounts[0].name, "Cached");
-        state.account_refresh_event(sdk::RefreshEvent::Complete(refresh.id, Ok(Value::Null)));
+        state.account_refresh_event(sdk::RefreshEvent(refresh.id, Ok(Value::Null)));
         respond(&mut state, "snapshot", Ok(snapshot("Updated")));
         assert_eq!(state.data.accounts[0].name, "Updated");
     }
@@ -3582,7 +3581,7 @@ mod tests {
                 },
                 tx,
             );
-            state.account_refresh_event(sdk::RefreshEvent::Complete(refresh.id, Ok(Value::Null)));
+            state.account_refresh_event(sdk::RefreshEvent(refresh.id, Ok(Value::Null)));
         });
         let second_request = requests.try_recv().unwrap();
         runtime.update(|state, tx| state.receive(Response {

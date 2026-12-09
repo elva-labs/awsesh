@@ -6,14 +6,14 @@
   "type": "module",
   "private": true,
   "bin": {
-    "awsesh": "./src/index.ts",
-    "sesh": "./src/index.ts"
+    "awsesh": "./script/run-terminal.ts",
+    "sesh": "./script/run-terminal.ts"
   },
   "scripts": {
-    "dev": "AWSESH_DEV=1 bun run src/index.ts",
-    "dev:watch": "AWSESH_DEV=1 bun --watch src/index.ts",
-    "start": "bun run src/index.ts",
-    "build": "bun run ./script/build.ts",
+    "dev": "bun run ./script/run-terminal.ts",
+    "dev:watch:legacy": "AWSESH_DEV=1 bun --watch src/index.ts",
+    "start": "bun run ./script/run-terminal.ts",
+    "build": "bun run ./script/build.ts --native",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {

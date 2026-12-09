@@ -232,12 +232,11 @@ exec "$(dirname "$0")/real-sdk"
   }
 }, 60000)
 
-test.skipIf(!hasWslHelper)("packaged Windows helper routes workspace operations to Linux and keeps appearance local", async () => {
+test.skipIf(!hasWslHelper)("Bun reference bridge routes workspace operations to the Rust Linux helper and keeps appearance local", async () => {
   const root = await temporary()
   const config = path.join(root, "config")
   const wrapper = path.join(root, "awsesh-sdk-linux-x64")
   try {
-    await cp(path.join(path.dirname(linuxHelper), "awsesh-sdk.exe"), path.join(root, "awsesh-sdk.exe"))
     await cp(linuxHelper, path.join(root, "real-sdk"))
     await Bun.write(wrapper, `#!/bin/sh
 set -eu
@@ -246,9 +245,18 @@ export HOME="$root" XDG_CONFIG_HOME="$root/config" XDG_DATA_HOME="$root/data" XD
 export AWS_EC2_METADATA_DISABLED=true AWS_ENDPOINT_URL=http://127.0.0.1:1
 exec "$(dirname "$0")/real-sdk"
 `)
-    const child = Bun.spawn([path.join(root, "awsesh-sdk.exe")], {
+    const child = Bun.spawn([process.execPath, "run", path.join(import.meta.dir, "index.ts")], {
       cwd: root,
-      env: { ...process.env, HOME: root, USERPROFILE: root, XDG_CONFIG_HOME: config, XDG_DATA_HOME: path.join(root, "data"), AWS_EC2_METADATA_DISABLED: "true", AWS_ENDPOINT_URL: "http://127.0.0.1:1" },
+      env: {
+        ...process.env,
+        HOME: root,
+        USERPROFILE: root,
+        XDG_CONFIG_HOME: config,
+        XDG_DATA_HOME: path.join(root, "data"),
+        AWS_EC2_METADATA_DISABLED: "true",
+        AWS_ENDPOINT_URL: "http://127.0.0.1:1",
+        AWSESH_WSL_HELPER: wrapper,
+      },
       stdin: "pipe", stdout: "pipe", stderr: "pipe", timeout: 45000,
     })
     const save = (name: string) => ({ operation: "saveSession", args: { name, startUrl: "https://example.awsapps.com/start", ssoRegion: "eu-north-1", defaultRegion: "eu-north-1", creating: true } })

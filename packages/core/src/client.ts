@@ -10,6 +10,7 @@ import {
   StartDeviceAuthorizationCommand,
   CreateTokenCommand,
 } from "@aws-sdk/client-sso-oidc"
+import { callNativeSso, ssoDate, ssoRecord, ssoString, trackDefaultSsoClient } from "./native-sso"
 import type { SSOLoginInfo, Account, RoleCredentials, TokenResult } from "./types"
 
 export class AWSClient {
@@ -19,14 +20,31 @@ export class AWSClient {
   constructor(private readonly region: string) {}
 
   private get ssoClient() {
-    return this.sso ??= new SSOClient({ region: this.region })
+    return this.sso ??= trackDefaultSsoClient(new SSOClient({ region: this.region }))
   }
 
   private get oidcClient() {
-    return this.oidc ??= new SSOOIDCClient({ region: this.region })
+    return this.oidc ??= trackDefaultSsoClient(new SSOOIDCClient({ region: this.region }))
   }
 
   async startSSOLogin(startUrl: string): Promise<SSOLoginInfo> {
+    const native = await callNativeSso(this.oidcClient, "SSO_OIDC", "startSSOLogin", [startUrl])
+    if (native) {
+      const login = ssoRecord(native.result)
+      if (typeof login.interval !== "number") throw new Error("Invalid native SSO response")
+      return {
+        verificationUri: ssoString(login.verificationUri),
+        verificationUriComplete: ssoString(login.verificationUriComplete),
+        userCode: ssoString(login.userCode),
+        deviceCode: ssoString(login.deviceCode),
+        interval: login.interval,
+        clientId: ssoString(login.clientId),
+        clientSecret: ssoString(login.clientSecret),
+        expiresAt: ssoDate(login.expiresAt),
+        startUrl,
+      }
+    }
+
     const registerResp = await this.oidcClient.send(
       new RegisterClientCommand({
         clientName: "awsesh",
@@ -57,12 +75,23 @@ export class AWSClient {
 
   async pollForToken(info: SSOLoginInfo): Promise<TokenResult | null> {
     try {
-      const response = await this.oidcClient.send(
+      const client = this.oidcClient
+      const { clientId, clientSecret, deviceCode } = info
+      const native = await callNativeSso(
+        client, "SSO_OIDC", "pollForToken", [{ clientId, clientSecret, deviceCode }],
+      )
+      if (native) {
+        if (native.result === null) return null
+        const token = ssoRecord(native.result)
+        return { token: ssoString(token.token), expiresAt: ssoDate(token.expiresAt) }
+      }
+
+      const response = await client.send(
         new CreateTokenCommand({
-          clientId: info.clientId,
-          clientSecret: info.clientSecret,
+          clientId,
+          clientSecret,
           grantType: "urn:ietf:params:oauth:grant-type:device_code",
-          deviceCode: info.deviceCode,
+          deviceCode,
         })
       )
 
@@ -90,6 +119,17 @@ export class AWSClient {
 
   async listAccounts(accessToken: string): Promise<Account[]> {
     const accounts: Account[] = []
+    const native = await callNativeSso(this.ssoClient, "SSO", "listAccounts", [accessToken])
+    if (native) {
+      if (!Array.isArray(native.result)) throw new Error("Invalid native SSO response")
+      for (const result of native.result) {
+        const account = ssoRecord(result)
+        accounts.push({ accountId: ssoString(account.accountId), name: ssoString(account.name), roles: [], rolesLoaded: false })
+      }
+      accounts.sort((a, b) => a.name.localeCompare(b.name))
+      return accounts
+    }
+
     let nextToken: string | undefined
 
     do {
@@ -114,6 +154,14 @@ export class AWSClient {
   }
 
   async listAccountRoles(accessToken: string, accountId: string, signal?: AbortSignal): Promise<string[]> {
+    if (signal === undefined) {
+      const native = await callNativeSso(this.ssoClient, "SSO", "listAccountRoles", [accessToken, accountId])
+      if (native) {
+        if (!Array.isArray(native.result)) throw new Error("Invalid native SSO response")
+        return native.result.map(ssoString).sort()
+      }
+    }
+
     const roles: string[] = []
     let nextToken: string | undefined
 
@@ -139,6 +187,19 @@ export class AWSClient {
     accountId: string,
     roleName: string
   ): Promise<RoleCredentials> {
+    const native = await callNativeSso(
+      this.ssoClient, "SSO", "getRoleCredentials", [accessToken, accountId, roleName],
+    )
+    if (native) {
+      const credentials = ssoRecord(native.result)
+      return {
+        accessKeyId: ssoString(credentials.accessKeyId),
+        secretAccessKey: ssoString(credentials.secretAccessKey),
+        sessionToken: ssoString(credentials.sessionToken),
+        expiration: ssoDate(credentials.expiration),
+      }
+    }
+
     const response = await this.ssoClient.send(
       new GetRoleCredentialsCommand({ accessToken, accountId, roleName })
     )

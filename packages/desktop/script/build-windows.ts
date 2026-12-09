@@ -1,8 +1,7 @@
 import { cp, mkdir, rm } from "node:fs/promises"
 import path from "node:path"
-import { compileHelper, desktopDirectory, desktopMetadata, run, zipDirectory } from "./shared"
-import { verifyHelper } from "./helper"
-import { verifyWindowsPackage } from "./verify-windows"
+import { desktopDirectory, desktopMetadata, run, zipDirectory } from "./shared"
+import { validateLinuxHelper, verifyWindowsPackage } from "./verify-windows"
 
 export const windowsTarget = "x86_64-pc-windows-msvc"
 export const windowsArchive = "awsesh-desktop-win32-x64.zip"
@@ -12,18 +11,22 @@ export async function buildWindows() {
   const directory = desktopDirectory
   const staging = path.join(directory, "dist", "Sesh")
   const archive = path.join(directory, "dist", windowsArchive)
+  const helper = process.env.AWSESH_WSL_HELPER
+  if (!helper || !await Bun.file(helper).exists()) {
+    throw new Error("AWSESH_WSL_HELPER must point to the Rust x86_64 Linux awsesh-sdk executable")
+  }
+  const helperImage = await Bun.file(helper).bytes()
+  validateLinuxHelper(helperImage)
   const { version } = await desktopMetadata()
+  await run(["cargo", "build", "--release", "--locked", "--target", windowsTarget], {
+    AWSESH_RELEASE_VERSION: version,
+    RUSTFLAGS: "-C target-feature=+crt-static",
+  })
   await rm(staging, { recursive: true, force: true })
   await rm(archive, { force: true })
   try {
     await mkdir(staging, { recursive: true })
-    await run(["cargo", "build", "--release", "--locked", "--target", windowsTarget], {
-      AWSESH_RELEASE_VERSION: version,
-      RUSTFLAGS: "-C target-feature=+crt-static",
-    })
-    await compileHelper(path.join(staging, "awsesh-sdk.exe"), "bun-windows-x64")
-    await compileHelper(path.join(staging, "awsesh-sdk-linux-x64"), "bun-linux-x64-baseline")
-    await verifyHelper(path.join(staging, "awsesh-sdk.exe"))
+    await Bun.write(path.join(staging, "awsesh-sdk-linux-x64"), helperImage)
     await cp(path.join(directory, "target", windowsTarget, "release", "sesh.exe"), path.join(staging, "sesh.exe"))
     await cp(path.resolve(directory, "..", "..", "LICENSE"), path.join(staging, "LICENSE"))
     await zipDirectory(staging, archive)

@@ -1,0 +1,486 @@
+use super::{Picker, RoleIntent, Screen, actions, chrome, dialog, matches_query};
+use crate::snapshot::display;
+use chrono::{DateTime, Utc};
+use opentui::{
+    input::{KeyEvent, KeyEventKind},
+    prelude::*,
+};
+use sesh_core::snapshot::Account;
+use sesh_workflow::Snapshot;
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+
+pub(super) const FAVORITES_GROUP: &str = "\0favorites";
+const SEARCH_RESULT_LIMIT: usize = 10;
+
+pub(super) fn initial_account(snapshot: &Snapshot, favorites_collapsed: bool) -> Option<String> {
+    let grouped = has_groups(&snapshot.accounts);
+    let visible_accounts = snapshot.accounts.iter().filter(|account| {
+        !grouped || !Group::account(account).collapsed(snapshot, favorites_collapsed)
+    });
+    visible_accounts
+        .clone()
+        .find(|account| snapshot.last_account.as_deref() == Some(account.account_id.as_str()))
+        .or_else(|| visible_accounts.min_by_key(|account| account.name.to_lowercase()))
+        .map(|account| account.account_id.clone())
+}
+
+pub(super) fn render(picker: &mut Picker, preferred: Option<&str>) {
+    let input = picker.input.value();
+    let query = search_text(&input);
+    let query_changed = picker.filtering && input != picker.account_query;
+    if picker.filtering {
+        picker.account_query = input;
+    }
+    let rows = rows(picker, &query);
+    let preferred = preferred.filter(|_| !query_changed);
+    let selected = preferred
+        .and_then(|id| rows.iter().find(|row| row.id == id))
+        .or_else(|| {
+            preferred
+                .filter(|_| preferred == picker.highlighted())
+                .and_then(|_| rows.get(picker.list.selected().min(rows.len().saturating_sub(1))))
+        })
+        .or_else(|| {
+            if query.is_empty() {
+                None
+            } else {
+                rows.iter().find(|row| !row.id.starts_with("group:"))
+            }
+        })
+        .or_else(|| rows.first());
+    let select = if selected.is_some_and(|row| row.id.starts_with("group:")) {
+        "Toggle"
+    } else {
+        "Select"
+    };
+    let selected = selected.map(|row| row.id.clone());
+    chrome::render(
+        picker,
+        selected.as_deref(),
+        chrome::Page {
+            title: format!(
+                "Accounts - {}",
+                display(picker.snapshot.session.as_deref().unwrap_or_default())
+            ),
+            subtitle: format!("{} accounts", picker.snapshot.accounts.len()),
+            right_header: String::new(),
+            placeholder: "Search accounts, roles or groups…",
+            empty: "No accounts found".into(),
+            rows,
+            hints: vec![
+                ("select", select),
+                ("role_list", "Roles"),
+                ("account_favorite", "Favorite"),
+                ("account_group", "Group"),
+                ("browser_open", "Open in Browser"),
+            ],
+        },
+    );
+}
+
+#[derive(Clone, Copy, Eq, Ord, PartialEq, PartialOrd)]
+enum Group<'a> {
+    Favorites,
+    Named(&'a str),
+    Other,
+}
+
+impl<'a> Group<'a> {
+    fn account(account: &'a Account) -> Self {
+        if account.pinned {
+            Self::Favorites
+        } else if let Some(name) = account.group.as_deref().filter(|name| !name.is_empty()) {
+            Self::Named(name)
+        } else {
+            Self::Other
+        }
+    }
+
+    fn name(self) -> &'a str {
+        match self {
+            Self::Favorites => FAVORITES_GROUP,
+            Self::Named(name) => name,
+            Self::Other => "",
+        }
+    }
+
+    fn title(self) -> String {
+        match self {
+            Self::Favorites => "★ Favorites".into(),
+            Self::Named(name) => display(name),
+            Self::Other => "Other accounts".into(),
+        }
+    }
+
+    fn collapsed(self, snapshot: &Snapshot, favorites_collapsed: bool) -> bool {
+        match self {
+            Self::Favorites => favorites_collapsed,
+            _ => snapshot
+                .collapsed_groups
+                .iter()
+                .any(|name| name == self.name()),
+        }
+    }
+}
+
+fn has_groups(accounts: &[Account]) -> bool {
+    accounts
+        .iter()
+        .any(|account| Group::account(account) != Group::Other)
+}
+
+fn favorite_group(account: &Account) -> Option<&str> {
+    account
+        .group
+        .as_deref()
+        .filter(|group| account.pinned && !group.is_empty())
+}
+
+fn rows(picker: &Picker, query: &str) -> Vec<chrome::Row> {
+    let accounts = &picker.snapshot.accounts;
+    let grouped = has_groups(accounts);
+    let mut entries = Vec::new();
+    for account in accounts {
+        let group = Group::account(account);
+        let role =
+            Picker::preferred_role(account).or_else(|| account.roles.first().map(String::as_str));
+        let profile = role
+            .and_then(|role| account.profiles.get(role))
+            .map(String::as_str)
+            .filter(|profile| !profile.is_empty());
+        let subtitle = account_subtitle(account, role, profile);
+        let mut score = 0.0;
+        if !query.is_empty() {
+            let category = grouped.then(|| group.title());
+            let Some(relevance) = search_score(
+                [
+                    Some(account.name.as_str()),
+                    category.as_deref(),
+                    favorite_group(account),
+                    Some(&subtitle),
+                ],
+                query,
+            ) else {
+                continue;
+            };
+            score = relevance;
+        }
+        entries.push((group, account, subtitle, score));
+    }
+    entries.sort_by_cached_key(|(group, account, _, _)| (*group, account.name.to_lowercase()));
+    if !query.is_empty() {
+        entries.sort_by(|first, second| second.3.total_cmp(&first.3));
+        entries.truncate(SEARCH_RESULT_LIMIT);
+    }
+
+    // Keep each category together, at the position of its highest-ranked match.
+    let mut positions = BTreeMap::new();
+    let mut groups: Vec<(_, Vec<_>)> = Vec::new();
+    for (group, account, subtitle, _) in entries {
+        let index = *positions.entry(group).or_insert_with(|| {
+            let index = groups.len();
+            groups.push((group, Vec::new()));
+            index
+        });
+        groups[index].1.push((account, subtitle));
+    }
+
+    let mut rows = Vec::new();
+    let now = Utc::now();
+    for (group, matches) in groups {
+        let collapsed = grouped
+            && query.is_empty()
+            && group.collapsed(&picker.snapshot, picker.favorites_collapsed);
+        if grouped {
+            let marker = if collapsed { "▸" } else { "▾" };
+            rows.push(chrome::Row {
+                id: format!("group:{}", group.name()),
+                title: format!("{marker} {}", group.title()),
+                subtitle: None,
+                right: Some(matches.len().to_string()),
+                indicator: None,
+                tone: if group == Group::Favorites {
+                    chrome::Tone::FavoriteCategory
+                } else {
+                    chrome::Tone::Category
+                },
+                separator: false,
+            });
+        }
+        if !collapsed {
+            for (account, subtitle) in matches {
+                rows.push(account_row(
+                    picker,
+                    account,
+                    subtitle,
+                    now,
+                    !rows.is_empty(),
+                ));
+            }
+        }
+    }
+    rows
+}
+
+fn search_text(text: &str) -> String {
+    text.chars()
+        .filter(|character| !character.is_whitespace())
+        .flat_map(char::to_lowercase)
+        .collect()
+}
+
+fn search_score(fields: [Option<&str>; 4], query: &str) -> Option<f64> {
+    let mut best = f64::NEG_INFINITY;
+    for field in fields.into_iter().flatten() {
+        if let Some(score) = field_score(&search_text(field), query) {
+            if score > -1000.0 {
+                best = best.max((best + score) / 4.0);
+            }
+            best = best.max(score);
+        }
+    }
+    // Solid's fuzzy search uses a normalized relevance threshold of 0.5.
+    (best >= -1000.075).then_some(best)
+}
+
+fn field_score(target: &str, query: &str) -> Option<f64> {
+    let word_start = |index: usize| {
+        let bytes = target.as_bytes();
+        index == 0
+            || !bytes[index - 1].is_ascii_alphanumeric()
+            || !bytes[index].is_ascii_alphanumeric()
+    };
+    let first_occurrence = target.find(query);
+    let boundary_occurrence = target
+        .match_indices(query)
+        .find_map(|(index, _)| word_start(index).then_some(index));
+    let target_length = target.chars().count();
+    let query_length = query.chars().count();
+    let length_penalty = target_length.checked_sub(query_length)? as f64;
+    if let Some(index) = boundary_occurrence.or(first_occurrence) {
+        let offset = target[..index].chars().count() as f64;
+        let strict = boundary_occurrence.is_some();
+        let mut score = -0.2 * offset * offset * if strict { 1.0 } else { 1000.0 };
+        if query_length > 1 {
+            let bonus = 1.0 + (query_length as f64).powi(2);
+            score = (score - length_penalty / 2.0) / bonus;
+            if strict {
+                score /= bonus;
+            }
+            score -= length_penalty / 2.0;
+            let end = index + query.len();
+            if end == target.len() || word_start(end) {
+                score += 4.0_f64.min(-score / 2.0);
+            }
+            return Some(score);
+        }
+        return Some(score - length_penalty);
+    }
+
+    // A non-contiguous match can meet the threshold when each run begins at a word boundary.
+    let mut remaining = query.chars();
+    let mut next = remaining.next()?;
+    let mut first = None;
+    let mut previous = None;
+    let mut gaps = 0;
+    let mut penalty = 0;
+    for (position, (index, character)) in target.char_indices().enumerate() {
+        let consecutive = previous == position.checked_sub(1) && previous.is_some();
+        if character != next || !(consecutive || word_start(index)) {
+            continue;
+        }
+        let start = *first.get_or_insert(position);
+        if !consecutive && previous.is_some() {
+            gaps += 1;
+            penalty += position;
+        }
+        if let Some(character) = remaining.next() {
+            previous = Some(position);
+            next = character;
+        } else {
+            let distance = position - start + 1 - query_length;
+            let cost = penalty + (12 + distance) * gaps;
+            return Some(-(cost as f64) - 0.2 * (start as f64).powi(2) - length_penalty);
+        }
+    }
+    None
+}
+
+fn account_subtitle(account: &Account, role: Option<&str>, profile: Option<&str>) -> String {
+    let mut subtitle = format!(
+        "{} · {} · {}",
+        display(&account.account_id),
+        display(role.unwrap_or(if account.roles_loaded {
+            "No roles"
+        } else {
+            "Roles not loaded"
+        })),
+        display(&account.region),
+    );
+    if let Some(profile) = profile {
+        subtitle.push_str(" · ");
+        subtitle.push_str(&display(profile));
+    }
+    subtitle
+}
+
+fn account_row(
+    picker: &Picker,
+    account: &Account,
+    subtitle: String,
+    now: DateTime<Utc>,
+    separator: bool,
+) -> chrome::Row {
+    let theme = picker.app.theme();
+    let credential = picker
+        .snapshot
+        .credentials
+        .iter()
+        .filter(|credential| {
+            credential.account_id == account.account_id
+                && picker.snapshot.session.as_deref() == Some(&credential.session_name)
+        })
+        .filter_map(|credential| {
+            DateTime::parse_from_rfc3339(&credential.expiration)
+                .ok()
+                .map(|expiration| (credential.is_default, expiration.to_utc()))
+        });
+    let mut active_default = false;
+    let mut latest = None;
+    for (is_default, expiration) in credential {
+        active_default |= is_default && expiration > now;
+        latest = Some(latest.map_or(expiration, |previous: DateTime<Utc>| {
+            previous.max(expiration)
+        }));
+    }
+    let indicator = match latest {
+        Some(expiration) if expiration > now => {
+            if active_default {
+                theme.success
+            } else {
+                picker.secondary
+            }
+        }
+        _ => theme.error,
+    };
+    let account_name = display(&account.name);
+    let title: String = if account_name.chars().count() > 62 {
+        account_name.chars().take(61).chain(['…']).collect()
+    } else {
+        account_name
+    };
+    chrome::Row {
+        id: account.account_id.clone(),
+        title,
+        subtitle: Some(subtitle),
+        right: latest.map(|expiration| {
+            if expiration > now {
+                format!("Expires {}", picker.time_format.format(expiration))
+            } else {
+                "Expired".into()
+            }
+        }),
+        indicator: Some(indicator),
+        tone: favorite_group(account).map_or(chrome::Tone::Normal, |group| {
+            chrome::Tone::Description(display(group))
+        }),
+        separator,
+    }
+}
+
+pub(super) fn render_roles(picker: &mut Picker, app: &App, preferred: Option<&str>) {
+    let Screen::Roles { account_id, intent } = &picker.screen else {
+        return;
+    };
+    let title = match intent {
+        RoleIntent::Prefer | RoleIntent::Activate => "Select Role",
+        RoleIntent::Console => "Select Role for AWS Console",
+    };
+    let query = picker.dialog.input.value().to_lowercase();
+    let rows: Vec<_> = picker
+        .account(account_id)
+        .into_iter()
+        .flat_map(|account| &account.roles)
+        .filter(|role| matches_query(role, &query))
+        .map(|role| dialog::Row::new(role, display(role)))
+        .collect();
+    let selected = preferred
+        .and_then(|role| rows.iter().position(|row| row.id == role))
+        .unwrap_or(0);
+    picker.dialog.select(selected);
+    picker
+        .dialog
+        .list_roles(app, title, &picker.keybindings.hint("back"), &rows);
+}
+
+pub(super) fn role_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
+    let mut picker = state.borrow_mut();
+    let back = picker.keybindings.matches("back", key);
+    let select = picker.keybindings.matches("select", key);
+    if picker.dialog.editing() {
+        if !(select || back) {
+            return false;
+        }
+        if key.kind == KeyEventKind::Press {
+            if back && !picker.dialog.input.value().is_empty() {
+                picker.dialog.input.set_value("");
+                render_roles(&mut picker, cx.app(), None);
+            } else {
+                cx.app().blur();
+            }
+        }
+        return true;
+    }
+
+    let rows = i32::from(cx.app().size().1) * 3 / 5 - 6;
+    let page = isize::try_from(rows.max(5)).unwrap_or(5);
+    let delta = if picker.keybindings.matches("nav_up", key) {
+        -1
+    } else if picker.keybindings.matches("nav_down", key) {
+        1
+    } else if picker.keybindings.matches("nav_page_up", key) {
+        -page
+    } else if picker.keybindings.matches("nav_page_down", key) {
+        page
+    } else {
+        0
+    };
+    if delta != 0 {
+        let last = picker.dialog.row_count().saturating_sub(1);
+        let next = picker
+            .dialog
+            .selected()
+            .saturating_add_signed(delta)
+            .min(last);
+        picker.dialog.select(next);
+        let selected = picker.dialog.selected_id().map(str::to_owned);
+        render_roles(&mut picker, cx.app(), selected.as_deref());
+        return true;
+    }
+    if picker.keybindings.matches("filter", key) {
+        if key.kind == KeyEventKind::Press {
+            picker.dialog.focus_field(&picker.dialog.input);
+        }
+        return true;
+    }
+    if !back && !select {
+        return false;
+    }
+    if key.kind == KeyEventKind::Press {
+        let Screen::Roles { account_id, intent } = &picker.screen else {
+            return false;
+        };
+        let (account_id, intent) = (account_id.clone(), *intent);
+        let role = picker.dialog.selected_id().map(str::to_owned);
+        if back || role.is_some() {
+            picker.dialog.close();
+            picker.show_accounts();
+            picker.message("");
+        }
+        if select && let Some(role) = role {
+            drop(picker);
+            actions::select_role(state, cx.app(), &account_id, role, intent);
+        }
+    }
+    true
+}

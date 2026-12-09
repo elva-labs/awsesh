@@ -4,9 +4,7 @@ import { configureAppearance, prepareThemeDirectory } from "./appearance"
 import { configDir, dataDir, dispatchWorkflow } from "./workflow"
 import { isWslAvailable, WslWorkspace } from "./wsl"
 
-const helperPath = path.basename(process.execPath).toLowerCase() === "awsesh-sdk.exe"
-  ? path.join(path.dirname(process.execPath), "awsesh-sdk-linux-x64")
-  : path.resolve(import.meta.dir, "../dist/Sesh/awsesh-sdk-linux-x64")
+const helperPath = process.env.AWSESH_WSL_HELPER ?? path.resolve(import.meta.dir, "../dist/Sesh/awsesh-sdk-linux-x64")
 const workspace = new WslWorkspace(configDir, helperPath)
 
 async function dispatch(request: unknown, id?: number) {

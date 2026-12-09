@@ -4,14 +4,15 @@ export { Credentials } from "./credentials"
 export { Sessions } from "./sessions"
 export { Storage } from "./storage"
 export { createWorkflow } from "./workflow"
+export { readNativeSnapshot, type NativeSnapshot } from "./native-snapshot.js"
 
 import { createHash, randomUUID } from "node:crypto"
 import path from "node:path"
 import { AWSClient } from "./client"
 import { Credentials } from "./credentials"
 import { Sessions } from "./sessions"
-import { Storage } from "./storage"
 import { legacySessionKey, readJsonFile, sessionStorageKey } from "./filesystem"
+import { createWorkspaceStorage } from "./native-storage"
 import { createProfileSets, readProfileBindings, validateUniqueProfileAccounts } from "./profile-sets"
 import { createProfileGroups } from "./profile-groups"
 import {
@@ -96,7 +97,7 @@ function own<T>(record: Record<string, T> | undefined, key: string): T | undefin
 export function createAwsesh(options: AwseshOptions) {
   const { configDir, dataDir, awsDir } = options
 
-  const storage = Storage.create({ dir: `${dataDir}/storage` })
+  const storage = createWorkspaceStorage(configDir, dataDir)
   const credentialState = createCredentialState(storage)
   const sessions = Sessions.create({ dir: `${configDir}/sessions` })
   const clients = new Map<string, AWSClient>()

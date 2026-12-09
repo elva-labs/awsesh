@@ -18,8 +18,14 @@ async function checkVersionChange() {
   if (!commitPattern.test(base) || !commitPattern.test(head)) return
   const paths = (await $`git ls-tree -rz --name-only ${base}`.quiet().text()).split("\0")
   const manifests = ["package.json", ...paths.filter((path) => workspaceManifest.test(path))]
-  const cargoFiles = ["packages/desktop/Cargo.toml", "packages/desktop/Cargo.lock"]
-  const expected = new Set([...manifests, ...cargoFiles, "bun.lock"])
+  const cargoFiles = ["packages/desktop", "crates/sesh-cli"].flatMap((directory) => {
+    const name = directory === "packages/desktop" ? "awsesh-desktop" : "sesh-cli"
+    return [
+      { file: `${directory}/Cargo.toml`, pattern: /^(\[package\][\s\S]*?^version = ")([^"\r\n]+)(")/m },
+      { file: `${directory}/Cargo.lock`, pattern: new RegExp(`^(\\[\\[package\\]\\]\\r?\\nname = "${name}"\\r?\\nversion = ")([^"\\r\\n]+)(")`, "m") },
+    ]
+  })
+  const expected = new Set([...manifests, ...cargoFiles.map(({ file }) => file), "bun.lock"])
   const changes = (await $`git diff --raw --no-renames -z ${base} ${head}`.quiet().text()).split("\0")
   if (changes.pop() !== "" || changes.length !== expected.size * 2) return
   for (let index = 0; index < changes.length; index += 2) {
@@ -39,11 +45,7 @@ async function checkVersionChange() {
     if (await contents(head, file) !== `${JSON.stringify(manifest, null, 2)}\n`) return
   }
 
-  const [cargoManifest, cargoLock] = cargoFiles
-  for (const { file, pattern } of [
-    { file: cargoManifest, pattern: /^(\[package\][\s\S]*?^version = ")([^"\r\n]+)(")/m },
-    { file: cargoLock, pattern: /^(\[\[package\]\]\r?\nname = "awsesh-desktop"\r?\nversion = ")([^"\r\n]+)(")/m },
-  ]) {
+  for (const { file, pattern } of cargoFiles) {
     const current = await contents(base, file)
     if (pattern.exec(current)?.[2] !== previous) return
     const updated = current.replace(pattern, (_match, prefix, _version, suffix) => `${prefix}${next}${suffix}`)

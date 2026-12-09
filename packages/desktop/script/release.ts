@@ -4,9 +4,6 @@ import { tmpdir } from "node:os"
 import path from "node:path"
 import { releaseMetadata } from "../../script/src/version"
 import { desktopArchive, validateDesktopArchive } from "../../scripts/release"
-import { verifyHelper } from "./helper"
-
-export { verifyHelper }
 
 async function run(command: string[]) {
   const child = Bun.spawn(command, { stdout: "pipe", stderr: "inherit" })
@@ -88,14 +85,9 @@ async function release() {
       const selected = identities[0]
       if (identities.length !== 1 || !selected) throw new Error("MACOS_SIGN_IDENTITY must match one valid imported Developer ID Application identity")
       await run([process.execPath, "run", path.join(import.meta.dir, "build.ts")])
-      const helper = path.join(app, "Contents/MacOS/awsesh-sdk")
-      await run(["/usr/bin/codesign", "--force", "--keychain", keychain, "--sign", selected[1], "--options", "runtime", "--timestamp", "--entitlements", path.join(directory, "assets/entitlements.plist"), helper])
       await run(["/usr/bin/codesign", "--force", "--keychain", keychain, "--sign", selected[1], "--options", "runtime", "--timestamp", app])
-      await run(["/usr/bin/codesign", "--verify", "--strict", helper])
       await run(["/usr/bin/codesign", "--verify", "--deep", "--strict", app])
-      for (const name of ["sesh", "awsesh-sdk"]) {
-        if (await run(["/usr/bin/lipo", "-archs", path.join(app, "Contents/MacOS", name)]) !== "arm64") throw new Error(`Non-ARM64 desktop executable: ${name}`)
-      }
+      if (await run(["/usr/bin/lipo", "-archs", path.join(app, "Contents/MacOS/sesh")]) !== "arm64") throw new Error("Non-ARM64 desktop executable: sesh")
       const metadata: unknown = await Bun.file(path.join(directory, "package.json")).json()
       if (!metadata || typeof metadata !== "object" || !("version" in metadata) || typeof metadata.version !== "string") throw new Error("Invalid desktop release version")
       const version = releaseMetadata(metadata.version, process.env.AWSESH_CHANNEL).version
@@ -106,7 +98,6 @@ async function release() {
         || !("AWSESHReleaseVersion" in plist) || plist.AWSESHReleaseVersion !== version
         || !("CFBundleShortVersionString" in plist) || plist.CFBundleShortVersionString !== base
         || !("CFBundleVersion" in plist) || plist.CFBundleVersion !== (process.env.GITHUB_RUN_NUMBER ?? base)) throw new Error("Desktop bundle metadata mismatch")
-      await verifyHelper(helper)
       const submission = path.join(temporary, "submission.zip")
       await run(["/usr/bin/ditto", "-c", "-k", "--sequesterRsrc", "--keepParent", app, submission])
       await validateDesktopArchive(submission, version)

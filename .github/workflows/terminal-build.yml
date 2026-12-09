@@ -1,0 +1,251 @@
+name: Terminal builds
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        description: Source commit to build
+        required: true
+        type: string
+      upload:
+        description: Upload the verified terminal archives for release packaging
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.package }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: awsesh-linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            architecture: arm64
+            emulator: qemu-aarch64
+            cpu: cortex-a53
+          - package: awsesh-linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            architecture: x64
+          - package: awsesh-linux-x64-baseline
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            architecture: x64
+            emulator: qemu-x86_64
+            cpu: Nehalem
+          - package: awsesh-linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            architecture: arm64
+            emulator: qemu-aarch64
+            cpu: cortex-a53
+          - package: awsesh-linux-x64-musl
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            architecture: x64
+          - package: awsesh-linux-x64-baseline-musl
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            architecture: x64
+            emulator: qemu-x86_64
+            cpu: Nehalem
+          - package: awsesh-darwin-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            archive: zip
+          - package: awsesh-darwin-x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: zip
+          - package: awsesh-darwin-x64-baseline
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: zip
+          - package: awsesh-windows-x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - package: awsesh-windows-x64-baseline
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    defaults:
+      run:
+        shell: bash
+    env:
+      TERMINAL_PACKAGE: ${{ matrix.package }}
+      RUST_TARGET: ${{ matrix.target }}
+      TERMINAL_ARCHIVE: packages/awsesh/dist/${{ matrix.package }}.${{ matrix.archive }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - uses: mlugg/setup-zig@v2
+        if: startsWith(matrix.target, 'x86_64-unknown-linux-')
+        with:
+          version: "0.15.2"
+
+      - name: Install Rust toolchain
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --target "$RUST_TARGET"
+          rustup default 1.99.0
+
+      - name: Install ARM64 musl toolchain
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build and package Rust terminal
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        run: bun run --cwd packages/awsesh build --target "$TERMINAL_PACKAGE" --archive --skip-install
+
+      - name: Build and package GNU ARM64 terminal on glibc 2.17
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          build_home=$(mktemp -d)
+          trap 'rm -rf "$build_home"' EXIT
+          docker run --rm --user "$(id -u):$(id -g)" --workdir /source \
+            --volume "$PWD:/source" --volume "$build_home:/build" \
+            --volume "$(command -v bun):/usr/local/bin/bun:ro" \
+            --env HOME=/build --env RUSTUP_INIT_SKIP_SUDO_CHECK=yes --env TERMINAL_PACKAGE \
+            quay.io/pypa/manylinux2014_aarch64@sha256:0cc97fd7dd03b7cc3165d195da5740db842514d4759238b9c33bafefd27529f5 \
+            bash -o pipefail -ec '
+              export PATH="$HOME/.cargo/bin:/opt/python/cp311-cp311/bin:$PATH"
+              curl -fsSL https://sh.rustup.rs | sh -s -- --default-toolchain 1.99.0 --profile minimal --no-modify-path -y
+              bun run --cwd packages/awsesh build --target "$TERMINAL_PACKAGE" --archive --skip-install
+            '
+
+      - name: Install Linux CPU emulator
+        if: matrix.emulator != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+
+      - name: Verify the packaged executable
+        env:
+          TERMINAL_ARCHITECTURE: ${{ matrix.architecture }}
+          TERMINAL_EMULATOR: ${{ matrix.emulator }}
+          TERMINAL_CPU: ${{ matrix.cpu }}
+        run: |
+          fixture=$(mktemp -d)
+          trap 'rm -rf "$fixture"' EXIT
+          case "$RUNNER_OS" in
+            Linux)
+              tar -xzf "$TERMINAL_ARCHIVE" -C "$fixture"
+              binary="$fixture/awsesh"
+              python3 packages/scripts/verify-linux-elf.py abi "$TERMINAL_ARCHITECTURE" "$binary"
+              if [[ "$TERMINAL_CPU" != "" ]]; then
+                python3 packages/scripts/verify-linux-elf.py cpu-notes "$TERMINAL_ARCHITECTURE" "$binary"
+              fi
+              headers=$(readelf --wide --program-headers "$binary")
+              dynamic=$(readelf --wide --dynamic "$binary")
+              if [[ "$RUST_TARGET" == *-musl ]]; then
+                [[ "$headers" != *INTERP* && "$dynamic" != *NEEDED* ]]
+              else
+                [[ "$headers" == *INTERP* ]]
+                grep -Fq 'Shared library: [libc.so.6]' <<< "$dynamic"
+              fi
+              ;;
+            macOS)
+              unzip -q "$TERMINAL_ARCHIVE" -d "$fixture"
+              binary="$fixture/awsesh"
+              codesign --verify --strict "$binary"
+              ;;
+            Windows)
+              python -m zipfile -e "$TERMINAL_ARCHIVE" "$fixture"
+              binary="$fixture/awsesh.exe"
+              ;;
+          esac
+
+          command=("$binary")
+          if [[ -n "$TERMINAL_EMULATOR" ]]; then
+            command=("$TERMINAL_EMULATOR" -cpu "$TERMINAL_CPU" "$binary")
+          fi
+          mkdir "$fixture/home"
+          isolated=(
+            env -i PATH="$PATH" SYSTEMROOT="${SYSTEMROOT:-}" HOME="$fixture/home" USERPROFILE="$fixture/home"
+            XDG_CONFIG_HOME="$fixture/config" XDG_DATA_HOME="$fixture/data"
+            APPDATA="$fixture/config" LOCALAPPDATA="$fixture/data"
+          )
+          verify() {
+            "${isolated[@]}" "${command[@]}" "$@"
+          }
+          expected=$(bun -p 'require("./package.json").version')
+          [[ "$(verify --version | tr -d '\r')" == "$expected" ]]
+          verify --help
+          [[ "$(verify sessions --json | tr -d '\r')" == '[]' ]]
+          if [[ -n "$TERMINAL_EMULATOR" ]]; then
+            "${isolated[@]}" TERM=xterm-256color python3 - "${command[@]}" <<'PY'
+          import fcntl
+          import os
+          import pty
+          import select
+          import struct
+          import subprocess
+          import sys
+          import termios
+          import time
+
+          master, slave = pty.openpty()
+          fcntl.ioctl(slave, termios.TIOCSWINSZ, struct.pack("HHHH", 32, 120, 0, 0))
+          with subprocess.Popen([*sys.argv[1:], "tui"], stdin=slave, stdout=slave, stderr=slave) as terminal:
+              os.close(slave)
+              try:
+                  screen = bytearray()
+                  expected = (b"Sesh / SSO sessions", b"No SSO sessions configured")
+                  deadline = time.monotonic() + 20
+                  while not all(text in screen for text in expected) and time.monotonic() < deadline and terminal.poll() is None:
+                      if select.select([master], [], [], 0.1)[0]:
+                          try:
+                              screen.extend(os.read(master, 8192))
+                          except OSError:
+                              break
+                  if not all(text in screen for text in expected):
+                      raise SystemExit(f"Sessions screen did not render: {screen[-2000:]!r}")
+                  os.write(master, b"\x1b")
+                  if terminal.wait(timeout=5) != 0:
+                      raise SystemExit("The terminal picker did not exit cleanly after Escape")
+              finally:
+                  if terminal.poll() is None:
+                      terminal.kill()
+                  os.close(master)
+          print("The Sessions screen rendered and exited cleanly on the emulated CPU")
+          PY
+          fi
+          if [[ "$RUST_TARGET" == aarch64-apple-darwin ]]; then
+            "${isolated[@]}" AWSESH_CLI_BINARY="$binary" \
+              bun test packages/awsesh/src/cli/cmd/cli-integration.test.ts
+          fi
+
+      - name: Upload terminal archive
+        if: inputs.upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: terminal-release-${{ matrix.package }}
+          path: ${{ env.TERMINAL_ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true

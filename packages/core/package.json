@@ -12,7 +12,8 @@
   },
   "scripts": {
     "typecheck": "tsc --noEmit",
-    "build": "bun run ./script/build.ts"
+    "build": "bun run ./script/build.ts",
+    "build:native": "bun run ./script/build-native.ts"
   },
   "dependencies": {
     "@aws-sdk/client-sso": "^3.1171.0",

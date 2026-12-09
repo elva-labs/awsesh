@@ -1,13 +1,10 @@
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{
-    io::{BufRead, BufReader, Write},
-    process::{Child, ChildStdin, ChildStdout, Command, Stdio},
-    sync::mpsc::{self, Receiver},
-};
-
-use std::path::PathBuf;
+use sesh_core::SnapshotPaths;
+use sesh_dispatch::NativeService;
+use sesh_workspace::Workspace;
+use std::env;
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -96,128 +93,87 @@ pub struct AccountView {
     pub last_account: Option<String>,
 }
 
-pub struct Sdk {
-    child: Child,
-    input: ChildStdin,
-    replies: Receiver<Result<Value>>,
+pub struct RefreshEvent(pub u64, pub Result<Value>);
+
+#[derive(Clone)]
+pub struct DesktopService {
+    paths: SnapshotPaths,
+    native: NativeService,
+    workspace: Workspace,
 }
 
-pub enum RefreshEvent {
-    Complete(u64, Result<Value>),
-    Disconnected,
-}
-
-fn read_replies(
-    output: ChildStdout,
-    replies: mpsc::Sender<Result<Value>>,
-    refresh: impl Fn(RefreshEvent),
-) {
-    for line in BufReader::new(output).lines() {
-        let Ok(line) = line else { break };
-        let result = serde_json::from_str::<Value>(&line).context("Invalid SDK response");
-        let id = result.as_ref().ok().and_then(|value| value["id"].as_u64());
-        let result = result.and_then(|response| {
-            if let Some(error) = response["error"].as_str() {
-                bail!("{error}");
-            }
-            response
-                .get("result")
-                .cloned()
-                .context("Missing SDK result")
-        });
-        if let Some(id) = id {
-            refresh(RefreshEvent::Complete(id, result));
-        } else if replies.send(result).is_err() {
-            break;
-        }
-    }
-    refresh(RefreshEvent::Disconnected);
-}
-
-fn bundled_helper(name: &str) -> Result<PathBuf> {
-    Ok(std::env::current_exe()?
-        .parent()
-        .context("Missing application directory")?
-        .join(name))
-}
-
-fn helper_command() -> Result<Command> {
-    let bundled = bundled_helper(if cfg!(target_os = "windows") {
-        "awsesh-sdk.exe"
-    } else {
-        "awsesh-sdk"
-    })?;
-    if bundled.is_file() {
-        return Ok(Command::new(bundled));
-    }
-    #[cfg(debug_assertions)]
-    {
-        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("bridge/index.ts");
-        let bun = std::env::var_os("AWSESH_BUN").unwrap_or_else(|| "bun".into());
-        let mut command = Command::new(bun);
-        command.arg("run").arg(source);
-        Ok(command)
-    }
-    #[cfg(not(debug_assertions))]
-    {
-        bail!("The bundled SDK helper is missing beside the application. Reinstall Sesh.");
-    }
-}
-
-impl Sdk {
-    pub fn start(refresh: impl Fn(RefreshEvent) + Send + 'static) -> Result<Self> {
-        let mut command = helper_command()?;
-        #[cfg(target_os = "windows")]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            command.creation_flags(CREATE_NO_WINDOW);
-        }
-        let mut child = command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::inherit())
-            .spawn()
-            .context(
-                "Cannot start the SDK helper. Install Bun for development, or use a packaged build with the bundled helper.",
-            )?;
-        let input = child.stdin.take().context("Missing SDK input")?;
-        let output = child.stdout.take().context("Missing SDK output")?;
-        let (sender, replies) = mpsc::channel();
-        std::thread::spawn(move || read_replies(output, sender, refresh));
+impl DesktopService {
+    pub fn new() -> Result<Self> {
+        let paths = SnapshotPaths::from_environment().map_err(anyhow::Error::msg)?;
+        let aws_dir = env::home_dir()
+            .context("Cannot resolve the AWS directory without a home directory")?
+            .join(".aws");
+        let helper = env::current_exe()?
+            .parent()
+            .context("Missing application directory")?
+            .join("awsesh-sdk-linux-x64");
+        #[cfg(all(debug_assertions, windows))]
+        let helper = if helper.is_file() {
+            helper
+        } else {
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/Sesh/awsesh-sdk-linux-x64")
+        };
         Ok(Self {
-            child,
-            input,
-            replies,
+            workspace: Workspace::new(paths.config_dir.clone(), helper),
+            native: NativeService::new(paths.clone(), aws_dir),
+            paths,
         })
     }
 
-    fn send(&mut self, operation: &str, args: Value, id: Option<u64>) -> Result<()> {
-        let mut request = json!({ "operation": operation, "args": args });
-        if let Some(id) = id {
-            request["id"] = json!(id);
+    pub async fn request(&self, operation: &str, args: Value) -> Result<Value> {
+        match operation {
+            "getAppearance" | "setAppearance" => sesh_appearance::configure(
+                &self.paths.config_dir,
+                &self.paths.data_dir,
+                (operation == "setAppearance").then_some(&args),
+            ),
+            "openThemeDirectory" => Ok(serde_json::to_value(
+                sesh_appearance::prepare_theme_directory(&self.paths.config_dir)?,
+            )?),
+            "wslStatus" => Ok(json!({
+                "available": self.workspace.is_available().await,
+                "enabled": self.workspace.enabled().await?,
+            })),
+            "setUseWslWorkspace" => {
+                let enabled = args["enabled"]
+                    .as_bool()
+                    .context("Expected a boolean enabled argument")?;
+                let snapshot = if enabled {
+                    self.workspace.enable().await?
+                } else {
+                    let snapshot = self.native.dispatch("snapshot", &json!({})).await?;
+                    self.workspace.disable().await?;
+                    snapshot
+                };
+                Ok(json!({ "enabled": enabled, "snapshot": snapshot }))
+            }
+            _ if self.workspace.enabled().await? => {
+                self.workspace.request(operation, args, None).await
+            }
+            _ => self.native.dispatch(operation, &args).await,
         }
-        serde_json::to_writer(&mut self.input, &request)?;
-        self.input.write_all(b"\n")?;
-        self.input.flush()?;
-        Ok(())
     }
 
-    pub fn request(&mut self, operation: &str, args: Value) -> Result<Value> {
-        self.send(operation, args, None)?;
-        self.replies
-            .recv()
-            .context("The SDK helper stopped unexpectedly. Restart Sesh.")?
+    pub async fn uses_wsl_workspace(&self) -> Result<bool> {
+        self.workspace.enabled().await
     }
 
-    pub fn revalidate_accounts(&mut self, id: u64, args: Value) -> Result<()> {
-        self.send("revalidateAccounts", args, Some(id))
+    pub async fn revalidate_accounts(&self, id: u64, args: Value, use_wsl: bool) -> Result<Value> {
+        if use_wsl {
+            self.workspace
+                .request("revalidateAccounts", args, Some(id))
+                .await
+        } else {
+            self.native.dispatch("revalidateAccounts", &args).await
+        }
     }
-}
 
-impl Drop for Sdk {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+    pub async fn close(&self) {
+        self.workspace.close().await;
     }
 }

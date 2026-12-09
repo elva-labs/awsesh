@@ -36,14 +36,6 @@ export async function run(command: string[], env: Record<string, string> = {}) {
   if (await child.exited !== 0) throw new Error(`Build command failed: ${command[0]}`)
 }
 
-export async function compileHelper(outfile: string, target: "bun-darwin-arm64" | "bun-windows-x64" | "bun-linux-x64-baseline") {
-  const helper = await Bun.build({
-    entrypoints: [path.join(desktopDirectory, "bridge/index.ts")],
-    compile: { target, outfile, autoloadDotenv: false, autoloadBunfig: false },
-  })
-  if (!helper.success) throw new AggregateError(helper.logs, "SDK helper compilation failed")
-}
-
 export async function zipDirectory(source: string, outfile: string) {
   const root = path.basename(source)
   const files: Record<string, Uint8Array> = {}

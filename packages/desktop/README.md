@@ -62,8 +62,8 @@ cargo run -- --scene expanded --size 1200x780 --snap expanded.png --chrome
 cargo run -- --scene folded --size 1200x780 --snap folded.png --chrome
 ```
 
-`--preview` and the named snapshot scenes use sample data, do not start the SDK
-helper, and do not save window geometry. Other scenes include `settings`,
+`--preview` and the named snapshot scenes use sample data, skip workspace access,
+and do not save window geometry. Other scenes include `settings`,
 `credentials`, `credentials-selected`, `authenticated`, `session-form`,
 `commands` and `large` (1,000 accounts across ten groups). Headless snapshot and
 script tooling requires `--features rune/tooling` when building or running.
@@ -79,8 +79,7 @@ window.
 bun run build:desktop
 ```
 
-`script/build.ts` dispatches on the host. Both targets compile the native
-executable and a standalone Bun SDK helper, and neither requires Bun, Node,
+`script/build.ts` dispatches on the host. Neither package requires Bun, Node,
 Rust, the CLI or this checkout at runtime.
 
 ### macOS
@@ -95,8 +94,16 @@ compiler is required.
 
 ### Windows
 
-Produces `packages/desktop/dist/awsesh-desktop-win32-x64.zip`. See
-[Windows package](#windows-package).
+Set `AWSESH_WSL_HELPER` to the path of the prebuilt `awsesh-sdk` from the same
+source revision. On a Linux x64 build host with the musl toolchain installed:
+
+```sh
+cargo build --manifest-path crates/sesh-dispatch/Cargo.toml --release --locked \
+  --target x86_64-unknown-linux-musl --bin awsesh-sdk
+```
+
+The Windows build packages that executable alongside `sesh.exe` and produces
+`packages/desktop/dist/awsesh-desktop-win32-x64.zip`.
 
 ## Windows package
 
@@ -107,7 +114,6 @@ Releases attach this ZIP as a release asset. The Scoop manifest (package
 ```text
 Sesh/
   sesh.exe
-  awsesh-sdk.exe
   awsesh-sdk-linux-x64
   LICENSE
 ```
@@ -142,9 +148,9 @@ sets of files:
   tracking: Linux `~/.local/share/awsesh/storage/`.
 - AWS credentials: Linux `~/.aws/credentials`.
 
-The packaged Windows helper launches the bundled Linux helper through `wsl.exe`;
-all AWS workflow operations run inside Linux. No Bun, Node or awsesh installation
-is required in WSL. An x64 glibc distribution such as Ubuntu is required. The
+The Windows application launches the bundled Rust Linux helper through `wsl.exe`
+when WSL is selected; AWS workflow operations then run inside Linux. No Bun, Node
+or awsesh installation is required in WSL. An x64 WSL distribution is required. The
 helper runs through `sh -lc`, so the Linux login environment's `XDG_CONFIG_HOME`
 and `XDG_DATA_HOME` overrides apply. Exports only made in an interactive shell
 are not necessarily available to the helper.
@@ -175,44 +181,38 @@ read-modify-write race limitation.
 For development, build the bundled Linux helper with `bun run build:desktop`
 before enabling WSL mode in `dev:desktop`.
 
-CI opens the packaged Windows app with sample data and verifies the
-Windows-to-WSL transport in Ubuntu on WSL 2, including
-workspace switching, shared Linux state, helper recovery and local Windows
-appearance settings. Release staging runs the same checks before uploading the
-Windows package. These checks use temporary workspaces and do not perform live
-AWS authorization.
+CI opens the packaged Windows app with sample data. Its Ubuntu WSL 2 checks run
+the packaged Linux helper against temporary workspaces and use the Bun bridge as
+a protocol reference. Release staging runs the same checks before uploading the
+Windows package.
 
 ## Architecture
 
 - `src/main.rs`: transient state, navigation, preference debounce and serialized
-  SDK requests on a background worker that wakes Rune when responses arrive.
+  requests on a background worker that wakes Rune when responses arrive.
 - `src/ui.rs`: Rune workspace, virtualized account sections, inspectors, settings,
   dialogs and the animated titlebar island.
 - `src/platform.rs`: platform shortcuts, application menus and Windows acrylic.
 - `src/select.rs`: searchable Rune component options.
 - `src/theme.rs`: resolved palette transport types and the Rune/rune-kit adapter.
 - `src/window_state.rs`: native window geometry persistence.
-- `src/sdk.rs`: helper discovery and the private JSON-lines transport.
+- `src/sdk.rs`: local workflow routing through `sesh-dispatch`, appearance through
+  `sesh-appearance`, and Windows workspace selection and Linux helper transport
+  through `sesh-workspace`.
 - `build.rs`: Windows icon, application manifest and VERSIONINFO resources.
-- `bridge/index.ts`: allowlisted JSON-lines transport over private process pipes.
-- `bridge/appearance.ts`: desktop appearance preferences and theme transport,
-  independent of AWS workflows.
-- `script/`: host dispatcher, per-platform packaging, helper protocol
-  verification, package validation and the Scoop manifest generator.
-- `@awsesh/themes`: shared definitions, validation and color resolution.
-- `@awsesh/core`'s `createWorkflow()`: session CRUD, authorization, account/role
-  caching, preferences and credential lifecycle. Reusable by other clients.
+- `bridge/`: Bun reference implementation and protocol checks.
+- `script/`: host dispatcher, per-platform packaging, package validation and the
+  Scoop manifest generator.
 
 Account sections construct rows lazily with stable account-ID keys. Search text,
 group names and visible-list projections are cached and invalidated when snapshots,
 queries or collapsed groups change. Account menus are built only when opened.
 
-The helper is long-lived so device authorization stays inside the SDK. Access
-tokens, device secrets and role credentials never cross into Rust. Requests are
-serialized and run off the UI thread. Closing the app terminates its helper; on
-Windows the helper also exits if the parent is killed, because its standard input
-closes. The app shares the CLI/TUI's XDG configuration and data directories and
-`~/.aws`. Development can select a Bun executable with `AWSESH_BUN`.
+Foreground requests run serially off the UI thread. Background account
+revalidation can run while the worker handles foreground requests. The WSL helper
+stays alive across requests and closes with the app. Snapshots exclude access
+tokens, device secrets and role credentials. The app shares the CLI/TUI's XDG
+configuration and data directories and `~/.aws`.
 
 The macOS toolbar design was inspired by
 [Zeron](https://github.com/zeronsh/zeron). Rune keeps the real AppKit traffic lights

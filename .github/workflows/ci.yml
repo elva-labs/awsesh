@@ -50,7 +50,17 @@ jobs:
              run=$(gh run list --workflow ci.yml --branch main --event push --commit "$BASE" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty') &&
              [[ -n "$run" ]] &&
              jobs=$(gh run view "$run" --json jobs) &&
-             jq -e '[.jobs[] | select(.conclusion == "success") | .name] | contains(["ci", "desktop", "desktop-windows"])' <<< "$jobs" >/dev/null; then
+             git show "$BASE:packages/core/script/prebuilds.ts" > "$probe/prebuilds.ts" &&
+             git show "$BASE:packages/awsesh/script/targets.ts" > "$probe/terminal-targets.ts" &&
+             native_jobs=$(cd "$probe" && bun --eval '
+               import { prebuildTargets } from "./prebuilds"
+               import { allTargets, targetName } from "./terminal-targets"
+               console.log(JSON.stringify([
+                 ...Object.values(prebuildTargets).map((platform) => "sdk-prebuilds / " + platform),
+                 ...allTargets.map((target) => "terminal-build / " + targetName(target)),
+               ]))
+             ') &&
+             jq -e --argjson native_jobs "$native_jobs" '((["ci", "desktop", "desktop-windows"] + $native_jobs) - [.jobs[] | select(.conclusion == "success") | .name]) | length == 0' <<< "$jobs" >/dev/null; then
             echo "Verified version-only change to $version on fully tested base $BASE"
             echo "verified=true" >> "$GITHUB_OUTPUT"
           else
@@ -78,11 +88,22 @@ jobs:
       - name: Test
         run: bun run test
 
-      - name: Build
-        run: bun run build --single --skip-install
-
       - name: Build SDK
         run: bun run build:sdk
+
+  sdk-prebuilds:
+    needs: release-version
+    if: ${{ !cancelled() && needs.release-version.outputs.verified != 'true' }}
+    uses: ./.github/workflows/sdk-prebuilds.yml
+    with:
+      commit: ${{ github.sha }}
+
+  terminal-build:
+    needs: release-version
+    if: ${{ !cancelled() && needs.release-version.outputs.verified != 'true' }}
+    uses: ./.github/workflows/terminal-build.yml
+    with:
+      commit: ${{ github.sha }}
 
   desktop:
     needs: release-version
@@ -116,24 +137,20 @@ jobs:
       - name: Verify desktop bundle
         run: |
           app=packages/desktop/dist/Sesh.app
-          codesign --force --sign - --options runtime --timestamp=none --entitlements packages/desktop/assets/entitlements.plist "$app/Contents/MacOS/awsesh-sdk"
           codesign --force --sign - --options runtime --timestamp=none "$app"
-          codesign --verify --strict "$app/Contents/MacOS/awsesh-sdk"
           codesign --verify --deep --strict "$app"
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" == "13.0" ]]
           [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$app/Contents/Info.plist")" == "AppIcon.icns" ]] || exit 1
           cmp packages/desktop/assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
-          for name in sesh awsesh-sdk; do
-            [[ "$(lipo -archs "$app/Contents/MacOS/$name")" == "arm64" ]]
-            vtool -show-build "$app/Contents/MacOS/$name" | grep -E 'minos 13\.0$'
-          done
-          bun --eval '
+          [[ "$(lipo -archs "$app/Contents/MacOS/sesh")" == "arm64" ]]
+          vtool -show-build "$app/Contents/MacOS/sesh" | grep -E 'minos 13\.0$'
+          bun --eval "$(cat <<'JAVASCRIPT'
           import { $ } from "bun"
           import assert from "node:assert/strict"
           import { generateKeyPairSync, randomBytes } from "node:crypto"
           import { mkdtemp, rm } from "node:fs/promises"
           import path from "node:path"
-          import { decodeNotaryKey, keychainSearchList, verifyHelper } from "./packages/desktop/script/release.ts"
+          import { decodeNotaryKey, keychainSearchList } from "./packages/desktop/script/release.ts"
           import { desktopArchive, validateDesktopArchive } from "./packages/scripts/release.ts"
           const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString()
           const encoded = Buffer.from(key).toString("base64")
@@ -145,7 +162,7 @@ jobs:
           assert.throws(() => decodeNotaryKey(Buffer.from(rsa).toString("base64")))
           const temporary = process.env.RUNNER_TEMP
           if (!temporary) throw new Error("RUNNER_TEMP is required")
-          const directory = await mkdtemp(path.join(temporary, "awsesh-helper-verification-"))
+          const directory = await mkdtemp(path.join(temporary, "awsesh-desktop-verification-"))
           const app = path.resolve("packages/desktop/dist/Sesh.app")
           const archive = path.join(directory, desktopArchive)
           const search = await keychainSearchList()
@@ -156,7 +173,6 @@ jobs:
             await $`security create-keychain -p ${password} ${keychain}`.quiet()
             await $`security list-keychains -d user -s ${keychain} ${search}`.quiet()
             assert.deepEqual(await keychainSearchList(), [keychain, ...search])
-            await verifyHelper(path.join(app, "Contents/MacOS/awsesh-sdk"), directory)
             await $`ditto -c -k --sequesterRsrc --keepParent ${app} ${archive}`
             await validateDesktopArchive(archive)
           } finally {
@@ -167,11 +183,19 @@ jobs:
               await rm(directory, { recursive: true, force: true })
             }
           }
-          '
+          JAVASCRIPT
+          )"
 
-  desktop-windows:
+  wsl-helper:
     needs: release-version
     if: ${{ !cancelled() && needs.release-version.outputs.verified != 'true' }}
+    uses: ./.github/workflows/wsl-helper.yml
+    with:
+      commit: ${{ github.sha }}
+
+  desktop-windows:
+    needs: [release-version, wsl-helper]
+    if: ${{ !cancelled() && needs.wsl-helper.result == 'success' }}
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v6
@@ -202,8 +226,16 @@ jobs:
       - name: Test Windows bridge and packaging
         run: bun test packages/desktop/bridge packages/desktop/script
 
+      - name: Download Linux WSL helper
+        uses: actions/download-artifact@v4
+        with:
+          name: awsesh-wsl-helper
+          path: dist/wsl-helper
+
       - name: Build portable package
         run: bun run build:desktop
+        env:
+          AWSESH_WSL_HELPER: ${{ github.workspace }}/dist/wsl-helper/awsesh-sdk
 
       - name: Upload Windows package
         uses: actions/upload-artifact@v4

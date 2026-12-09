@@ -56,8 +56,15 @@ jobs:
             echo "frozen=true" >> "$GITHUB_OUTPUT"
           fi
 
-  desktop-windows:
+  wsl-helper:
     needs: release-source
+    if: needs.release-source.outputs.frozen != 'true'
+    uses: ./.github/workflows/wsl-helper.yml
+    with:
+      commit: ${{ needs.release-source.outputs.commit }}
+
+  desktop-windows:
+    needs: [release-source, wsl-helper]
     if: needs.release-source.outputs.frozen != 'true'
     runs-on: windows-2025
     steps:
@@ -78,8 +85,16 @@ jobs:
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
+      - name: Download Linux WSL helper
+        uses: actions/download-artifact@v4
+        with:
+          name: awsesh-wsl-helper
+          path: dist/wsl-helper
+
       - name: Build Windows package
         run: bun run build:desktop
+        env:
+          AWSESH_WSL_HELPER: ${{ github.workspace }}/dist/wsl-helper/awsesh-sdk
 
       - uses: ./.github/actions/verify-wsl
 
@@ -91,8 +106,24 @@ jobs:
           retention-days: 1
           overwrite: true
 
-  artifacts-macos:
+  sdk-prebuilds:
     needs: release-source
+    if: needs.release-source.outputs.frozen != 'true'
+    uses: ./.github/workflows/sdk-prebuilds.yml
+    with:
+      commit: ${{ needs.release-source.outputs.commit }}
+      upload: true
+
+  terminal-build:
+    needs: release-source
+    if: needs.release-source.outputs.frozen != 'true'
+    uses: ./.github/workflows/terminal-build.yml
+    with:
+      commit: ${{ needs.release-source.outputs.commit }}
+      upload: true
+
+  artifacts-macos:
+    needs: [release-source, sdk-prebuilds, terminal-build]
     if: needs.release-source.outputs.frozen != 'true'
     runs-on: macos-15
     steps:
@@ -126,8 +157,21 @@ jobs:
       - name: Test
         run: bun run test
 
-      - name: Build CLI, SDK and signed macOS artifacts
-        run: bun run packages/scripts/build-release-artifacts.ts --skip-install
+      - name: Download verified SDK prebuilds
+        uses: actions/download-artifact@v4
+        with:
+          pattern: sdk-prebuild-*
+          path: dist/sdk-prebuilds
+
+      - name: Download Rust CLI artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: terminal-release-*
+          path: dist/terminal-release
+          merge-multiple: true
+
+      - name: Collect CLI and build SDK and signed macOS artifacts
+        run: bun run packages/scripts/build-release-artifacts.ts
         env:
           MACOS_CERTIFICATE: ${{ secrets.MACOS_CERTIFICATE }}
           MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}

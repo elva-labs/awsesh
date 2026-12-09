@@ -54,6 +54,25 @@ For a complete working example, see [awsesh-sdk-example](https://github.com/elva
 
 ## API Reference
 
+### `readNativeSnapshot()`
+
+```typescript
+import { readNativeSnapshot } from "@awsesh/core"
+
+const snapshot = await readNativeSnapshot()
+```
+
+Reads the shared Rust core's startup snapshot as a JavaScript value. Each call
+uses the process's current `XDG_CONFIG_HOME` and `XDG_DATA_HOME`, or the home
+directory defaults. Sessions follow the consuming runtime's directory traversal
+order. Use `createWorkflow(awsesh).snapshot()` for sessions selected by name or
+directories provided through `createAwsesh()`.
+
+The native addon is loaded on the first call. A package with a matching prebuild
+runs on Node.js 20+ or Bun without the `awsesh` executable, Cargo, a compiler, or
+an install script. If the addon is missing or cannot load, `readNativeSnapshot()`
+rejects; the other SDK APIs remain available.
+
 ### `createWorkflow(awsesh)`
 
 Presentation-independent operations for interactive clients, including the native
@@ -600,6 +619,10 @@ await storage.write("key", { data: "value" })
 const data = await storage.read("key")
 ```
 
+With a matching prebuild, `AWSClient` can use the native SSO transport for
+standard requests. The AWS SDK still handles custom endpoint providers,
+nondefault transport settings, and requests with an abort signal.
+
 ---
 
 ## Types
@@ -621,3 +644,27 @@ import type {
   LastSetCredential,
 } from "@awsesh/core"
 ```
+
+## Building SDK prebuilds
+
+From `packages/core`, build each addon on a runner with the matching Rust target
+and linker. Use a glibc baseline compatible with the supported Linux runtimes.
+For musl targets, compile the shared library with
+`RUSTFLAGS="-C target-feature=-crt-static"`.
+
+```sh
+bun run build:native aarch64-apple-darwin /absolute/path/to/prebuilds
+```
+
+The script lists accepted targets when run without arguments. Collect the
+resulting `.node` files from the target builds in one directory outside `dist`,
+then assemble and pack the SDK:
+
+```sh
+AWSESH_CORE_PREBUILDS=/absolute/path/to/prebuilds bun run build
+cd dist
+npm pack --ignore-scripts
+```
+
+The archive contains the supplied prebuilds. A plain `bun run build` produces the
+TypeScript SDK package without native binaries.

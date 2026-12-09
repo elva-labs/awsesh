@@ -48,16 +48,43 @@ scoop install elva/awsesh-desktop
 
 ### Build from Source
 
-Requires [Bun](https://bun.sh) 1.4.4+
+Install [Bun](https://bun.sh) 1.4.4 and Rust 1.99 for native builds.
+The terminal build downloads and checks the SHA-256 digest of the pinned
+OpenTUI native library. It requires Python 3 to extract that library.
 
 ```sh
 git clone https://github.com/elva-labs/awsesh.git
 cd awsesh
 bun install
 bun run build
+bun run start --help
 ```
 
+`bun run start` launches the already-built host binary. Rebuild after changing
+the Rust code. Installed terminal archives contain the executable itself and do
+not require Bun. Run `awsesh --licenses` to see the bundled native notices.
+
 ---
+
+## Shared Rust implementation
+
+The terminal client uses OpenTUI and the desktop client uses Rune. Both call the
+same Rust workflow for SSO sign-in, account and role caching, and credential
+activation. The desktop runs local operations in-process. On Windows, selecting
+a WSL workspace routes AWS operations to a bundled Linux executable; it does not
+move desktop appearance settings into WSL.
+
+The application still uses `$XDG_CONFIG_HOME/awsesh` and
+`$XDG_DATA_HOME/awsesh`, with the existing home-directory defaults. The TypeScript
+SDK keeps its own public interfaces for Node and Bun; see
+[`@awsesh/core`](packages/core/README.md) for native prebuilds and runtime support.
+The [component map](crates/README.md) describes the native boundaries and how
+to verify storage changes using isolated directories.
+
+Linux GNU release artifacts must not require symbols newer than `GLIBC_2.17`.
+This is separate from the CPU requirement: the x64 baseline build must also run
+without AVX2. Both checks apply to the packaged executable, not just to its Rust
+compiler flags.
 
 ## Desktop Application
 
@@ -153,7 +180,7 @@ awsesh whoami
 awsesh sessions
 
 # List cached accounts
-awsesh accounts
+awsesh accounts --cached
 ```
 
 ### Commands
@@ -163,8 +190,8 @@ awsesh accounts
 | `awsesh` | Launch interactive TUI |
 | `awsesh set [sso] [account] [role]` | Set credentials interactively or directly |
 | `awsesh whoami` | Show the current role or access set recorded by awsesh |
-| `awsesh sessions` | List active credential sessions |
-| `awsesh accounts` | List cached AWS accounts |
+| `awsesh sessions` | List configured SSO sessions |
+| `awsesh accounts [session]` | List AWS accounts; use `--cached` to read only local data |
 | `awsesh credentials` | List credentials in ~/.aws/credentials |
 | `awsesh session <sso> <account> [role]` | Select credentials directly |
 | `awsesh auth <sso>` | Authenticate with SSO |
@@ -181,11 +208,13 @@ awsesh [options]
 Options:
   -e, --eval              Output environment variables for shell eval
   -b, --browser           Open AWS Console in browser
-  -r, --region <region>   Override region for this session
-  -p, --profile <name>    Use custom profile name
+      --licenses          Print bundled license notices
   -v, --version           Show version
   -h, --help              Show help
 ```
+
+`awsesh set` and `awsesh session` also accept `--region` (`-r`) and `--profile`
+(`-p`). Use `awsesh <command> --help` for that command’s arguments and options.
 
 ### Access Sets
 
@@ -346,6 +375,8 @@ For a complete working example, see the [awsesh-sdk-example](https://github.com/
 Awsesh includes 35 themes shared by the TUI and native desktop app. The TUI's system
 theme uses your terminal colors; desktop uses its native palette. Both discover
 custom JSON definitions in `~/.config/awsesh/themes/`, with independent selections.
+In the TUI, open **Settings → Theme** and move through the list to preview each
+theme. Select one to save it, or dismiss the picker to restore your previous colors.
 See [the shared theme format](packages/themes/README.md).
 
 ![awsesh themes overview](assets/themes.gif)
@@ -354,10 +385,11 @@ See [the shared theme format](packages/themes/README.md).
 
 ## Migrating from Go Version
 
-If upgrading from the original Go version of awsesh the mgiration should run automatically.
-Otherwise you can run the migration command manually:
+To upgrade an installation from the original Go version, preview the legacy
+session definitions, then confirm the migration:
 
 ```sh
+awsesh migrate --dry-run
 awsesh migrate
 ```
 
@@ -365,11 +397,12 @@ Options:
 
 - `--dry-run` - Preview changes without applying
 - `--force` - Force migration even if config exists
-- `--no-backup` - Skip backup (not recommended)
 
-The migration converts your existing profiles, tokens, and preferences to the new JSON format.
-
-Should the migration fail I suggest you to clean up your `~/.aws` folder and remove most any awsesh files and the aws files `.config` and `.credentials` since they can interfere as well.
+The command saves the legacy `awsesh` definitions to `awsesh.bak` beside the
+original, writes JSON session records, and removes `awsesh`, `awsesh-tokens`,
+and `awsesh-accounts` after a successful conversion. It does not import old
+tokens. Sign in again to populate the new cache. Do not remove the AWS `config`
+or `credentials` files when troubleshooting a migration.
 
 ---
 
@@ -409,7 +442,7 @@ version=1.1.3
 git fetch origin main
 git switch -c "release/v$version" origin/main
 bun run release:prepare "$version"
-git add package.json bun.lock packages/*/package.json packages/desktop/Cargo.toml packages/desktop/Cargo.lock
+git add package.json bun.lock packages/*/package.json packages/desktop/Cargo.{toml,lock} crates/sesh-cli/Cargo.{toml,lock}
 git commit -m "chore(release): prepare v$version"
 git push -u origin "release/v$version"
 gh pr create --base main --fill
@@ -433,9 +466,9 @@ git push origin "v$version"
 
 **3. Wait for staging to pass, review the candidate, then publish**
 
-Pushing the tag builds the Windows and macOS/CLI/SDK artifacts in parallel,
-then verifies and stages them as a draft release. Publishing uses those
-verified artifacts; it does not rebuild them.
+Pushing the tag builds the terminal archives, platform SDK prebuilds, and native
+desktop packages. Staging assembles the SDK from the verified prebuilds. Publishing
+uses the staged artifacts; it does not rebuild them.
 
 ```sh
 gh workflow run release.yml --ref "v$version" -f operation=publish -f tag="v$version"

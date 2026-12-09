@@ -8,10 +8,11 @@
     "packages/*"
   ],
   "scripts": {
-    "dev": "bun run --cwd packages/awsesh src/index.ts",
-    "dev:watch": "bun --watch --cwd packages/awsesh src/index.ts",
-    "start": "bun run --cwd packages/awsesh src/index.ts",
+    "dev": "bun run packages/awsesh/script/run-terminal.ts",
+    "dev:watch:legacy": "bun run --cwd packages/awsesh dev:watch:legacy",
+    "start": "bun run packages/awsesh/script/run-terminal.ts",
     "build": "bun run --filter awsesh build",
+    "build:rust": "bun run packages/awsesh/script/build-rust.ts",
     "dev:desktop": "bun run --cwd packages/desktop dev",
     "build:desktop": "bun run --cwd packages/desktop build",
     "typecheck": "bun run --filter '*' typecheck",
