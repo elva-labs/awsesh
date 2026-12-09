@@ -8,6 +8,61 @@ use futures::{
 use std::{collections::HashMap, sync::Arc};
 use tokio_util::sync::CancellationToken;
 
+/// Update applied by both native storage and a host's account cache callback.
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum AccountUpdate {
+    Refresh {
+        accounts: Vec<Account>,
+    },
+    Roles {
+        account_id: String,
+        roles: Vec<String>,
+    },
+}
+
+impl AccountUpdate {
+    pub fn apply(self, cache: Option<AccountCache>, scope: String) -> Result<AccountCache> {
+        match self {
+            Self::Refresh { mut accounts } => {
+                if let Some(cache) =
+                    cache.filter(|cache| cache.role_scope.as_deref() == Some(&scope))
+                {
+                    let mut previous: HashMap<_, _> = cache
+                        .accounts
+                        .into_iter()
+                        .filter(|item| item.roles_loaded)
+                        .map(|item| (item.account_id, item.roles))
+                        .collect();
+                    for account in &mut accounts {
+                        if let Some(roles) = previous.remove(&account.account_id) {
+                            account.roles = roles;
+                            account.roles_loaded = true;
+                        }
+                    }
+                }
+                Ok(AccountCache {
+                    accounts,
+                    last_updated: Utc::now().timestamp_millis(),
+                    role_scope: Some(scope),
+                })
+            }
+            Self::Roles { account_id, roles } => {
+                let cache = cache.ok_or_else(|| anyhow!("Account cache no longer exists"))?;
+                let mut cache = scoped_cache(cache, Some(&scope));
+                cache.role_scope = Some(scope);
+                for item in &mut cache.accounts {
+                    if item.account_id == account_id {
+                        item.roles.clone_from(&roles);
+                        item.roles_loaded = true;
+                    }
+                }
+                Ok(cache)
+            }
+        }
+    }
+}
+
 type RefreshResult = std::result::Result<AccountCache, Arc<anyhow::Error>>;
 type Refresh = BoxFuture<'static, RefreshResult>;
 pub(crate) type AccountRefreshes = HashMap<(String, String), WeakShared<Refresh>>;
@@ -43,12 +98,11 @@ pub(crate) struct PreparedRole {
 
 impl Workflow {
     pub fn cached_accounts(&self, session: &Session) -> Result<Option<AccountCache>> {
-        let Some(cache) = self.storage.account_cache(&session.name)? else {
+        let Some(cache) = self.account_cache(&session.name)? else {
             return Ok(None);
         };
         let scope = self
-            .storage
-            .get_token(&session.start_url)?
+            .token(&session.start_url)?
             .map(|token| token.role_scope(session));
         Ok(Some(scoped_cache(cache, scope.as_deref())))
     }
@@ -95,44 +149,23 @@ impl Workflow {
         token: TokenCache,
         scope: String,
     ) -> Result<AccountCache> {
-        let mut accounts: Vec<_> = self
-            .client(&session)?
-            .list_accounts(&token.token)
-            .await?
-            .into_iter()
-            .map(|account| Account {
-                account_id: account.account_id,
-                name: account.name,
-                roles: account.roles,
-                roles_loaded: account.roles_loaded,
-                region: account.region,
-            })
-            .collect();
-        let _mutation = self.mutation();
-        self.storage
-            .update_account_cache_for_sign_in(&session, &scope, |cache| {
-                if let Some(cache) =
-                    cache.filter(|cache| cache.role_scope.as_deref() == Some(&scope))
-                {
-                    let mut previous: HashMap<_, _> = cache
-                        .accounts
-                        .into_iter()
-                        .filter(|item| item.roles_loaded)
-                        .map(|item| (item.account_id, item.roles))
-                        .collect();
-                    for account in &mut accounts {
-                        if let Some(roles) = previous.remove(&account.account_id) {
-                            account.roles = roles;
-                            account.roles_loaded = true;
-                        }
-                    }
-                }
-                Ok(AccountCache {
-                    accounts,
-                    last_updated: Utc::now().timestamp_millis(),
-                    role_scope: Some(scope.clone()),
+        let accounts = match &self.sso_backend {
+            Some(backend) => backend.list_accounts(&session, &token.token).await?,
+            None => self
+                .client(&session)?
+                .list_accounts(&token.token)
+                .await?
+                .into_iter()
+                .map(|account| Account {
+                    account_id: account.account_id,
+                    name: account.name,
+                    roles: account.roles,
+                    roles_loaded: account.roles_loaded,
+                    region: account.region,
                 })
-            })
+                .collect(),
+        };
+        self.update_accounts(&session, scope, AccountUpdate::Refresh { accounts }, None)
     }
 
     pub async fn fetch_roles(
@@ -154,8 +187,15 @@ impl Workflow {
         cancel: Option<&CancellationToken>,
     ) -> Result<Vec<String>> {
         let scope = token.role_scope(session);
-        let client = self.client(session)?;
-        let request = client.list_account_roles(&token.token, account_id);
+        let request = async {
+            match &self.sso_backend {
+                Some(backend) => backend.list_roles(session, &token.token, account_id).await,
+                None => Ok(self
+                    .client(session)?
+                    .list_account_roles(&token.token, account_id)
+                    .await?),
+            }
+        };
         let roles = if let Some(cancel) = cancel {
             tokio::select! {
                 biased;
@@ -165,25 +205,41 @@ impl Workflow {
         } else {
             request.await?
         };
+        self.update_accounts(
+            session,
+            scope,
+            AccountUpdate::Roles {
+                account_id: account_id.to_owned(),
+                roles: roles.clone(),
+            },
+            cancel,
+        )?;
+        Ok(roles)
+    }
+
+    fn update_accounts(
+        &self,
+        session: &Session,
+        scope: String,
+        update: AccountUpdate,
+        cancel: Option<&CancellationToken>,
+    ) -> Result<AccountCache> {
         let _mutation = self.mutation();
+        if self.data_backend.is_some() {
+            return self.data(
+                "accounts.update",
+                (&session.name, &scope, update),
+                || unreachable!(),
+            );
+        }
         self.storage
             .update_account_cache_for_sign_in(session, &scope, |cache| {
                 ensure!(
                     !cancel.is_some_and(CancellationToken::is_cancelled),
                     "Role refresh cancelled"
                 );
-                let cache = cache.ok_or_else(|| anyhow!("Account cache no longer exists"))?;
-                let mut cache = scoped_cache(cache, Some(&scope));
-                cache.role_scope = Some(scope.clone());
-                for item in &mut cache.accounts {
-                    if item.account_id == account_id {
-                        item.roles.clone_from(&roles);
-                        item.roles_loaded = true;
-                    }
-                }
-                Ok(cache)
-            })?;
-        Ok(roles)
+                update.apply(cache, scope.clone())
+            })
     }
 
     pub async fn load_roles(
@@ -205,7 +261,9 @@ impl Workflow {
             let _mutation = self.mutation();
             let account = self.account(&self.session(name)?, account_id)?;
             validate_role(&account, role)?;
-            self.storage.set_preferred_role(name, account_id, role)?;
+            self.data("preferredRoles.save", (name, account_id, role), || {
+                Ok(self.storage.set_preferred_role(name, account_id, role)?)
+            })?;
         }
         self.snapshot(Some(name), false)
     }
@@ -215,8 +273,11 @@ impl Workflow {
             let _mutation = self.mutation();
             self.account(&self.session(name)?, account_id)?;
             validation::region(region)?;
-            self.storage
-                .set_preferred_region(name, account_id, region)?;
+            self.data("preferredRegions.save", (name, account_id, region), || {
+                Ok(self
+                    .storage
+                    .set_preferred_region(name, account_id, region)?)
+            })?;
         }
         self.snapshot(Some(name), false)
     }
@@ -233,11 +294,15 @@ impl Workflow {
             let account = self.account(&self.session(name)?, account_id)?;
             validate_role(&account, role)?;
             validation::profile(profile)?;
-            self.storage.set_profile_name(
-                name,
-                &account.name,
-                role,
-                Some(profile).filter(|profile| !profile.is_empty()),
+            let profile_value = Some(profile).filter(|profile| !profile.is_empty());
+            self.data(
+                "profileNames.change",
+                (name, &account.name, role, profile_value),
+                || {
+                    Ok(self
+                        .storage
+                        .set_profile_name(name, &account.name, role, profile_value)?)
+                },
             )?;
         }
         self.snapshot(Some(name), false)
@@ -250,15 +315,20 @@ impl Workflow {
         role: Option<&str>,
     ) -> Result<String> {
         let session = self.session(name)?;
-        let client = self.client(&session)?;
         let Some(account_id) = account_id.filter(|id| !id.is_empty()) else {
-            return Ok(client.get_dashboard_url(&session.start_url));
+            return match &self.sso_backend {
+                Some(backend) => backend.dashboard_url(&session),
+                None => Ok(sesh_sso::dashboard_url(&session.start_url)),
+            };
         };
         let account = self.account(&session, account_id)?;
         let role = role
             .filter(|role| !role.is_empty() && account.roles.iter().any(|item| item == role))
             .ok_or_else(|| anyhow!("Select an available role first"))?;
-        Ok(client.get_account_url(account_id, &session.start_url, role))
+        match &self.sso_backend {
+            Some(backend) => backend.account_url(&session, account_id, role),
+            None => Ok(sesh_sso::account_url(account_id, &session.start_url, role)),
+        }
     }
 
     pub(crate) async fn prepare_role(
@@ -272,7 +342,6 @@ impl Workflow {
         let token = self.authorization(&session)?;
         let scope = token.role_scope(&session);
         let cache = self
-            .storage
             .account_cache(name)?
             .map(|cache| scoped_cache(cache, Some(&scope)));
         let mut selected = find_account(cache, account_id);
@@ -289,8 +358,9 @@ impl Workflow {
         }
         validate_role(&selected, role)?;
         let region = self
-            .storage
-            .preferred_region(name, account_id)?
+            .data("preferredRegions.get", (name, account_id), || {
+                Ok(self.storage.preferred_region(name, account_id)?)
+            })?
             .unwrap_or_else(|| session.default_region.clone());
         Ok(PreparedRole {
             session,

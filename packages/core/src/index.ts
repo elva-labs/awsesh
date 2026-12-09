@@ -10,7 +10,6 @@ import { AWSClient } from "./client.js"
 import { createProfileOperations } from "./profile-sets.js"
 import { createCredentialOperations } from "./workspace-credentials.js"
 import { createStorageOperations } from "./workspace-storage.js"
-import { registerWorkflowOptions } from "./workflow.js"
 import type { AwseshOptions, SSOLoginInfo, SSOSession } from "./types.js"
 
 export function createAwsesh(options: AwseshOptions) {
@@ -18,7 +17,7 @@ export function createAwsesh(options: AwseshOptions) {
   const clientFor = (session: SSOSession) => new AWSClient(session.ssoRegion)
   const getRoleCredentials = (session: SSOSession, token: string, accountId: string, roleName: string) =>
     clientFor(session).getRoleCredentials(token, accountId, roleName)
-  const awsesh = {
+  return {
     ...storage,
     ...createCredentialOperations(options),
     ...createProfileOperations(options),
@@ -34,8 +33,6 @@ export function createAwsesh(options: AwseshOptions) {
         clientFor(session).getAccountURL(accountId, session.startUrl, roleName),
     },
   }
-  registerWorkflowOptions(awsesh, options)
-  return awsesh
 }
 
 export type Awsesh = ReturnType<typeof createAwsesh>

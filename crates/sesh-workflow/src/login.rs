@@ -54,10 +54,9 @@ impl Logins {
 
 impl Workflow {
     pub async fn start_login(&self, name: &str) -> Result<LoginPrompt> {
-        let (login, client) = {
+        let login = {
             let mut logins = self.mutation();
             let session = self.session(name)?;
-            let client = self.client(&session)?;
             let login = Arc::new(PendingLogin {
                 session,
                 info: OnceLock::new(),
@@ -66,12 +65,17 @@ impl Workflow {
             });
             logins.remove(name);
             logins.0.insert(name.to_owned(), login.clone());
-            (login, client)
+            login
         };
         let result = tokio::select! {
             biased;
             _ = login.cancelled.cancelled() => bail!("Start a new SSO login"),
-            result = client.start_sso_login(&login.session.start_url) => result,
+            result = async {
+                match &self.sso_backend {
+                    Some(backend) => backend.start_login(&login.session).await,
+                    None => Ok(self.client(&login.session)?.start_sso_login(&login.session.start_url).await?),
+                }
+            } => result,
         };
         let mut logins = self.mutation();
         let current = logins.name(&login).ok_or_else(start_new_login)?;
@@ -79,7 +83,7 @@ impl Workflow {
             Ok(info) => info,
             Err(error) => {
                 logins.remove(&current);
-                return Err(error.into());
+                return Err(error);
             }
         };
         self.login_session(&current, &login)?;
@@ -104,14 +108,16 @@ impl Workflow {
         let _poll = login.poll.lock().await;
         let info = login.info.get().ok_or_else(start_new_login)?;
         self.check_login(&login, info)?;
-        let client = self.client(&login.session)?;
         let result = tokio::select! {
             biased;
             _ = login.cancelled.cancelled() => bail!("Start a new SSO login"),
             result = async {
                 sleep(info.poll_interval()).await;
                 self.check_login(&login, info)?;
-                Ok::<_, anyhow::Error>(client.poll_for_token(info).await)
+                Ok::<_, anyhow::Error>(match &self.sso_backend {
+                    Some(backend) => backend.poll_login(&login.session, info).await,
+                    None => self.client(&login.session)?.poll_for_token(info).await.map_err(anyhow::Error::from),
+                })
             } => result?,
         };
         let mut logins = self.mutation();
@@ -119,17 +125,32 @@ impl Workflow {
         let session = self.login_session(&current, &login)?;
         match result {
             Ok(Some(token)) => {
-                self.storage
-                    .save_token(&session.start_url, token.token, token.expires_at)?;
+                self.data(
+                    "tokens.save",
+                    (&session.start_url, &token.token, token.expires_at),
+                    || {
+                        self.storage.save_token(
+                            &session.start_url,
+                            &token.token,
+                            token.expires_at,
+                        )?;
+                        Ok(())
+                    },
+                )?;
                 logins.remove(&current);
                 Ok(LoginStatus { complete: true })
             }
             Ok(None) => Ok(LoginStatus { complete: false }),
-            Err(Error::DeviceCodeExpired) => {
+            Err(error)
+                if matches!(
+                    error.downcast_ref::<Error>(),
+                    Some(Error::DeviceCodeExpired)
+                ) =>
+            {
                 logins.remove(&current);
                 Err(Error::DeviceCodeExpired.into())
             }
-            Err(error) => Err(error.into()),
+            Err(error) => Err(error),
         }
     }
 

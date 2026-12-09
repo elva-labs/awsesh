@@ -9,6 +9,63 @@ pub struct Layout<'a> {
     pub(crate) workflow: &'a Workflow,
 }
 
+#[derive(serde::Deserialize, serde::Serialize)]
+#[serde(tag = "kind", rename_all = "camelCase")]
+pub enum LayoutUpdate {
+    Pin { account: String, pinned: bool },
+    CollapseFavorites { collapsed: bool },
+    SetGroup { account: String, group: String },
+    RenameGroup { group: String, renamed: String },
+    RemoveGroup { group: String },
+    CollapseGroup { group: String, collapsed: bool },
+}
+
+impl LayoutUpdate {
+    pub fn apply(self, layout: &mut AccountLayout) -> Result<()> {
+        match self {
+            Self::Pin { account, pinned } => {
+                layout.pinned.retain(|id| *id != account);
+                if pinned {
+                    layout.pinned.push(account);
+                }
+            }
+            Self::CollapseFavorites { collapsed } => layout.favorites_collapsed = Some(collapsed),
+            Self::SetGroup { account, group } => {
+                if group.is_empty() {
+                    layout.groups.remove(&account);
+                } else {
+                    validation::group(&group)?;
+                    layout.groups.insert(account, group);
+                }
+            }
+            Self::RenameGroup { group, renamed } => {
+                validation::group(&renamed)?;
+                for value in layout.groups.values_mut().chain(&mut layout.collapsed) {
+                    if *value == group {
+                        value.clone_from(&renamed);
+                    }
+                }
+                let mut seen = HashSet::new();
+                layout.collapsed.retain(|value| seen.insert(value.clone()));
+            }
+            Self::RemoveGroup { group } => {
+                layout.groups.retain(|_, value| *value != group);
+                layout.collapsed.retain(|value| *value != group);
+            }
+            Self::CollapseGroup { group, collapsed } => {
+                if !group.is_empty() {
+                    validation::group(&group)?;
+                }
+                layout.collapsed.retain(|value| *value != group);
+                if collapsed {
+                    layout.collapsed.push(group);
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl Layout<'_> {
     pub fn favorites_collapsed(&self, name: &str) -> Result<bool> {
         Ok(self
@@ -23,31 +80,38 @@ impl Layout<'_> {
         &self,
         name: &str,
         account_id: Option<&str>,
-        operation: impl FnOnce(&mut AccountLayout) -> Result<()>,
+        operation: LayoutUpdate,
     ) -> Result<AccountLayout> {
         let _mutation = self.workflow.mutation();
         let session = self.workflow.session(name)?;
         if let Some(account_id) = account_id {
             self.workflow.account(&session, account_id)?;
         }
-        self.workflow.storage.update_account_layout(name, operation)
+        if self.workflow.data_backend.is_some() {
+            return self.workflow.data(
+                "accountLayout.updateAndGet",
+                (name, operation),
+                || unreachable!(),
+            );
+        }
+        self.workflow
+            .storage
+            .update_account_layout(name, |layout| operation.apply(layout))
     }
 
     pub fn pin_account(&self, name: &str, account_id: &str, pinned: bool) -> Result<AccountLayout> {
-        self.update(name, Some(account_id), |layout| {
-            layout.pinned.retain(|id| id != account_id);
-            if pinned {
-                layout.pinned.push(account_id.to_owned());
-            }
-            Ok(())
-        })
+        self.update(
+            name,
+            Some(account_id),
+            LayoutUpdate::Pin {
+                account: account_id.into(),
+                pinned,
+            },
+        )
     }
 
     pub fn collapse_favorites(&self, name: &str, collapsed: bool) -> Result<AccountLayout> {
-        self.update(name, None, |layout| {
-            layout.favorites_collapsed = Some(collapsed);
-            Ok(())
-        })
+        self.update(name, None, LayoutUpdate::CollapseFavorites { collapsed })
     }
 
     pub fn set_account_group(
@@ -56,17 +120,14 @@ impl Layout<'_> {
         account_id: &str,
         group: &str,
     ) -> Result<AccountLayout> {
-        self.update(name, Some(account_id), |layout| {
-            if group.is_empty() {
-                layout.groups.remove(account_id);
-            } else {
-                validation::group(group)?;
-                layout
-                    .groups
-                    .insert(account_id.to_owned(), group.to_owned());
-            }
-            Ok(())
-        })
+        self.update(
+            name,
+            Some(account_id),
+            LayoutUpdate::SetGroup {
+                account: account_id.into(),
+                group: group.into(),
+            },
+        )
     }
 
     pub fn rename_account_group(
@@ -75,25 +136,24 @@ impl Layout<'_> {
         group: &str,
         renamed: &str,
     ) -> Result<AccountLayout> {
-        self.update(name, None, |layout| {
-            validation::group(renamed)?;
-            for value in layout.groups.values_mut().chain(&mut layout.collapsed) {
-                if value == group {
-                    *value = renamed.to_owned();
-                }
-            }
-            let mut seen = HashSet::new();
-            layout.collapsed.retain(|value| seen.insert(value.clone()));
-            Ok(())
-        })
+        self.update(
+            name,
+            None,
+            LayoutUpdate::RenameGroup {
+                group: group.into(),
+                renamed: renamed.into(),
+            },
+        )
     }
 
     pub fn remove_account_group(&self, name: &str, group: &str) -> Result<AccountLayout> {
-        self.update(name, None, |layout| {
-            layout.groups.retain(|_, value| value != group);
-            layout.collapsed.retain(|value| value != group);
-            Ok(())
-        })
+        self.update(
+            name,
+            None,
+            LayoutUpdate::RemoveGroup {
+                group: group.into(),
+            },
+        )
     }
 
     pub fn collapse_account_group(
@@ -102,16 +162,14 @@ impl Layout<'_> {
         group: &str,
         collapsed: bool,
     ) -> Result<AccountLayout> {
-        self.update(name, None, |layout| {
-            if !group.is_empty() {
-                validation::group(group)?;
-            }
-            layout.collapsed.retain(|value| value != group);
-            if collapsed {
-                layout.collapsed.push(group.to_owned());
-            }
-            Ok(())
-        })
+        self.update(
+            name,
+            None,
+            LayoutUpdate::CollapseGroup {
+                group: group.into(),
+                collapsed,
+            },
+        )
     }
 }
 

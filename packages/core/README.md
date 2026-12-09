@@ -76,7 +76,9 @@ an install script. Native operations require a prebuild for the current platform
 ### `createWorkflow(awsesh)`
 
 Presentation-independent operations for interactive clients, including the native
-macOS app. Pass the object returned by `createAwsesh`. Workflow results contain
+macOS app. Pass an `Awsesh` instance or a structurally compatible implementation.
+Workflow operations call its methods, including replacements installed after
+the workflow is created. Workflow results contain
 display metadata, never AWS credentials or access tokens. All methods are asynchronous.
 
 ```typescript

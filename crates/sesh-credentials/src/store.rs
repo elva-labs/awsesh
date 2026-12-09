@@ -27,7 +27,7 @@ pub struct CredentialStore {
     resolve_aws_dir: Arc<dyn Fn() -> Result<PathBuf> + Send + Sync>,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCredentialOptions {
     pub credentials: RoleCredentials,
@@ -39,7 +39,7 @@ pub struct SetCredentialOptions {
     pub region: Option<String>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[derive(Clone, Debug, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SetCredentialResult {
     pub profile_name: String,
@@ -47,7 +47,7 @@ pub struct SetCredentialResult {
     pub is_default: bool,
 }
 
-#[derive(Deserialize)]
+#[derive(Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AccessSetCredential {
     #[serde(flatten)]

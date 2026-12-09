@@ -15,7 +15,8 @@ use protocol::Transport;
 const DEVICE_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 const SSO_BEARER_HEADER: &str = "x-amz-sso_bearer_token";
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct SsoLoginInfo {
     pub verification_uri: String,
     pub verification_uri_complete: String,
@@ -36,7 +37,8 @@ impl SsoLoginInfo {
     }
 }
 
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TokenResult {
     pub token: String,
     pub expires_at: DateTime<Utc>,

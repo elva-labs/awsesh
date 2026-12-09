@@ -5,6 +5,7 @@ use crate::{
 use anyhow::{Result, anyhow, ensure};
 use chrono::Utc;
 use futures::future::try_join_all;
+use serde_json::json;
 use sesh_credentials::{
     AccessSetCredential, CredentialIdentity, Error as CredentialError, SetCredentialOptions,
 };
@@ -48,22 +49,27 @@ impl Workflow {
             .role_credentials(&prepared.session, &prepared.token, account_id, role)
             .await?;
         let _mutation = self.mutation();
-        let committed = self.credentials.set_credential(
-            SetCredentialOptions {
-                credentials: credentials.clone(),
-                session_name: name.to_owned(),
-                account_id: account_id.to_owned(),
-                account_name: prepared.account_name.clone(),
-                role_name: role.to_owned(),
-                region: Some(prepared.region.clone()),
-                profile_name: None,
-            },
-            true,
-            || {
+        let options = SetCredentialOptions {
+            credentials: credentials.clone(),
+            session_name: name.to_owned(),
+            account_id: account_id.to_owned(),
+            account_name: prepared.account_name.clone(),
+            role_name: role.to_owned(),
+            region: Some(prepared.region.clone()),
+            profile_name: None,
+        };
+        let committed = if self.data_backend.is_some() {
+            self.data(
+                "setCredential",
+                (&options, name, &prepared.scope),
+                || unreachable!(),
+            )?
+        } else {
+            self.credentials.set_credential(options, true, || {
                 self.verify_sign_in(&prepared.session, &prepared.scope, "role assumption")
                     .map_err(activation_conflict)
-            },
-        )?;
+            })?
+        };
         Ok(ShellRoleActivation {
             profile_name: committed.profile_name,
             session_name: prepared.session.name,
@@ -85,6 +91,13 @@ impl Workflow {
         let session = self.session(name)?;
         let token = self.authorization(&session)?;
         let scope = token.role_scope(&session);
+        if self.data_backend.is_some() {
+            self.data("renewTrackedCredential", (
+                json!({ "profileName": profile, "sessionName": name, "accountId": account_id, "roleName": role }),
+                &session, &token.token, &scope,
+            ), || Ok(()))?;
+            return self.snapshot(Some(name), false);
+        }
         let renewal = self.credentials.prepare_renewal(CredentialIdentity {
             profile_name: profile,
             session_name: name,
@@ -108,17 +121,21 @@ impl Workflow {
     /// Activate all named profiles in the saved set as a single credential update.
     pub async fn assume_access_set(&self, name: &str) -> Result<Vec<ActiveCredential>> {
         let group = self
-            .groups
-            .get(name)?
+            .data("profileGroups.get", (name,), || {
+                Ok(self.groups.get(name)?)
+            })?
             .ok_or_else(|| anyhow!("Access set not found: {name}"))?;
         ensure!(
             !group.profiles.is_empty(),
             "Add a profile before assuming access set {name}"
         );
         validate_unique_profile_accounts(&group.profiles, &[])?;
-        let directory = self
-            .credentials
-            .check_access_set_profiles(&group.profiles)?;
+        let directory: std::path::PathBuf =
+            self.data("checkAccessSetProfiles", (&group.profiles,), || {
+                Ok(self
+                    .credentials
+                    .check_access_set_profiles(&group.profiles)?)
+            })?;
 
         let prepared = try_join_all(group.profiles.iter().map(|profile| async {
             let prepared = self
@@ -163,6 +180,19 @@ impl Workflow {
 
         let _changes = self.access_set_changes.lock().await;
         let _mutation = self.mutation();
+        if self.data_backend.is_some() {
+            let guards: Vec<_> = group
+                .profiles
+                .iter()
+                .zip(&prepared)
+                .map(|(profile, prepared)| (profile, &prepared.scope))
+                .collect();
+            return self.data(
+                "writeAccessSetCredentials",
+                (name, &directory, &credentials, guards),
+                || unreachable!(),
+            );
+        }
         let validate = || -> Result<()> {
             ensure!(
                 self.groups
@@ -192,8 +222,20 @@ impl Workflow {
     ) -> Result<Snapshot> {
         {
             let _mutation = self.mutation();
-            self.credentials
-                .clear_active_credential(account_id, role, profile)?;
+            if self.data_backend.is_some() {
+                let active: Vec<ActiveCredential> =
+                    self.data("activeCredentials.list", (), || unreachable!())?;
+                ensure!(
+                    active.iter().any(|entry| entry.account_id == account_id
+                        && entry.role_name == role
+                        && entry.profile_name == profile),
+                    "Active credential not found"
+                );
+                self.data("clearCredential", (account_id, role, profile), || Ok(()))?;
+            } else {
+                self.credentials
+                    .clear_active_credential(account_id, role, profile)?;
+            }
         }
         self.snapshot(name, false)
     }
@@ -204,7 +246,9 @@ impl Workflow {
             if let Some(name) = name.filter(|name| !name.is_empty()) {
                 self.session(name)?;
             }
-            self.credentials.clear_all_credentials(true)?;
+            self.data("clearAllCredentials", (true,), || {
+                Ok(self.credentials.clear_all_credentials(true)?)
+            })?;
         }
         self.snapshot(name, false)
     }
@@ -214,8 +258,12 @@ impl Workflow {
             let mut logins = self.mutation();
             let session = self.session(name)?;
             logins.remove(name);
-            self.storage.remove_token(&session.start_url)?;
-            self.credentials.clear_session_credentials(name, true)?;
+            self.data("tokens.remove", (&session.start_url,), || {
+                Ok(self.storage.remove_token(&session.start_url)?)
+            })?;
+            self.data("clearSessionCredentials", (name, true), || {
+                Ok(self.credentials.clear_session_credentials(name, true)?)
+            })?;
         }
         self.snapshot(Some(name), false)
     }
@@ -227,17 +275,29 @@ impl Workflow {
         account_id: &str,
         role: &str,
     ) -> Result<RoleCredentials> {
-        let result = self
-            .client(session)?
-            .get_role_credentials(&token.token, account_id, role)
-            .await;
-        let credentials = match result {
-            Err(sesh_sso::Error::Service { code, .. }) if code == "UnauthorizedException" => {
-                return Err(anyhow!(
-                    "SSO login rejected; sign in to this SSO session again"
-                ));
+        let credentials = if let Some(backend) = &self.sso_backend {
+            backend
+                .role_credentials(session, &token.token, account_id, role)
+                .await?
+        } else {
+            let result = self
+                .client(session)?
+                .get_role_credentials(&token.token, account_id, role)
+                .await;
+            let credentials = match result {
+                Err(sesh_sso::Error::Service { code, .. }) if code == "UnauthorizedException" => {
+                    return Err(anyhow!(
+                        "SSO login rejected; sign in to this SSO session again"
+                    ));
+                }
+                result => result?,
+            };
+            RoleCredentials {
+                access_key_id: credentials.access_key_id,
+                secret_access_key: credentials.secret_access_key,
+                session_token: credentials.session_token,
+                expiration: credentials.expiration,
             }
-            result => result?,
         };
         let values = [
             &credentials.access_key_id,
@@ -250,12 +310,7 @@ impl Workflow {
                 .all(|value| !value.is_empty() && !value.contains(['\r', '\n'])),
             "SSO returned invalid credentials"
         );
-        Ok(RoleCredentials {
-            access_key_id: credentials.access_key_id,
-            secret_access_key: credentials.secret_access_key,
-            session_token: credentials.session_token,
-            expiration: credentials.expiration,
-        })
+        Ok(credentials)
     }
 }
 
@@ -264,7 +319,15 @@ fn activation_conflict(error: anyhow::Error) -> CredentialError {
 }
 
 fn member_failure(profile: &ProfileBinding, error: anyhow::Error) -> anyhow::Error {
-    anyhow!("{}: {error:#}", member_context(profile))
+    let message = if error
+        .downcast_ref::<crate::BackendFailure>()
+        .is_some_and(|error| error.name == "UnauthorizedException")
+    {
+        "SSO login rejected; sign in to this SSO session again".into()
+    } else {
+        error.to_string()
+    };
+    error.context(format!("{}: {message}", member_context(profile)))
 }
 
 fn member_context(profile: &ProfileBinding) -> String {

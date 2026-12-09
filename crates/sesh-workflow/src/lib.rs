@@ -4,13 +4,17 @@
 
 mod access_sets;
 mod accounts;
+mod backend;
 mod credentials;
 mod layout;
 mod login;
+mod snapshot;
 mod validation;
 
 use accounts::AccountRefreshes;
+pub use accounts::AccountUpdate;
 use anyhow::{Result, anyhow};
+pub use backend::{BackendFailure, DataBackend, SsoBackend};
 pub use credentials::ShellRoleActivation;
 use login::Logins;
 pub use login::{LoginPrompt, LoginStatus};
@@ -31,7 +35,7 @@ use std::{
     sync::{Arc, Mutex, MutexGuard},
 };
 
-pub use layout::Layout;
+pub use layout::{Layout, LayoutUpdate};
 
 /// Persistent workflow state. Clones share pending sign-ins and account refreshes.
 #[derive(Clone)]
@@ -43,6 +47,8 @@ pub struct Workflow {
     access_set_changes: Arc<tokio::sync::Mutex<()>>,
     clients: Arc<Mutex<HashMap<String, AwsClient>>>,
     endpoints: Option<Endpoints>,
+    sso_backend: Option<Arc<dyn SsoBackend>>,
+    data_backend: Option<Arc<dyn DataBackend>>,
     logins: Arc<Mutex<Logins>>,
     account_refreshes: Arc<Mutex<AccountRefreshes>>,
 }
@@ -65,10 +71,24 @@ impl Workflow {
             access_set_changes: Arc::default(),
             clients: Arc::default(),
             endpoints: None,
+            sso_backend: None,
+            data_backend: None,
             paths,
             logins: Arc::default(),
             account_refreshes: Arc::default(),
         }
+    }
+
+    /// Use host-provided SSO operations while retaining workflow state.
+    pub fn with_sso_backend(mut self, backend: Arc<dyn SsoBackend>) -> Self {
+        self.sso_backend = Some(backend);
+        self
+    }
+
+    /// Use host-provided data operations while retaining workflow state.
+    pub fn with_data_backend(mut self, backend: Arc<dyn DataBackend>) -> Self {
+        self.data_backend = Some(backend);
+        self
     }
 
     /// Use explicit SSO endpoint overrides instead of the process environment.
@@ -89,6 +109,9 @@ impl Workflow {
     }
 
     pub fn snapshot(&self, name: Option<&str>, include_cached_sessions: bool) -> Result<Snapshot> {
+        if self.data_backend.is_some() {
+            return self.backend_snapshot(name, include_cached_sessions);
+        }
         let mut snapshot = self
             .paths
             .workflow_snapshot(name)
@@ -111,13 +134,15 @@ impl Workflow {
         {
             let _mutation = self.mutation();
             self.session(name)?;
-            self.storage.set_last_session(name)?;
+            self.data("lastSession.save", (name,), || {
+                Ok(self.storage.set_last_session(name)?)
+            })?;
         }
         self.snapshot(Some(name), false)
     }
 
     pub async fn select_session(&self, name: &str, refresh: bool) -> Result<Snapshot> {
-        if refresh || self.storage.account_cache(name)?.is_none() {
+        if refresh || self.account_cache(name)?.is_none() {
             self.refresh_accounts(name).await?;
         }
         self.select_cached_session(name)
@@ -134,7 +159,15 @@ impl Workflow {
         validation::region(&value.default_region)?;
         {
             let mut logins = self.mutation();
-            if creating {
+            if self.data_backend.is_some() {
+                if creating && self.data("sessions.exists", (&value.name,), || Ok(false))? {
+                    anyhow::bail!("A session with this name already exists");
+                }
+                self.data("sessions.save", (value, original_name), || Ok(()))?;
+                if let Some(original) = original_name.filter(|original| *original != value.name) {
+                    logins.rename(original, &value.name);
+                }
+            } else if creating {
                 self.storage.create_session(value)?;
             } else {
                 self.storage.save_session(value, original_name)?;
@@ -150,7 +183,9 @@ impl Workflow {
         {
             let mut logins = self.mutation();
             self.session(name)?;
-            self.storage.remove_session(name)?;
+            self.data("sessions.remove", (name,), || {
+                Ok(self.storage.remove_session(name)?)
+            })?;
             logins.remove(name);
         }
         self.snapshot(None, false)
@@ -174,25 +209,22 @@ impl Workflow {
     }
 
     fn session(&self, name: &str) -> Result<Session> {
-        self.storage
-            .session(name)?
+        self.session_record(name)?
             .ok_or_else(|| anyhow!("SSO session not found: {name}"))
     }
 
     fn authorization(&self, session: &Session) -> Result<TokenCache> {
-        self.storage
-            .get_token(&session.start_url)?
+        self.token(&session.start_url)?
             .ok_or_else(|| anyhow!("Sign in to this SSO session first"))
     }
 
     fn verify_sign_in(&self, session: &Session, scope: &str, operation: &str) -> Result<()> {
-        if let Some(current) = self.storage.session(&session.name)?
-            && let Some(token) = self.storage.get_token(&current.start_url)?
-            && token.role_scope(&current) == scope
-        {
-            return Ok(());
-        }
-        anyhow::bail!("SSO session changed during {operation}")
+        let current = self.session_record(&session.name)?;
+        let token = match &current {
+            Some(session) => self.token(&session.start_url)?,
+            None => None,
+        };
+        verify_scope(current.as_ref(), token.as_ref(), scope, operation)
     }
 
     fn client(&self, session: &Session) -> Result<AwsClient> {
@@ -213,4 +245,20 @@ impl Workflow {
             }
         }
     }
+}
+
+/// Verify that records supplied by a host still belong to the same sign-in.
+pub fn verify_scope(
+    session: Option<&Session>,
+    token: Option<&TokenCache>,
+    scope: &str,
+    operation: &str,
+) -> Result<()> {
+    if let Some(session) = session
+        && let Some(token) = token
+        && token.role_scope(session) == scope
+    {
+        return Ok(());
+    }
+    anyhow::bail!("SSO session changed during {operation}")
 }

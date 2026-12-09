@@ -1240,6 +1240,7 @@ dependencies = [
 name = "sesh-node"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
  "chrono",
  "napi",
  "napi-build",
@@ -1326,6 +1327,7 @@ dependencies = [
  "futures",
  "regex",
  "serde",
+ "serde_json",
  "sesh-core",
  "sesh-credentials",
  "sesh-profile-access",

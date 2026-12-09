@@ -170,13 +170,79 @@ impl Token {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct CachedAccount {
-    account_id: String,
-    name: String,
+pub struct CachedAccount {
+    pub account_id: String,
+    pub name: String,
     #[serde(default)]
-    roles: Vec<String>,
+    pub roles: Vec<String>,
     #[serde(default)]
-    roles_loaded: bool,
+    pub roles_loaded: bool,
+}
+
+/// Inputs for projecting a session's cached data into its presentation view.
+pub struct AccountViewInput {
+    pub default_region: String,
+    pub accounts: Option<Vec<CachedAccount>>,
+    pub preferred_roles: BTreeMap<String, String>,
+    pub regions: BTreeMap<String, String>,
+    pub last_profiles: BTreeMap<String, String>,
+    pub profile_names: BTreeMap<String, BTreeMap<String, String>>,
+    pub pinned: Vec<String>,
+    pub groups: BTreeMap<String, String>,
+    pub collapsed_groups: Vec<String>,
+    pub last_account: Option<String>,
+    pub previous_profile: Option<(String, String)>,
+    pub active_profiles: BTreeMap<String, String>,
+}
+
+impl AccountViewInput {
+    pub fn project(self) -> AccountView {
+        let cached = self.accounts.is_some();
+        let accounts = self
+            .accounts
+            .unwrap_or_default()
+            .into_iter()
+            .map(|account| {
+                let id = &account.account_id;
+                let previous = self
+                    .previous_profile
+                    .as_ref()
+                    .filter(|(account, _)| account == id)
+                    .map(|(_, profile)| profile);
+                Account {
+                    preferred_role: self
+                        .preferred_roles
+                        .get(id)
+                        .filter(|role| account.roles.contains(role))
+                        .cloned(),
+                    region: self.regions.get(id).unwrap_or(&self.default_region).clone(),
+                    profiles: self
+                        .profile_names
+                        .get(&account.name)
+                        .cloned()
+                        .unwrap_or_default(),
+                    last_profile: self
+                        .last_profiles
+                        .get(id)
+                        .or(previous)
+                        .or_else(|| self.active_profiles.get(id))
+                        .cloned(),
+                    pinned: self.pinned.contains(id),
+                    group: self.groups.get(id).cloned(),
+                    account_id: account.account_id,
+                    name: account.name,
+                    roles: account.roles,
+                    roles_loaded: account.roles_loaded,
+                }
+            })
+            .collect();
+        AccountView {
+            cached,
+            accounts,
+            collapsed_groups: self.collapsed_groups,
+            last_account: self.last_account,
+        }
+    }
 }
 
 #[derive(Default, Deserialize)]
@@ -302,62 +368,56 @@ impl Storage<'_> {
             take_session_preference(&mut preferences.profile_names, name);
         let layout: Layout = take_session_preference(&mut preferences.layouts, name);
         let last_account = preferences.last_accounts.remove(name);
-        let active_profiles: BTreeMap<_, _> = credentials
+        let active_profiles = credentials
             .active
             .iter()
             .filter(|credential| credential.session_name == *name)
-            .map(|credential| (&credential.account_id, &credential.profile_name))
+            .map(|credential| {
+                (
+                    credential.account_id.clone(),
+                    credential.profile_name.clone(),
+                )
+            })
             .collect();
 
-        let mut view = AccountView {
-            cached: cache.is_some(),
-            collapsed_groups: layout.collapsed,
-            last_account,
-            ..AccountView::default()
-        };
-        if let Some(cache) = cache {
+        let accounts = if let Some(cache) = cache {
             let scope = token.map(|token| token.role_scope(session)).transpose()?;
             let roles_current = scope
                 .as_deref()
                 .is_some_and(|scope| cache["roleScope"].as_str() == Some(scope));
-            let accounts: Vec<CachedAccount> = match cache.get("accounts") {
+            let mut accounts: Vec<CachedAccount> = match cache.get("accounts") {
                 None | Some(Value::Null) => Vec::new(),
                 Some(accounts) => serde_json::from_value(accounts.clone())
                     .map_err(|_| "Invalid cached accounts")?,
             };
-            for mut account in accounts {
-                if !roles_current {
+            if !roles_current {
+                for account in &mut accounts {
                     account.roles.clear();
                     account.roles_loaded = false;
                 }
-                let id = &account.account_id;
-                let previous = credentials.previous.as_ref().filter(|previous| {
-                    previous.session_name == *name && previous.account_id == *id
-                });
-                view.accounts.push(Account {
-                    preferred_role: preferred_roles
-                        .get(id)
-                        .filter(|role| account.roles.contains(role))
-                        .cloned(),
-                    region: regions.get(id).unwrap_or(&session.default_region).clone(),
-                    profiles: profile_names
-                        .get(&account.name)
-                        .cloned()
-                        .unwrap_or_default(),
-                    last_profile: last_profiles
-                        .get(id)
-                        .or_else(|| previous.map(|previous| &previous.profile_name))
-                        .or_else(|| active_profiles.get(id).copied())
-                        .cloned(),
-                    pinned: layout.pinned.contains(id),
-                    group: layout.groups.get(id).cloned(),
-                    account_id: account.account_id,
-                    name: account.name,
-                    roles: account.roles,
-                    roles_loaded: account.roles_loaded,
-                });
             }
+            Some(accounts)
+        } else {
+            None
+        };
+        Ok(AccountViewInput {
+            default_region: session.default_region.clone(),
+            accounts,
+            preferred_roles,
+            regions,
+            last_profiles,
+            profile_names,
+            pinned: layout.pinned,
+            groups: layout.groups,
+            collapsed_groups: layout.collapsed,
+            last_account,
+            active_profiles,
+            previous_profile: credentials
+                .previous
+                .as_ref()
+                .filter(|previous| previous.session_name == *name)
+                .map(|previous| (previous.account_id.clone(), previous.profile_name.clone())),
         }
-        Ok(view)
+        .project())
     }
 }
