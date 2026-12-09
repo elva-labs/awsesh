@@ -1,6 +1,7 @@
 import path from "node:path"
 import { createInterface } from "node:readline"
 import { configureAppearance, prepareThemeDirectory } from "./appearance"
+import { checkUpdate, confirmLaunch, installUpdate } from "./update"
 import { configDir, dataDir, dispatchWorkflow } from "./workflow"
 import { isWslAvailable, WslWorkspace } from "./wsl"
 
@@ -19,6 +20,8 @@ async function dispatch(request: unknown, id?: number) {
     case "getAppearance": return configureAppearance(configDir, dataDir)
     case "setAppearance": return configureAppearance(configDir, dataDir, values)
     case "openThemeDirectory": return prepareThemeDirectory(configDir)
+    case "checkUpdate": return checkUpdate(values)
+    case "installUpdate": return installUpdate(values)
     case "wslStatus": return { available: await isWslAvailable(), enabled: await workspace.enabled() }
     case "setUseWslWorkspace": {
       if (typeof values.enabled !== "boolean") throw new Error("Expected a boolean enabled argument")
@@ -37,6 +40,9 @@ async function dispatch(request: unknown, id?: number) {
   }
 }
 
+// Requests carrying an ID run concurrently so slow network work never blocks the serialized queue.
+const concurrent = new Set(["revalidateAccounts", "checkUpdate", "installUpdate"])
+
 async function respond(request: unknown, id?: number) {
   try {
     const result = await dispatch(request, id)
@@ -47,6 +53,8 @@ async function respond(request: unknown, id?: number) {
 }
 
 async function serve() {
+  // Tells a pending update's swap script that this build started.
+  await confirmLaunch()
   const lines = createInterface({ input: process.stdin, crlfDelay: Infinity })
   try {
     for await (const line of lines) {
@@ -57,7 +65,7 @@ async function serve() {
         process.stdout.write(`${JSON.stringify({ error: "Invalid SDK request" })}\n`)
         continue
       }
-      if (typeof request === "object" && request && "operation" in request && request.operation === "revalidateAccounts" &&
+      if (typeof request === "object" && request && "operation" in request && typeof request.operation === "string" && concurrent.has(request.operation) &&
           "id" in request && typeof request.id === "number" && Number.isSafeInteger(request.id) && request.id > 0) {
         void respond(request, request.id)
       } else {
