@@ -199,6 +199,7 @@ jobs:
           [[ "$(verify sessions --json | tr -d '\r')" == '[]' ]]
           if [[ -n "$TERMINAL_EMULATOR" ]]; then
             "${isolated[@]}" TERM=xterm-256color python3 - "${command[@]}" <<'PY'
+          import errno
           import fcntl
           import os
           import pty
@@ -215,19 +216,30 @@ jobs:
               os.close(slave)
               try:
                   screen = bytearray()
-                  expected = (b"Sesh / SSO sessions", b"No SSO sessions configured")
-                  deadline = time.monotonic() + 20
-                  while not all(text in screen for text in expected) and time.monotonic() < deadline and terminal.poll() is None:
-                      if select.select([master], [], [], 0.1)[0]:
+                  expected = (b"AWS SSO Sessions", b"No SSO sessions configured")
+                  def drain_until(ready, timeout):
+                      deadline = time.monotonic() + timeout
+                      while not ready() and time.monotonic() < deadline and terminal.poll() is None:
+                          if not select.select([master], [], [], 0.1)[0]:
+                              continue
                           try:
-                              screen.extend(os.read(master, 8192))
-                          except OSError:
+                              data = os.read(master, 8192)
+                          except OSError as error:
+                              if error.errno != errno.EIO:
+                                  raise
                               break
-                  if not all(text in screen for text in expected):
-                      raise SystemExit(f"Sessions screen did not render: {screen[-2000:]!r}")
+                          if not data:
+                              break
+                          screen.extend(data)
+
+                  drain_until(lambda: all(text in screen for text in expected), 20)
+                  missing = [text.decode() for text in expected if text not in screen]
+                  if missing:
+                      raise SystemExit(f"Sessions screen did not render {missing}: {screen[-2000:]!r}")
                   os.write(master, b"\x1b")
-                  if terminal.wait(timeout=5) != 0:
-                      raise SystemExit("The terminal picker did not exit cleanly after Escape")
+                  drain_until(lambda: False, 5)
+                  if terminal.wait(timeout=1) != 0:
+                      raise SystemExit(f"The terminal picker did not exit cleanly after Escape: {screen[-2000:]!r}")
               finally:
                   if terminal.poll() is None:
                       terminal.kill()
