@@ -3,7 +3,7 @@ use crate::snapshot::display;
 use chrono::{DateTime, Utc};
 use icu_normalizer::DecomposingNormalizerBorrowed;
 use opentui::{
-    input::{KeyEvent, KeyEventKind},
+    input::{KeyCode, KeyEvent, KeyEventKind, Modifiers},
     prelude::*,
 };
 use sesh_command_service::display_collation;
@@ -148,57 +148,46 @@ pub(super) fn account_order(snapshot: &Snapshot) -> Vec<usize> {
         return order;
     }
     let collation = display_collation();
-    let sort_key = |name| {
-        let mut key = Vec::new();
-        let Ok(()) = collation.write_sort_key_to(name, &mut key);
-        key
-    };
-    let mut group_keys = BTreeMap::new();
-    order.sort_by_cached_key(|&index| {
-        let account = &snapshot.accounts[index];
-        let group = match Group::account(account) {
-            Group::Favorites => (0, None),
-            Group::Named(name) => {
-                let key = group_keys
-                    .entry(name)
-                    .or_insert_with(|| Rc::from(sort_key(name)));
-                (1, Some(Rc::<[u8]>::clone(key)))
+    order.sort_by(|&left, &right| {
+        let left = &snapshot.accounts[left];
+        let right = &snapshot.accounts[right];
+        let groups = match (Group::account(left), Group::account(right)) {
+            (Group::Named(left), Group::Named(right)) if left != right => {
+                collation.compare(left, right)
             }
-            Group::Other => (2, None),
+            (left, right) => left.cmp(&right),
         };
-        (group, sort_key(&account.name))
+        groups.then_with(|| collation.compare(&left.name, &right.name))
     });
     order
 }
 
-type AccountMatch<'a> = (Group<'a>, &'a Account, String, f64);
-
-fn rank_account_matches(matches: &mut Vec<AccountMatch<'_>>) {
+fn rank_matches<T>(matches: &mut Vec<T>, score: impl Fn(&T) -> f64 + Copy) {
     // Fuzzysort keeps the best matches in a bounded min-heap, then drains it
     // back-to-front. Equal scores retain the same heap insertion and ordering rules.
     let limit = matches.len().min(SEARCH_RESULT_LIMIT);
     for index in 1..limit {
-        sift_account_match_up(matches, index);
+        sift_match_up(matches, index, score);
     }
     for index in limit..matches.len() {
-        if matches[index].3 > matches[0].3 {
+        if score(&matches[index]) > score(&matches[0]) {
             matches.swap(0, index);
-            sift_account_match_down(&mut matches[..limit]);
+            sift_match_down(&mut matches[..limit], score);
         }
     }
     matches.truncate(limit);
     for end in (1..matches.len()).rev() {
         matches.swap(0, end);
-        sift_account_match_down(&mut matches[..end]);
+        sift_match_down(&mut matches[..end], score);
     }
 }
 
-fn sift_account_match_down(matches: &mut [AccountMatch<'_>]) {
+fn sift_match_down<T>(matches: &mut [T], score: impl Fn(&T) -> f64 + Copy) {
     let mut index = 0;
     let mut left = 1;
     while left < matches.len() {
         let right = left + 1;
-        let child = if right < matches.len() && matches[right].3 < matches[left].3 {
+        let child = if right < matches.len() && score(&matches[right]) < score(&matches[left]) {
             right
         } else {
             left
@@ -207,13 +196,13 @@ fn sift_account_match_down(matches: &mut [AccountMatch<'_>]) {
         index = child;
         left = 2 * index + 1;
     }
-    sift_account_match_up(matches, index);
+    sift_match_up(matches, index, score);
 }
 
-fn sift_account_match_up(matches: &mut [AccountMatch<'_>], mut index: usize) {
+fn sift_match_up<T>(matches: &mut [T], mut index: usize, score: impl Fn(&T) -> f64) {
     while index > 0 {
         let parent = (index - 1) / 2;
-        if matches[index].3 >= matches[parent].3 {
+        if score(&matches[index]) >= score(&matches[parent]) {
             break;
         }
         matches.swap(index, parent);
@@ -256,7 +245,7 @@ fn rows(picker: &Picker, query: &str) -> Vec<chrome::Row> {
         entries.push((group, account, subtitle, score));
     }
     if !query.is_empty() {
-        rank_account_matches(&mut entries);
+        rank_matches(&mut entries, |entry| entry.3);
     }
 
     // Keep each category together, at the position of its highest-ranked match.
@@ -312,15 +301,15 @@ pub(super) fn normalize_search(text: &str, normalized: &mut String) {
     normalized.clear();
     normalized.reserve(text.len());
     if text.is_ascii() {
-        normalized.extend(
-            text.bytes()
-                .filter(|byte| !matches!(byte, b'\t'..=b'\r' | b' '))
-                .map(|byte| match byte {
-                    b'\\' => '/',
-                    b'"' | b'`' => '\'',
-                    byte => char::from(byte.to_ascii_lowercase()),
-                }),
-        );
+        for byte in text.bytes() {
+            let folded = match byte {
+                b'\t'..=b'\r' | b' ' => continue,
+                b'\\' => '/',
+                b'"' | b'`' => '\'',
+                byte => char::from(byte.to_ascii_lowercase()),
+            };
+            normalized.push(folded);
+        }
         return;
     }
     let normalizer = DecomposingNormalizerBorrowed::new_nfkd();
@@ -341,7 +330,7 @@ pub(super) fn normalize_search(text: &str, normalized: &mut String) {
             'ı' => 'i',
             'ħ' => 'h',
             'ŧ' => 't',
-            character if character.is_ascii() => character,
+            character if character.is_ascii() || character.len_utf16() != 1 => character,
             character => {
                 let mut decomposed = normalizer
                     .normalize_iter(std::iter::once(character))
@@ -378,10 +367,16 @@ fn field_score(target: &str, query: &str) -> Option<f64> {
             || !bytes[index - 1].is_ascii_alphanumeric()
             || !bytes[index].is_ascii_alphanumeric()
     };
+    if !target.as_bytes().contains(query.as_bytes().first()?) {
+        return None;
+    }
     let first_occurrence = target.find(query);
-    let boundary_occurrence = target
-        .match_indices(query)
-        .find_map(|(index, _)| word_start(index).then_some(index));
+    let boundary_occurrence = first_occurrence.and_then(|start| {
+        target[start..]
+            .match_indices(query)
+            .map(|(index, _)| index + start)
+            .find(|&index| word_start(index))
+    });
     let target_length = target.chars().count();
     let query_length = query.chars().count();
     let length_penalty = target_length.checked_sub(query_length)? as f64;
@@ -528,15 +523,25 @@ pub(super) fn render_roles(picker: &mut Picker, app: &App, preferred: Option<&st
     let mut normalized = String::new();
     let mut needle = String::new();
     normalize_search(&query, &mut needle);
-    let rows: Vec<_> = picker
+    let mut matched: Vec<_> = picker
         .account(account_id)
         .into_iter()
         .flat_map(|account| &account.roles)
-        .filter(|role| {
-            needle.is_empty()
-                || search_score([Some(role), None, None, None], &needle, &mut normalized).is_some()
+        .filter_map(|role| {
+            if needle.is_empty() {
+                Some((role, 0.0))
+            } else {
+                search_score([Some(role), None, None, None], &needle, &mut normalized)
+                    .map(|score| (role, score))
+            }
         })
-        .map(|role| dialog::Row::new(role, display(role)))
+        .collect();
+    if !needle.is_empty() {
+        rank_matches(&mut matched, |entry| entry.1);
+    }
+    let rows: Vec<_> = matched
+        .into_iter()
+        .map(|(role, _)| dialog::Row::new(role, display(role)))
         .collect();
     let selected = preferred
         .and_then(|role| rows.iter().position(|row| row.id == role))
@@ -551,19 +556,12 @@ pub(super) fn role_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEv
     let mut picker = state.borrow_mut();
     let back = picker.keybindings.matches("back", key);
     let select = picker.keybindings.matches("select", key);
-    if picker.dialog.editing() {
-        if !(select || back) {
-            return false;
-        }
-        if key.kind == KeyEventKind::Press {
-            if back && !picker.dialog.input.value().is_empty() {
-                picker.dialog.input.set_value("");
-                render_roles(&mut picker, cx.app(), None);
-            } else {
-                cx.app().blur();
-            }
-        }
-        return true;
+    let shortcuts = Modifiers::CTRL | Modifiers::ALT | Modifiers::META;
+    let typing = picker.dialog.editing()
+        && matches!(key.code, KeyCode::Char(_))
+        && key.modifiers.bits() & shortcuts.bits() == 0;
+    if typing && !select && !back {
+        return false;
     }
 
     let rows = i32::from(cx.app().size().1) * 3 / 5 - 6;
@@ -607,6 +605,7 @@ pub(super) fn role_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEv
         let (account_id, intent) = (account_id.clone(), *intent);
         let role = picker.dialog.selected_id().map(str::to_owned);
         if back || role.is_some() {
+            cx.app().blur();
             picker.dialog.close();
             picker.show_accounts();
             picker.message("");

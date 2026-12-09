@@ -308,6 +308,7 @@ fn show_roles(state: &Rc<RefCell<Picker>>, app: &App, account_id: String, intent
     picker.dialog.reset_list();
     picker.dialog.input.set_value("");
     account_view::render_roles(&mut picker, app, preferred.as_deref());
+    picker.dialog.focus_field(&picker.dialog.input);
 }
 
 pub(super) fn select_role(
