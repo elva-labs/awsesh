@@ -2065,7 +2065,7 @@ impl Sesh {
             Command::Theme(theme) => self.request("setAppearance", json!({"theme": theme})),
             Command::OpenThemeDirectory => self.request("openThemeDirectory", json!({})),
             Command::CheckForUpdates => self.check_for_updates(true),
-            Command::InstallUpdate => self.install_update(),
+            Command::InstallUpdate => self.install_update(tx),
             Command::Translucency(value) => {
                 self.appearance.translucency = value.clamp(0., 100.);
                 self.save_appearance("translucency", json!(self.appearance.translucency), tx);
@@ -2206,10 +2206,11 @@ impl Sesh {
             ),
         ];
         if let Some(release) = &self.updates.available {
-            commands.push((
-                format!("Update to Sesh {} and restart", release.version),
-                Command::InstallUpdate,
-            ));
+            let label = match release.command {
+                Some(_) => format!("Copy the Sesh {} update command", release.version),
+                None => format!("Update to Sesh {} and restart", release.version),
+            };
+            commands.push((label, Command::InstallUpdate));
         }
         if self.screen == Screen::AccessSets {
             commands.push(("Create access set…".into(), Command::NewAccessSet));
@@ -2655,6 +2656,7 @@ fn main() {
                 s.updates.available = Some(update::Release {
                     version: "9.9.9".into(),
                     url: "https://github.com/elva-labs/awsesh/releases".into(),
+                    command: None,
                 });
             }),
             ("credentials", |s| {
@@ -3536,6 +3538,38 @@ mod tests {
     }
 
     #[test]
+    fn package_managed_updates_copy_the_command_instead_of_installing() {
+        let mut state = Sesh::default();
+        let mut tx = Tx::default();
+        let (sender, requests) = mpsc::channel();
+        state.sender = Some(sender);
+
+        state.dispatch(Command::CheckForUpdates, &mut tx);
+        let check = requests.try_recv().unwrap();
+        state.background_event(sdk::BackgroundEvent::Complete(
+            check.id,
+            Ok(
+                json!({"supported": true, "available": true, "version": "9.9.9",
+                "url": "https://github.com/elva-labs/awsesh/releases/tag/v9.9.9",
+                "command": "scoop update awsesh-desktop"}),
+            ),
+        ));
+        assert_eq!(
+            state.updates.status(),
+            "Sesh 9.9.9 is available. Update with: scoop update awsesh-desktop"
+        );
+        assert!(state.commands().iter().any(|(label, command)| {
+            label == "Copy the Sesh 9.9.9 update command"
+                && matches!(command, Command::InstallUpdate)
+        }));
+
+        state.dispatch(Command::InstallUpdate, &mut tx);
+        assert!(requests.try_recv().is_err());
+        assert!(!state.updates.installing());
+        assert!(state.message.contains("scoop update awsesh-desktop"));
+    }
+
+    #[test]
     fn failed_update_installs_report_the_error_and_can_be_retried() {
         let mut state = Sesh::default();
         let mut tx = Tx::default();
@@ -3544,6 +3578,7 @@ mod tests {
         state.updates.available = Some(update::Release {
             version: "9.9.9".into(),
             url: "https://github.com/elva-labs/awsesh/releases/tag/v9.9.9".into(),
+            command: None,
         });
 
         state.dispatch(Command::InstallUpdate, &mut tx);

@@ -849,8 +849,13 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
         } else {
             format!("Update to {}", release.version)
         };
+        let help = if release.command.is_some() {
+            "Copy the command that updates Sesh"
+        } else {
+            "Download the update and restart Sesh"
+        };
         sidebar_item("update-navigation", &title, false, c)
-            .help("Download the update and restart Sesh")
+            .help(help)
             .disabled(installing)
             .focus_ring(2., 1., c.accent)
             .child(icon(&DOWNLOAD, 17.).color(c.accent))
@@ -2585,12 +2590,16 @@ fn update_row(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
                 c,
             ))
             .child(
-                Button::new("Update and restart")
-                    .variant(ButtonVariant::Contrast)
-                    .disabled(updates.installing())
-                    .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::InstallUpdate, tx))
-                    .build(k)
-                    .key("install-update"),
+                Button::new(if release.command.is_some() {
+                    "Copy command"
+                } else {
+                    "Update and restart"
+                })
+                .variant(ButtonVariant::Contrast)
+                .disabled(updates.installing())
+                .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::InstallUpdate, tx))
+                .build(k)
+                .key("install-update"),
             );
     } else {
         content = content.child(

@@ -1,9 +1,9 @@
 import { expect, test } from "bun:test"
 import { createHash } from "node:crypto"
-import { mkdtemp, rm } from "node:fs/promises"
+import { chmod, mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises"
 import { tmpdir } from "node:os"
 import path from "node:path"
-import { checkUpdate, compareVersions, desktopAsset, downloadRelease, installUpdate } from "./update"
+import { checkUpdate, compareVersions, confirmLaunch, desktopAsset, downloadRelease, installUpdate, launchMarker, macosSwap } from "./update"
 
 function fakeFetch(routes: Record<string, () => Response>) {
   const requested: string[] = []
@@ -41,7 +41,7 @@ test("stable builds compare against the latest release without the API", async (
     [latest]: () => Response.json({ tag: "v1.6.1", commit: "abc", version: "1.6.1", channel: "latest" }),
   })
   expect(await checkUpdate({ version: "1.6.0" }, { ...mac, fetch: fetcher })).toEqual({
-    supported: true, available: true, version: "1.6.1", url: "https://github.com/elva-labs/awsesh/releases/tag/v1.6.1",
+    supported: true, available: true, version: "1.6.1", url: "https://github.com/elva-labs/awsesh/releases/tag/v1.6.1", command: null,
   })
   expect(await checkUpdate({ version: "1.6.1" }, { ...mac, fetch: fetcher })).toMatchObject({ available: false, version: "1.6.1" })
   expect(requested.every((url) => url === latest)).toBe(true)
@@ -50,8 +50,28 @@ test("stable builds compare against the latest release without the API", async (
 test("unsupported platforms skip the network", async () => {
   const { fetcher, requested } = fakeFetch({})
   expect(await checkUpdate({ version: "1.6.0" }, { platform: "linux", arch: "x64", fetch: fetcher }))
-    .toEqual({ supported: false, available: false, version: null, url: null })
+    .toEqual({ supported: false, available: false, version: null, url: null, command: null })
   expect(requested).toEqual([])
+})
+
+test("Scoop installs are told to update through Scoop", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "sesh-scoop-test-"))
+  const { fetcher } = fakeFetch({
+    [latest]: () => Response.json({ tag: "v1.6.1", commit: "abc", version: "1.6.1", channel: "latest" }),
+  })
+  const windows = { platform: "win32" as const, arch: "x64", fetch: fetcher, executable: path.join(root, "awsesh-sdk.exe") }
+  try {
+    expect(await checkUpdate({ version: "1.6.0" }, windows)).toMatchObject({ available: true, command: null })
+    for (const prefix of ["scoop-", ""]) {
+      await writeFile(path.join(root, `${prefix}manifest.json`), "{}")
+      await writeFile(path.join(root, `${prefix}install.json`), "{}")
+      expect(await checkUpdate({ version: "1.6.0" }, windows)).toMatchObject({ available: true, command: "scoop update awsesh-desktop" })
+      await rm(path.join(root, `${prefix}manifest.json`))
+      await rm(path.join(root, `${prefix}install.json`))
+    }
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })
 
 test("beta builds pick the newest published release that ships the asset", async () => {
@@ -125,4 +145,57 @@ test("update requests run concurrently and answer by ID", async () => {
   const response = JSON.parse(stdout.trim())
   expect(response.id).toBe(7)
   expect(response.error).toContain("Expected a MAJOR.MINOR.PATCH")
+})
+
+test("a starting helper confirms a pending update", async () => {
+  await writeFile(launchMarker(), "")
+  await confirmLaunch()
+  expect(await Bun.file(launchMarker()).exists()).toBe(false)
+  await confirmLaunch()
+})
+
+test.skipIf(process.platform === "win32")("the macOS swap keeps the new bundle once it starts and restores the old one otherwise", async () => {
+  const root = await mkdtemp(path.join(tmpdir(), "sesh-swap-test-"))
+  try {
+    const bin = path.join(root, "bin")
+    await mkdir(bin)
+    // Stands in for LaunchServices: records each launch and, when told to, starts a helper that clears the marker.
+    await writeFile(path.join(bin, "open"), `#!/bin/sh
+echo "$(cat "$1/version")" >> "$CALLS"
+[ "$STARTS" = yes ] && rm -f "$MARKER"
+[ "$(cat "$1/version")" = new ] && [ "$STARTS" = no ] && exit 1
+exit 0
+`)
+    await writeFile(path.join(bin, "pkill"), "#!/bin/sh\n")
+    await chmod(path.join(bin, "open"), 0o755)
+    await chmod(path.join(bin, "pkill"), 0o755)
+    const swap = async (starts: string) => {
+      const work = await mkdtemp(path.join(root, `${starts}-`))
+      const target = path.join(work, "Applications", "Sesh.app")
+      const update = path.join(work, "update")
+      const staged = path.join(update, "Sesh.app")
+      await mkdir(target, { recursive: true })
+      await mkdir(staged, { recursive: true })
+      await writeFile(path.join(target, "version"), "old")
+      await writeFile(path.join(staged, "version"), "new")
+      const script = path.join(work, "swap.sh")
+      await writeFile(script, macosSwap)
+      const calls = path.join(work, "calls")
+      const marker = path.join(work, "marker")
+      const child = Bun.spawn(["/bin/sh", script, "999999", target, staged, update, marker], {
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH}`, TMPDIR: work, CALLS: calls, MARKER: marker, STARTS: starts },
+      })
+      return {
+        code: await child.exited,
+        installed: await readFile(path.join(target, "version"), "utf8"),
+        launched: (await readFile(calls, "utf8")).trim().split("\n"),
+        leftovers: await Array.fromAsync(new Bun.Glob("*").scan({ cwd: path.dirname(target), dot: true, onlyFiles: false })),
+        cleaned: !(await Bun.file(path.join(update, "Sesh.app", "version")).exists()) && !(await Bun.file(marker).exists()),
+      }
+    }
+    expect(await swap("yes")).toEqual({ code: 0, installed: "new", launched: ["new"], leftovers: ["Sesh.app"], cleaned: true })
+    expect(await swap("no")).toEqual({ code: 1, installed: "old", launched: ["new", "old"], leftovers: ["Sesh.app"], cleaned: true })
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
 })

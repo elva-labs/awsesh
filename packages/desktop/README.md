@@ -40,16 +40,20 @@ builds also see newer betas.
 The SDK helper downloads the platform archive, rejects it unless it matches the
 release's `SHA256SUMS`, and on macOS also requires a valid Developer ID
 signature from the same team that passes Gatekeeper. Sesh then quits, and a
-detached script waits for it to exit, swaps the new files in and starts Sesh
-again. If the swap fails, the previous files are restored and launched. macOS
-replaces the whole `Sesh.app`; Windows replaces the files inside the existing
-folder, so Scoop's version directory and `current` junction stay valid.
+separate script waits for it to exit, swaps the new files in and starts Sesh
+again. macOS replaces the whole `Sesh.app`; Windows replaces the files inside
+the install folder. The previous version is kept until the new one starts and
+its SDK helper reports in. If a step fails, or the new version has not started
+within a minute, the script restores the previous version and starts it
+instead. The script logs to `sesh-update.log` in the user's temporary
+directory.
 
-This works the same for Homebrew, Scoop and portable installs. The cask declares
-`auto_updates`, so `brew upgrade` leaves a self-updated app alone. Scoop keeps
-listing the old version until `scoop update awsesh-desktop`, which just installs
-the same release again. If Sesh cannot write to its install location, it shows
-the package-manager command to run instead. Updates only install from packaged
+Homebrew and portable installs update in the app. The cask declares
+`auto_updates`, so `brew upgrade` leaves a self-updated app alone. Sesh never
+replaces files that Scoop manages: when it finds Scoop's `scoop-manifest.json`
+and `scoop-install.json` next to itself, it shows `scoop update awsesh-desktop` and copies
+the command instead. If Sesh cannot write to its install location, it shows the
+package-manager command to run instead. Updates only install from packaged
 builds; `dev:desktop` can check but not install.
 
 ## Development
@@ -222,8 +226,8 @@ AWS authorization.
 - `bridge/index.ts`: allowlisted JSON-lines transport over private process pipes.
 - `bridge/appearance.ts`: desktop appearance preferences and theme transport,
   independent of AWS workflows.
-- `bridge/update.ts`: release lookup, checksum-verified download, staging and the
-  detached swap script.
+- `bridge/update.ts`: release lookup, checksum-verified download, staging, the
+  swap scripts with rollback, and Scoop detection.
 - `script/`: host dispatcher, per-platform packaging, helper protocol
   verification, package validation and the Scoop manifest generator.
 - `@awsesh/themes`: shared definitions, validation and color resolution.

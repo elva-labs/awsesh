@@ -17,6 +17,8 @@ const RESTART_GRACE: f64 = 10.;
 pub struct Release {
     pub version: String,
     pub url: String,
+    /// The package-manager command that updates this installation, when Sesh must not.
+    pub command: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -25,6 +27,8 @@ struct Check {
     available: bool,
     version: Option<String>,
     url: Option<String>,
+    #[serde(default)]
+    command: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -80,7 +84,13 @@ impl Updates {
         } else if !self.supported {
             "Automatic updates are not available on this platform".into()
         } else if let Some(release) = &self.available {
-            format!("Sesh {} is available", release.version)
+            match &release.command {
+                Some(command) => format!(
+                    "Sesh {} is available. Update with: {command}",
+                    release.version
+                ),
+                None => format!("Sesh {} is available", release.version),
+            }
         } else if self.checked {
             "Sesh is up to date".into()
         } else {
@@ -129,7 +139,7 @@ impl Sesh {
         }
     }
 
-    pub fn install_update(&mut self) {
+    pub fn install_update(&mut self, tx: &mut Tx) {
         let Some(release) = self.updates.available.clone() else {
             return;
         };
@@ -137,6 +147,12 @@ impl Sesh {
             return;
         }
         self.error = false;
+        if let Some(command) = release.command {
+            self.message =
+                format!("Copied \u{201c}{command}\u{201d}. Run it in a terminal to update Sesh.");
+            tx.copy(command);
+            return;
+        }
         self.message.clear();
         let args = json!({"version": release.version, "pid": std::process::id()});
         if !self.send_update_request("installUpdate", args, Job::Install) {
@@ -158,7 +174,11 @@ impl Sesh {
                         self.updates.checked = true;
                         self.updates.supported = check.supported;
                         self.updates.available = match (check.available, check.version, check.url) {
-                            (true, Some(version), Some(url)) => Some(Release { version, url }),
+                            (true, Some(version), Some(url)) => Some(Release {
+                                version,
+                                url,
+                                command: check.command,
+                            }),
                             _ => None,
                         };
                         if manual && self.updates.available.is_none() {
