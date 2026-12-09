@@ -7,14 +7,34 @@ export function nativeCallback<T>(
   callback?: Callback,
 ): Promise<T> {
   const call = loadNativeFunction(binding, operation)
-  return callWithCallback((invoke) => call(...args, invoke), operation, callback)
+  return callWithCallback<T, T>((invoke) => call(...args, invoke), operation, (result) => result, callback)
 }
 
 type Callback = (request: string, payload?: string) => unknown | Promise<unknown>
 
-export async function callWithCallback<T>(
+interface CredentialFailure {
+  message: string
+  errors?: CredentialFailure[]
+}
+
+export function nativeCredentials<T>(args: unknown[], callback?: Callback): Promise<T> {
+  const call = loadNativeFunction("nativeCredentials", "credentials")
+  return callWithCallback<{ result: T } | { error: CredentialFailure }, T>(
+    (invoke) => call(...args, invoke), "credentials", (envelope, failure) => {
+      if ("result" in envelope) return envelope.result
+      function convert(error: CredentialFailure, cause?: { error: unknown }): unknown {
+        if (!error.errors) return cause ? cause.error : new Error(error.message)
+        return new AggregateError(error.errors.map((item, index) => convert(item, index === 0 ? cause : undefined)), error.message)
+      }
+      throw convert(envelope.error, failure)
+    }, callback,
+  )
+}
+
+async function callWithCallback<NativeResult, T>(
   call: (invoke?: (args: [string, string | null]) => Promise<string>) => unknown,
   operation: string,
+  decode: (result: NativeResult, failure?: { error: unknown }) => T,
   callback?: Callback,
 ): Promise<T> {
   const failures: { error: unknown }[] = []
@@ -26,10 +46,12 @@ export async function callWithCallback<T>(
       return "null"
     }
   }
+  let result: NativeResult
   try {
-    return parseNativeJson(await call(callback && invoke), operation)
+    result = parseNativeJson(await call(callback && invoke), operation)
   } catch (error) {
     if (failures.length) throw failures[0].error
     throw error
   }
+  return decode(result, failures[0])
 }

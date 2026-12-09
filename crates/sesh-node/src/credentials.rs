@@ -98,8 +98,38 @@ fn dispatch(
         tracked(store, &operation, &args_json, validate, &callback)
     } else {
         standalone(Path::new(&aws_dir), &operation, &args_json, validate)
-    }?;
-    Ok(value.to_string())
+    };
+    match value {
+        Ok(value) => Ok(json!({ "result": value }).to_string()),
+        Err(BindingError::Operation(error)) => {
+            Ok(json!({ "error": error_details(error) }).to_string())
+        }
+        Err(BindingError::Arguments(error)) => Err(error),
+    }
+}
+
+enum BindingError {
+    Arguments(Error),
+    Operation(CredentialError),
+}
+
+impl From<Error> for BindingError {
+    fn from(error: Error) -> Self {
+        Self::Arguments(error)
+    }
+}
+
+fn error_details(error: CredentialError) -> Value {
+    match error {
+        CredentialError::Rollback {
+            operation,
+            failures,
+        } => json!({
+            "message": "Could not commit credential tracking or restore the AWS credentials file",
+            "errors": std::iter::once(*operation).chain(failures).map(error_details).collect::<Vec<_>>(),
+        }),
+        error => json!({ "message": error.to_string() }),
+    }
 }
 
 fn invoke_optional(
@@ -117,7 +147,7 @@ fn standalone(
     operation: &str,
     args: &str,
     commit: impl FnOnce() -> sesh_credentials::Result<()>,
-) -> Result<Value> {
+) -> std::result::Result<Value, BindingError> {
     match operation {
         "list" => result(Credentials::list_profiles(directory)),
         "check" => {
@@ -143,10 +173,7 @@ fn standalone(
                 commit,
             ))
         }
-        _ => Err(Error::new(
-            Status::InvalidArg,
-            "Unknown credentials operation",
-        )),
+        _ => Err(Error::new(Status::InvalidArg, "Unknown credentials operation").into()),
     }
 }
 
@@ -156,7 +183,7 @@ fn tracked(
     args: &str,
     validate: impl FnOnce() -> sesh_credentials::Result<()>,
     callback: &Option<Arc<Callback>>,
-) -> Result<Value> {
+) -> std::result::Result<Value, BindingError> {
     match operation {
         "list" => result(store.list_profiles()),
         "write" => {
@@ -230,18 +257,19 @@ fn tracked(
             let credentials = credentials_result(invoke_callback(callback, "fetch"))?;
             result(store.renew_credential(renewal, &credentials, validate))
         }
-        _ => Err(Error::new(
-            Status::InvalidArg,
-            "Unknown tracked credentials operation",
-        )),
+        _ => Err(Error::new(Status::InvalidArg, "Unknown tracked credentials operation").into()),
     }
 }
 
-fn credentials_result<T>(result: sesh_credentials::Result<T>) -> Result<T> {
-    result.map_err(|error| Error::from_reason(error.to_string()))
+fn credentials_result<T>(
+    result: sesh_credentials::Result<T>,
+) -> std::result::Result<T, BindingError> {
+    result.map_err(BindingError::Operation)
 }
 
-fn result<T: serde::Serialize>(result: sesh_credentials::Result<T>) -> Result<Value> {
+fn result<T: serde::Serialize>(
+    result: sesh_credentials::Result<T>,
+) -> std::result::Result<Value, BindingError> {
     Ok(json!(credentials_result(result)?))
 }
 

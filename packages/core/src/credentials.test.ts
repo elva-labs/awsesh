@@ -24,6 +24,21 @@ describe("Credentials", () => {
   };
 
   describe("write", () => {
+    test("reports both a rejected commit and a conflicting rollback", async () => {
+      const file = path.join(tempDir, "credentials");
+      const failure = new Error("tracking commit failed");
+      const laterContents = "[external]\naws_access_key_id = external-key\n";
+      const outcome = await Credentials.writeProfiles(tempDir, [{ profileName: "default", credentials: sampleCreds }], async () => {
+        await fs.writeFile(file, laterContents);
+        throw failure;
+      }).catch((error: unknown) => error);
+      expect(outcome).toBeInstanceOf(AggregateError);
+      if (!(outcome instanceof AggregateError)) throw new Error("Expected a credential rollback error");
+      expect(outcome.errors[0]).toBe(failure);
+      expect(outcome.errors[1]).toBeInstanceOf(Error);
+      expect(await fs.readFile(file, "utf8")).toBe(laterContents);
+    });
+
     test("writes credentials file with correct format", async () => {
       await Credentials.write({
         awsDir: tempDir,

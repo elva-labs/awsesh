@@ -1,5 +1,5 @@
 import { optional } from "./native-addon.js"
-import { nativeCallback } from "./native-callback.js"
+import { nativeCredentials } from "./native-callback.js"
 import type {
   ActiveCredential, AwseshOptions, CurrentCredentialSelection, LastSetCredential, ProfileBinding,
   RoleCredentials, SetCredentialOptions, SetCredentialResult,
@@ -20,7 +20,7 @@ export function createCredentialOperations({ dataDir, awsDir, resolveAwsDir }: A
       await validate?.()
       return true
     } : undefined
-    return nativeCallback<T>("nativeCredentials", "credentials", [dataDir, awsDir, operation, JSON.stringify(args)], callback)
+    return nativeCredentials<T>([dataDir, awsDir, operation, JSON.stringify(args)], callback)
   }
   async function write(operation: string, args?: unknown[], validate?: () => Promise<void>, fetch?: () => Promise<RoleCredentials>) {
     await call<null>(operation, args, validate, fetch)
