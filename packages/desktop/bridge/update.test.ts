@@ -144,14 +144,32 @@ function Get-Process([int]$Id) {
 function Get-CimInstance {}
 function taskkill.exe { throw 'The fixture must not kill a process' }
 $global:ConfirmationPending = $false
+$global:PartialExecutableWritten = $false
 $global:Elapsed = 0
 function Get-Date([string]$Format) {
   if ($Format) { Microsoft.PowerShell.Utility\\Get-Date -Format $Format }
   else { (Microsoft.PowerShell.Utility\\Get-Date).AddSeconds($global:Elapsed) }
 }
 function Start-Sleep([int]$Milliseconds) {
-  if ($global:ConfirmationPending) { $global:Elapsed += 61 }
-  else { Microsoft.PowerShell.Utility\\Start-Sleep -Milliseconds $Milliseconds }
+  if ($global:ConfirmationPending) {
+    $global:Elapsed += 61
+    return
+  }
+  if ($env:SWAP_SCENARIO -eq 'partial' -and $Milliseconds -eq 200 -and -not $global:PartialExecutableWritten) {
+    # Leave partial bytes after the real copy failure, once the old exe is safe.
+    $backup = Join-Path $env:TARGET '.sesh-update-previous/sesh.exe'
+    if (Test-Path -LiteralPath $backup) {
+      $helper = Get-Content -LiteralPath (Join-Path $env:TARGET 'awsesh-sdk-linux-x64') -Raw
+      $license = Get-Content -LiteralPath (Join-Path $env:TARGET 'LICENSE') -Raw
+      if ($helper -ne 'new WSL helper' -or $license -ne 'new license') {
+        throw 'Fixture did not reach a partial swap'
+      }
+      [IO.File]::WriteAllText((Join-Path $env:TARGET 'sesh.exe'), 'partial executable')
+      $global:PartialExecutableWritten = $true
+      [Console]::WriteLine('Fixture wrote a partial sesh.exe')
+    }
+  }
+  Microsoft.PowerShell.Utility\\Start-Sleep -Milliseconds $Milliseconds
 }
 if ($env:SWAP_SCENARIO -eq 'partial') {
   # Lose the staged executable after enumeration. The real Copy-Item fails
@@ -183,11 +201,11 @@ exit $LASTEXITCODE
           READY: ready,
           ACK: ack,
         },
-        stdout: "ignore",
+        stdout: "pipe",
         stderr: "pipe",
         timeout: windowsProcessTimeout,
       })
-      const completion = Promise.all([child.exited, new Response(child.stderr).text()])
+      const completion = Promise.all([child.exited, new Response(child.stdout).text(), new Response(child.stderr).text()])
       let acknowledged = false
       while (child.exitCode === null) {
         if (await Bun.file(ready).exists()) {
@@ -197,11 +215,14 @@ exit $LASTEXITCODE
         }
         await Bun.sleep(20)
       }
-      const [code, stderr] = await completion
+      const [code, stdout, stderr] = await completion
       const log = await readFile(path.join(work, "sesh-update.log"), "utf8").catch(() => "")
       expect({ code, stderr, acknowledged, swap: log.includes(scenario.windowsLog) ? scenario.windowsLog : log })
         .toEqual({ code: starts ? 0 : 1, stderr: "", acknowledged: true, swap: scenario.windowsLog })
-      if (interrupted) expect(log).toMatch(/update failed: [^\r\n]*sesh\.exe/)
+      if (interrupted) {
+        expect(stdout).toContain("Fixture wrote a partial sesh.exe")
+        expect(log).toMatch(/update failed: [^\r\n]*sesh\.exe/)
+      }
       expect(await readFile(path.join(target, "sesh.exe"), "utf8")).toBe(starts ? "new" : "old")
       expect(await readFile(path.join(target, "awsesh-sdk-linux-x64"), "utf8")).toBe(starts ? "new WSL helper" : "old WSL helper")
       if (!interrupted) expect(await readFile(path.join(target, "LICENSE"), "utf8")).toBe(starts ? "new license" : "old license")
