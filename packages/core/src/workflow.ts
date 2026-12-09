@@ -51,8 +51,15 @@ type NativeResult<T> = { result: T } | {
 
 let callbackSequence = 0
 
-function workflowBackend(awsesh: Awsesh, signal?: AbortSignal) {
-  const causes = new Map<number, unknown>()
+interface CallbackState {
+  causes: Map<number, unknown>
+  pending: number
+}
+
+function workflowBackend(awsesh: Awsesh, state: CallbackState, signal?: AbortSignal) {
+  state.pending++
+  let closed = false
+  const { causes } = state
   function apply<T>(operation: string, args: unknown[]): T {
     const call = loadNativeFunction("applyWorkflowUpdate", "workflow")
     return unwrap(parseNativeJson<NativeResult<T>>(call(operation, JSON.stringify(args)), "workflow"))
@@ -153,12 +160,16 @@ function workflowBackend(awsesh: Awsesh, signal?: AbortSignal) {
         return JSON.stringify({ result: (await invoke(operation, payload)) ?? null })
       } catch (error) {
         const id = ++callbackSequence
-        causes.set(id, error)
+        if (!closed) causes.set(id, error)
         const { name, message } = error instanceof Error ? error : { name: "Error", message: String(error) }
         return JSON.stringify({ error: { id, name, message } })
       }
     },
     unwrap,
+    close() {
+      closed = true
+      if (--state.pending === 0) causes.clear()
+    },
   }
 }
 
@@ -172,11 +183,17 @@ export function createWorkflow(awsesh: Awsesh) {
   }
   const run = native.run.bind(native)
   const roleRequest = native.roleRequest.bind(native)
+  const callbacks: CallbackState = { causes: new Map(), pending: 0 }
+
   async function call<T>(operation: string, args: object = {}): Promise<T> {
-    const backend = workflowBackend(awsesh)
-    return backend.unwrap(parseNativeJson<NativeResult<T>>(
-      await run(operation, JSON.stringify(args), backend.callback), "workflow",
-    ))
+    const backend = workflowBackend(awsesh, callbacks)
+    try {
+      return backend.unwrap(parseNativeJson<NativeResult<T>>(
+        await run(operation, JSON.stringify(args), backend.callback), "workflow",
+      ))
+    } finally {
+      backend.close()
+    }
   }
 
   async function snapshotOperation(operation: string, args: object = {}) {
@@ -192,8 +209,8 @@ export function createWorkflow(awsesh: Awsesh) {
     }
     const cancel = request.cancel.bind(request)
     signal?.addEventListener("abort", cancel, { once: true })
+    const backend = workflowBackend(awsesh, callbacks, signal)
     try {
-      const backend = workflowBackend(awsesh, signal)
       return backend.unwrap(parseNativeJson<NativeResult<string[]>>(
         await request.run(JSON.stringify(session), accountId, backend.callback), "roles",
       ))
@@ -201,6 +218,7 @@ export function createWorkflow(awsesh: Awsesh) {
       signal?.throwIfAborted()
       throw error
     } finally {
+      backend.close()
       signal?.removeEventListener("abort", cancel)
     }
   }

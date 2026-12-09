@@ -159,8 +159,14 @@ describe("Full Workflow", () => {
     });
     expect(await workflowSdk.accounts.get(session.name)).toBeUndefined();
     const cause = new TypeError("custom transport failure");
-    backend.sso.listAccounts = async () => { throw cause; };
-    expect(await workflow.refreshAccounts(session.name).catch((error: unknown) => error)).toBe(cause);
+    const response = Promise.withResolvers<never>();
+    const started = Promise.withResolvers<void>();
+    backend.sso.listAccounts = () => { started.resolve(); return response.promise; };
+    const pending = [workflow.refreshAccounts(session.name), workflow.refreshAccounts(session.name)]
+      .map((refresh) => refresh.catch((error: unknown) => error));
+    await started.promise;
+    response.reject(cause);
+    for (const result of await Promise.all(pending)) expect(result).toBe(cause);
   });
 
   test("interactive workflow owns account selection and credential lifecycle", async () => {

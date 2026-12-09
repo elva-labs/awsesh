@@ -159,15 +159,17 @@ fn envelope(result: anyhow::Result<Value>) -> String {
     match result {
         Ok(value) => json!({ "result": value }),
         Err(error) => {
-            let error = error
-                .downcast_ref::<Arc<anyhow::Error>>()
-                .map_or(&error, |shared| shared.as_ref());
-            let callback = error.downcast_ref::<BackendFailure>();
+            let callback = error.downcast_ref::<BackendFailure>().or_else(|| {
+                error
+                    .downcast_ref::<Arc<anyhow::Error>>()
+                    .and_then(|shared| shared.downcast_ref())
+            });
+            let message = error.to_string();
             json!({ "error": {
-                "message": error.to_string(),
+                "message": message,
                 "name": callback.map(|failure| &failure.name),
                 "callbackId": callback.map(|failure| failure.id),
-                "wrapped": error.chain().count() > 1,
+                "wrapped": callback.is_some_and(|failure| failure.message != message),
             }})
         }
     }
