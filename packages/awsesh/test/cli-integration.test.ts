@@ -134,7 +134,7 @@ describe("CLI", () => {
         isDefault: true,
       }]));
       const opener = process.platform === "darwin" ? "open" : "xdg-open";
-      await fs.writeFile(path.join(homeDir, opener), '#!/bin/sh\nprintf "%s\\n" "$1" > "$BROWSER_DESTINATION"\n', { mode: 0o700 });
+      await fs.writeFile(path.join(homeDir, opener), '#!/bin/sh\nprintf "%s\\n" "$1" > "$BROWSER_DESTINATION.tmp" && /bin/mv "$BROWSER_DESTINATION.tmp" "$BROWSER_DESTINATION"\n', { mode: 0o700 });
       const allowed = { PATH: homeDir, DISPLAY: ":99", AWSESH_NO_BROWSER: "" };
       const expected = path.join(homeDir, "opened");
       const opened = await runCli(["-b"], testEnv({ ...allowed, BROWSER_DESTINATION: expected }));
