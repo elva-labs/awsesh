@@ -2,11 +2,12 @@ mod activation;
 pub mod help;
 mod identity;
 mod platform;
+mod select;
 mod shell;
 
 pub use platform::{
-    aws_directory, choose, copy_to_clipboard, display_collation, key_value, local_date, open_browser,
-    paint, run_picker_eval,
+    aws_directory, choose, copy_to_clipboard, display_collation, failure, key_value, local_date,
+    open_browser, paint, run_picker_eval,
 };
 pub use shell::RoleEnvironment;
 

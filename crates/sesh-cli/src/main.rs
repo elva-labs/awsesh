@@ -161,7 +161,13 @@ async fn run(cli: Cli) -> Result<i32> {
         Some(Command::TuiEval { capture, session }) => {
             run_eval_picker(&context, session.as_deref(), &capture)?;
         }
-        Some(Command::Sessions { json }) => sessions::list(&context, json)?,
+        Some(Command::Sessions { json }) => {
+            if let Err(error) = sessions::list(&context, json) {
+                return Ok(sesh_command_service::failure(&snapshot::display(&format!(
+                    "{error:#}"
+                ))));
+            }
+        }
         Some(Command::Accounts {
             session,
             json,
@@ -245,11 +251,14 @@ async fn run_cli() -> Result<i32> {
             .iter()
             .take_while(|arg| *arg != "--")
             .any(|arg| arg == "--licenses")
-        && let Some(status) = sesh_command_service::run_with_terminal_width(&args, columns)
-            .await
-            .map_err(anyhow::Error::msg)?
     {
-        return Ok(status);
+        match sesh_command_service::run_with_terminal_width(&args, columns).await {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(error) => {
+                return Ok(sesh_command_service::failure(&snapshot::display(&error)));
+            }
+        }
     }
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         if error.kind() == ErrorKind::DisplayHelp {

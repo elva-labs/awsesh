@@ -65,7 +65,11 @@ impl Storage {
         Ok(paths)
     }
 
-    pub(super) fn collect_json_files(&self, directory: &Path, paths: &mut Vec<PathBuf>) -> Result<()> {
+    pub(super) fn collect_json_files(
+        &self,
+        directory: &Path,
+        paths: &mut Vec<PathBuf>,
+    ) -> Result<()> {
         self.check_directories(directory)?;
         let Some(entries) = optional(directory, fs::read_dir(directory))? else {
             return Ok(());

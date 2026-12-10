@@ -1,4 +1,4 @@
-use crate::{Context, RoleEnvironment, identity, platform};
+use crate::{Context, RoleEnvironment, identity, platform, select::select};
 use anyhow::Result;
 use chrono::SecondsFormat;
 use clap::Args;
@@ -184,10 +184,10 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
                     .cmp(&(Some(&right.name) != last.as_ref()))
                     .then_with(|| platform::display_collation().compare(&left.name, &right.name))
             });
-            let selected = platform::choose(
+            let selected = select(
                 "SSO session",
                 &sessions,
-                |session| format!("{} ({})", session.name, session.start_url),
+                |session| (&session.name, Some(&session.start_url)),
                 quiet,
             )?;
             let Some(session) = selected else {
@@ -215,11 +215,15 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
         account
     } else {
         let last = context.storage.last_account(&session.name)?;
-        accounts.sort_by_key(|account| Some(&account.account_id) != last.as_ref());
-        let selected = platform::choose(
+        accounts.sort_by(|left, right| {
+            (Some(&left.account_id) != last.as_ref())
+                .cmp(&(Some(&right.account_id) != last.as_ref()))
+                .then_with(|| platform::display_collation().compare(&left.name, &right.name))
+        });
+        let selected = select(
             "account",
             &accounts,
-            |account| format!("{} ({})", account.name, account.account_id),
+            |account| (&account.name, Some(&account.account_id)),
             quiet,
         )?;
         let Some(account) = selected else {
@@ -272,7 +276,7 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
                     .cmp(&(Some(right) != preferred.as_ref()))
                     .then_with(|| platform::display_collation().compare(left, right))
             });
-            let Some(role) = platform::choose("role", &roles, String::clone, quiet)? else {
+            let Some(role) = select("role", &roles, |role| (role, None), quiet)? else {
                 return Ok(0);
             };
             role.clone()
