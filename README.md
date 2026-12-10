@@ -340,9 +340,9 @@ awsesh_pick() {
 
 ```fish
 function awsesh_pick
-    set -l exports (env SHELL=(status fish-path) awsesh --eval)
+    set -l exports "$(env SHELL=(status fish-path) awsesh --eval)"
     or return $status
-    eval (string join \n -- $exports)
+    eval "$exports"
 end
 ```
 

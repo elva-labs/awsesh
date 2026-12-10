@@ -13,15 +13,16 @@ mod pointer;
 mod preferences;
 mod sessions;
 
-use crate::{shell::Script, snapshot::display};
+use crate::snapshot::display;
 use anyhow::{Result, bail};
-use chrono::{DateTime, SecondsFormat, Utc};
-use keybindings::{Keybindings, Settings, TimeFormat};
+use chrono::{DateTime, Utc};
+use keybindings::{Control, Keybindings, Settings, TimeFormat};
 use opentui::{
     app::TaskHandle,
-    input::{KeyEvent, KeyEventKind},
+    input::KeyEventKind,
     prelude::*,
 };
+use sesh_command_service::RoleEnvironment;
 use sesh_core::snapshot::Account;
 use sesh_workflow::{ShellRoleActivation, Snapshot, Workflow};
 use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
@@ -29,44 +30,23 @@ use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
 pub struct Selection(ShellRoleActivation);
 
 impl Selection {
-    pub fn shell_environment(&self) -> Result<String> {
+    pub fn write_shell_environment(&self, output: impl std::io::Write) -> std::io::Result<()> {
         let activation = &self.0;
-        let credentials = &activation.credentials;
-        let mut script = Script::new();
-        script.unset("AWS_SECURITY_TOKEN");
-        script.unset("AWS_DEFAULT_PROFILE");
-        script.export("AWS_PROFILE", &activation.profile_name);
-        script.export("AWSESH_ACCOUNT_ID", &activation.account_id);
-        script.export("AWSESH_ACCOUNT_NAME", &activation.account_name);
-        script.export("AWSESH_ROLE_NAME", &activation.role_name);
-        script.export("AWSESH_SESSION_NAME", &activation.session_name);
-        script.export("AWS_REGION", &activation.region);
-        script.export("AWS_DEFAULT_REGION", &activation.region);
-        script.export("AWS_ACCESS_KEY_ID", &credentials.access_key_id);
-        script.export("AWS_SECRET_ACCESS_KEY", &credentials.secret_access_key);
-        script.export("AWS_SESSION_TOKEN", &credentials.session_token);
-        script.export(
-            "AWS_SESSION_EXPIRATION",
-            &credentials
-                .expiration
-                .to_rfc3339_opts(SecondsFormat::Millis, true),
-        );
-        Ok(script.finish())
+        RoleEnvironment {
+            profile_name: &activation.profile_name,
+            account_id: &activation.account_id,
+            account_name: &activation.account_name,
+            role_name: &activation.role_name,
+            session_name: &activation.session_name,
+            region: &activation.region,
+            credentials: &activation.credentials,
+        }
+        .write(output)
     }
-}
-
-struct ActivationTarget {
-    session_name: String,
-    account_id: String,
-    account_name: String,
-    role_name: String,
-    profile_name: String,
-    region: String,
 }
 
 #[derive(Clone, Copy)]
 enum RoleIntent {
-    Activate,
     Prefer,
     Console,
 }

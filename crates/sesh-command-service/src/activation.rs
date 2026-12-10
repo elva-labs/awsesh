@@ -1,4 +1,4 @@
-use crate::{Context, identity, platform};
+use crate::{Context, RoleEnvironment, identity, platform};
 use anyhow::Result;
 use chrono::SecondsFormat;
 use clap::Args;
@@ -6,7 +6,7 @@ use serde::Serialize;
 use sesh_credentials::{RoleCredentials, SetCredentialOptions, SetCredentialResult};
 use sesh_sso::{Account, AwsClient};
 use sesh_storage::{Session, TokenCache};
-use std::io::{self, Write};
+use std::io;
 
 #[derive(Args, Default)]
 pub struct Options {
@@ -32,18 +32,25 @@ pub async fn direct(
     options: Options,
     eval: bool,
 ) -> Result<i32> {
+    let info = |message: &str| {
+        if eval {
+            eprintln!("{message}");
+        } else {
+            platform::info(message);
+        }
+    };
     let Some(session) = context.storage.session(&session_name)? else {
         let status = platform::failure(&format!(
             "SSO session '{}' not found.",
             platform::display(&session_name)
         ));
-        platform::info("Run 'awsesh auth --list' to see available sessions.");
+        info("Run 'awsesh auth --list' to see available sessions.");
         return Ok(status);
     };
     let Some(token) = context.storage.get_token(&session.start_url)? else {
         let name = platform::display(&session_name);
         let status = platform::failure(&format!("No valid token found for '{name}'."));
-        platform::info(&format!("Run 'awsesh auth {name}' to authenticate first."));
+        info(&format!("Run 'awsesh auth {name}' to authenticate first."));
         return Ok(status);
     };
     let client = AwsClient::new(&session.sso_region)?;
@@ -53,7 +60,7 @@ pub async fn direct(
             "Account '{}' not found.",
             platform::display(&account_name)
         ));
-        platform::info(&format!(
+        info(&format!(
             "Available accounts: {}",
             accounts
                 .iter()
@@ -78,7 +85,7 @@ pub async fn direct(
     };
     let Some(role) = role else {
         let status = platform::failure("No role specified and no previously selected role found.");
-        platform::info(&format!(
+        info(&format!(
             "Usage: awsesh {} {} <role-name>",
             platform::display(&session_name),
             platform::display(&account_name)
@@ -89,7 +96,7 @@ pub async fn direct(
         .list_account_roles(&token.token, &account.account_id)
         .await?;
     if !roles.contains(&role) {
-        let status = role_not_found(&account_name, &role, &roles, false);
+        let status = role_not_found(&account_name, &role, &roles, eval);
         return Ok(status);
     }
 
@@ -443,25 +450,16 @@ impl Activation<'_> {
         result: &SetCredentialResult,
         credentials: &RoleCredentials,
     ) -> Result<()> {
-        let expiration = result
-            .expiration
-            .to_rfc3339_opts(SecondsFormat::Millis, true);
-        let variables = [
-            ("AWS_PROFILE", result.profile_name.as_str()),
-            ("AWSESH_ACCOUNT_ID", &self.account.account_id),
-            ("AWSESH_ACCOUNT_NAME", &self.account.name),
-            ("AWSESH_ROLE_NAME", &self.role),
-            ("AWSESH_SESSION_NAME", &self.session.name),
-            ("AWS_REGION", &self.region),
-            ("AWS_ACCESS_KEY_ID", &credentials.access_key_id),
-            ("AWS_SECRET_ACCESS_KEY", &credentials.secret_access_key),
-            ("AWS_SESSION_TOKEN", &credentials.session_token),
-            ("AWS_SESSION_EXPIRATION", &expiration),
-        ];
-        let mut output = io::stdout().lock();
-        for (key, value) in variables {
-            writeln!(output, "export {key}='{}'", value.replace('\'', "'\"'\"'"))?;
+        RoleEnvironment {
+            profile_name: &result.profile_name,
+            account_id: &self.account.account_id,
+            account_name: &self.account.name,
+            role_name: &self.role,
+            session_name: &self.session.name,
+            region: &self.region,
+            credentials,
         }
+        .write(io::stdout().lock())?;
         Ok(())
     }
 }

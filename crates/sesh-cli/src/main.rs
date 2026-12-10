@@ -214,9 +214,9 @@ fn run_eval_picker(context: &Context, session: Option<&str>, capture: &Path) -> 
         metadata.is_file() && metadata.len() == 0,
         "invalid picker capture file"
     );
-    let mut output = fs::OpenOptions::new().write(true).open(capture)?;
+    let output = fs::OpenOptions::new().write(true).open(capture)?;
     if let Some(selection) = context.picker(session, true)? {
-        writeln!(output, "{}", selection.shell_environment()?)?;
+        selection.write_shell_environment(output)?;
     }
     Ok(())
 }
