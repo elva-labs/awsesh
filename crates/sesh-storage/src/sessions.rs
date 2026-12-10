@@ -55,18 +55,35 @@ impl Storage {
     }
 
     pub fn sessions(&self) -> Result<Vec<Session>> {
-        let mut sessions = BTreeMap::new();
-        for path in self.json_files(&self.sessions)? {
+        let mut sessions = self.read_sessions(self.json_files(&self.sessions)?)?;
+        sessions.sort_by(|left, right| left.name.cmp(&right.name));
+        Ok(sessions)
+    }
+
+    /// List sessions in depth-first directory order, as used by the legacy CLI.
+    pub fn sessions_in_directory_order(&self) -> Result<Vec<Session>> {
+        let mut paths = Vec::new();
+        self.collect_json_files(&self.sessions, &mut paths)?;
+        self.read_sessions(paths)
+    }
+
+    fn read_sessions(&self, paths: Vec<PathBuf>) -> Result<Vec<Session>> {
+        let mut positions = BTreeMap::new();
+        let mut sessions: Vec<Session> = Vec::new();
+        for path in paths {
             let Some(session) = self.read::<Session>(&path)? else {
                 continue;
             };
-            if path == indexed_file(&self.sessions, &session.name) {
-                sessions.insert(session.name.clone(), session);
+            if let Some(&position) = positions.get(&session.name) {
+                if path == indexed_file(&self.sessions, &session.name) {
+                    sessions[position] = session;
+                }
             } else {
-                sessions.entry(session.name.clone()).or_insert(session);
+                positions.insert(session.name.clone(), sessions.len());
+                sessions.push(session);
             }
         }
-        Ok(sessions.into_values().collect())
+        Ok(sessions)
     }
 
     pub fn session_exists(&self, name: &str) -> Result<bool> {

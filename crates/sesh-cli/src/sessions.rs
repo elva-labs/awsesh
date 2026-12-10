@@ -1,8 +1,8 @@
 use crate::{Context, shell::open_browser, snapshot::display, write_json};
 use anyhow::{Result, anyhow, bail};
-use chrono::SecondsFormat;
+use chrono::{DateTime, SecondsFormat, Utc};
 use serde::Serialize;
-use sesh_command_service::choose;
+use sesh_command_service::{choose, key_value, local_date, paint};
 use sesh_storage::{Account, Session};
 use sesh_workflow::Workflow;
 use std::io;
@@ -15,11 +15,20 @@ struct SessionStatus {
     sso_region: String,
     default_region: String,
     authenticated: bool,
-    token_expires: Option<String>,
+    #[serde(serialize_with = "serialize_expiration")]
+    token_expires: Option<DateTime<Utc>>,
+}
+
+fn serialize_expiration<S: serde::Serializer>(
+    date: &Option<DateTime<Utc>>,
+    serializer: S,
+) -> Result<S::Ok, S::Error> {
+    date.map(|date| date.to_rfc3339_opts(SecondsFormat::Millis, true))
+        .serialize(serializer)
 }
 
 pub fn list(context: &Context, json: bool) -> Result<()> {
-    let sessions = context.storage.sessions()?;
+    let sessions = context.storage.sessions_in_directory_order()?;
     if sessions.is_empty() && !json {
         println!("No SSO sessions configured.");
         println!("Run 'awsesh' to create a new session.");
@@ -35,29 +44,26 @@ pub fn list(context: &Context, json: bool) -> Result<()> {
                 sso_region: session.sso_region,
                 default_region: session.default_region,
                 authenticated: token.is_some(),
-                token_expires: token.map(|token| {
-                    token
-                        .expires_at
-                        .to_rfc3339_opts(SecondsFormat::Millis, true)
-                }),
+                token_expires: token.map(|token| token.expires_at),
             })
         })
         .collect::<Result<Vec<_>>>()?;
     if json {
         write_json(&mut io::stdout().lock(), &statuses)?;
     } else {
+        println!();
         for session in statuses {
-            let status = if session.authenticated {
-                "active"
+            let dot = if session.authenticated {
+                paint("32", "●")
             } else {
-                "inactive"
+                paint("90", "○")
             };
-            println!("{} ({status})", display(&session.name));
-            println!("  Start URL: {}", display(&session.start_url));
-            println!("  SSO Region: {}", display(&session.sso_region));
-            println!("  Default Region: {}", display(&session.default_region));
+            println!("{dot} {}", display(&session.name));
+            key_value("Start URL", &display(&session.start_url), 2);
+            key_value("SSO Region", &display(&session.sso_region), 2);
+            key_value("Default Region", &display(&session.default_region), 2);
             if let Some(expiration) = session.token_expires {
-                println!("  Token expires: {expiration}");
+                key_value("Token expires", &local_date(expiration), 2);
             }
             println!();
         }
