@@ -115,6 +115,16 @@ pub fn success(message: &str) {
     println!("{}", paint("32", message));
 }
 
+pub fn guided_message(color: &str, marker: &str, message: &str, quiet: bool) {
+    if quiet {
+        eprintln!("{message}");
+    } else if io::stdout().is_terminal() {
+        println!("{}\n{}  {message}", paint("90", "│"), paint(color, marker));
+    } else {
+        println!("{}", paint(color, message));
+    }
+}
+
 pub fn failure(message: &str) -> i32 {
     eprintln!("{}", paint("31", message));
     1

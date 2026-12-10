@@ -101,11 +101,8 @@ pub async fn direct(
     }
 
     if options.browser {
-        identity::open_console(&client.get_account_url(
-            &account.account_id,
-            &session.start_url,
-            &role,
-        ));
+        let url = client.get_account_url(&account.account_id, &session.start_url, &role);
+        identity::open_console(&url, eval);
         return Ok(0);
     }
     let region = options
@@ -290,10 +287,15 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
     if request.options.browser {
         let url = client.get_account_url(&account.account_id, &session.start_url, &role);
         if platform::open_browser(&url) {
-            platform::success("Opened AWS console in browser");
+            platform::guided_message("32", "◆", "Opened AWS console in browser", quiet);
         } else {
-            platform::info("Could not open a browser — open this URL manually:");
-            println!("  {}", platform::display(&url));
+            platform::guided_message(
+                "34",
+                "●",
+                "Could not open a browser — open this URL manually:",
+                quiet,
+            );
+            hint(&format!("  {}", platform::display(&url)), quiet);
         }
         return Ok(0);
     }

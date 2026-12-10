@@ -246,12 +246,29 @@ pub fn open_default(context: &Context) -> Result<i32> {
         &session.start_url,
         &credential.role_name,
     );
-    open_console(&url);
+    open_console(&url, false);
     Ok(0)
 }
 
-pub fn open_console(url: &str) {
-    platform::info("Opening AWS console in browser...");
-    platform::open_browser(url);
-    platform::success("Browser opened successfully!");
+pub fn open_console(url: &str, quiet: bool) {
+    if quiet {
+        eprintln!("Opening AWS console in browser...");
+    } else {
+        platform::info("Opening AWS console in browser...");
+    }
+    if platform::open_browser(url) {
+        if quiet {
+            eprintln!("Browser opened successfully!");
+        } else {
+            platform::success("Browser opened successfully!");
+        }
+    } else {
+        let output = format!("  {}", platform::display(url));
+        if quiet {
+            eprintln!("Could not open a browser — open this URL manually:\n{output}");
+        } else {
+            platform::info("Could not open a browser — open this URL manually:");
+            println!("{output}");
+        }
+    }
 }
