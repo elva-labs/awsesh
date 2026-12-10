@@ -13,7 +13,7 @@
     "dev": "bun run ./script/run-terminal.ts",
     "start": "bun run ./script/run-terminal.ts",
     "build": "bun run ./script/build.ts --native",
-    "typecheck": "tsc --noEmit"
+    "typecheck": "bun check -p tsconfig.json"
   },
   "dependencies": {
     "@awsesh/script": "workspace:*"
