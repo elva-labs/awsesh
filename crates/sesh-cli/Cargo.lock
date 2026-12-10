@@ -1335,7 +1335,7 @@ dependencies = [
 
 [[package]]
 name = "sesh-cli"
-version = "1.6.2"
+version = "1.7.0-beta.1"
 dependencies = [
  "anyhow",
  "chrono",
