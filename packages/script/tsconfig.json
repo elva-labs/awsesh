@@ -1,9 +1,14 @@
 {
-  "extends": "@tsconfig/bun/tsconfig.json",
   "compilerOptions": {
-    "strict": true,
     "noEmit": true,
-    "skipLibCheck": true
+    "strict": true,
+    "skipLibCheck": true,
+    "target": "ESNext",
+    "module": "ESNext",
+    "moduleResolution": "bundler",
+    "types": ["bun"],
+    "resolveJsonModule": true,
+    "allowImportingTsExtensions": true
   },
-  "include": ["src/**/*"]
+  "include": ["src/*.ts", "../scripts/*.ts", "../awsesh/script/*.ts", "../core/script/*.ts"]
 }
