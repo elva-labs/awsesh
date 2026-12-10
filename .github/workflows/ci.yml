@@ -11,31 +11,60 @@ on:
       - beta
 
 concurrency:
-  group: ${{ github.workflow }}-${{ github.ref }}
-  cancel-in-progress: true
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 permissions:
   contents: read
 
 jobs:
   release-version:
-    if: github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/v')
+    if: github.event_name == 'pull_request' && github.base_ref == 'main'
     runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read
     outputs:
-      verified: ${{ steps.version.outputs.verified }}
+      verified: ${{ steps.documentation.outputs.verified || steps.version.outputs.verified }}
     steps:
       - uses: actions/checkout@v6
         with:
+          filter: blob:none
           fetch-depth: 2
           persist-credentials: false
+      - name: Select documentation-only feedback
+        id: documentation
+        env:
+          BASE: ${{ github.event.pull_request.base.sha }}
+        run: |
+          # Everything outside these four stand-alone documents requires full CI.
+          # The SDK README is copied into the package and is intentionally excluded.
+          git diff --no-renames --name-only -z "$BASE" "$GITHUB_SHA" > "$RUNNER_TEMP/changed-paths"
+          while IFS= read -r -d '' file; do
+            case "$file" in
+              README.md|crates/README.md|packages/desktop/README.md|packages/themes/README.md) ;;
+              *) exit 0 ;;
+            esac
+          done < "$RUNNER_TEMP/changed-paths"
+
+          # Independently validate the selection against the actual merged tree.
+          # Only ordinary file content modifications qualify, never mode or type changes.
+          git diff-tree -r --no-renames --no-commit-id --raw -z "$BASE" "$GITHUB_SHA" > "$RUNNER_TEMP/tree-changes"
+          while IFS= read -r -d '' metadata && IFS= read -r -d '' file; do
+            case "$file" in
+              README.md|crates/README.md|packages/desktop/README.md|packages/themes/README.md) ;;
+              *) echo "::error::Documentation selection omitted $file"; exit 1 ;;
+            esac
+            [[ "$metadata" =~ ^:100644\ 100644\ [0-9a-f]+\ [0-9a-f]+\ M$ ]] || exit 0
+          done < "$RUNNER_TEMP/tree-changes"
+          echo "verified=true" >> "$GITHUB_OUTPUT"
       - uses: oven-sh/setup-bun@v2
+        if: startsWith(github.head_ref, 'release/v')
         with:
           bun-version: "1.4.4"
       - name: Verify version-only change and previously tested base
         id: version
+        if: startsWith(github.head_ref, 'release/v')
         env:
           BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
           RELEASE_BRANCH: ${{ github.head_ref }}
@@ -73,6 +102,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          filter: blob:none
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -94,7 +125,22 @@ jobs:
         run: bun run packages/core/script/build-native.ts x86_64-unknown-linux-gnu packages/core/src/prebuilds
 
       - name: Test
-        run: bun run test
+        run: |
+          bun run test --isolate --randomize --timings "$RUNNER_TEMP/workspace-times.json" --update-timings
+          git ls-files 'packages/core/*' 'packages/desktop/script/*' |
+            grep -E '(^|/)(__tests__/.*|[^/]*[._](test|spec))\.[cm]?[jt]sx?$' |
+            LC_ALL=C sort > "$RUNNER_TEMP/expected-tests"
+          jq -r '.files | keys[]' "$RUNNER_TEMP/workspace-times.json" |
+            LC_ALL=C sort > "$RUNNER_TEMP/executed-tests"
+          diff -u "$RUNNER_TEMP/expected-tests" "$RUNNER_TEMP/executed-tests"
+
+      - name: Save workspace test times
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-test-times
+          path: ${{ runner.temp }}/workspace-times.json
+          if-no-files-found: error
 
       - name: Build SDK
         run: bun run build:sdk
@@ -121,6 +167,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
+        with:
+          filter: blob:none
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -131,6 +179,12 @@ jobs:
           [[ "$(uname -m)" == "arm64" ]]
           rustup toolchain install 1.99.0 --profile minimal --component rustfmt
           rustup default 1.99.0
+
+      - name: Cache macOS Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/desktop
+          save-if: ${{ github.ref == 'refs/heads/main' }}
 
       - name: Install dependencies
         run: bun install --frozen-lockfile
@@ -213,6 +267,8 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v6
+        with:
+          filter: blob:none
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -266,6 +322,8 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v6
+        with:
+          filter: blob:none
 
       - name: Install Rust toolchain
         run: |

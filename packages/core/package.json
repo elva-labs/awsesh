@@ -11,7 +11,7 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit && tsc --project tsconfig.build.json --noEmit",
+    "typecheck": "bun check -p tsconfig.json && bun check -p tsconfig.build.json",
     "build": "bun run ./script/build.ts",
     "build:native": "bun run ./script/build-native.ts"
   },
