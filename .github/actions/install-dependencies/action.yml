@@ -1,0 +1,31 @@
+name: Install Bun dependencies
+description: Restore workspace dependencies and verify the frozen lockfile
+runs:
+  using: composite
+  steps:
+    - name: Identify Bun revision
+      id: bun
+      shell: bash
+      run: echo "revision=$(bun --revision)" >> "$GITHUB_OUTPUT"
+
+    - name: Restore installed dependencies
+      id: restore
+      uses: actions/cache/restore@v4
+      with:
+        path: |
+          node_modules
+          packages/*/node_modules
+        key: modules-v1-${{ runner.os }}-${{ runner.arch }}-${{ steps.bun.outputs.revision }}-${{ hashFiles('bun.lock', 'bunfig.toml', 'package.json', 'packages/*/package.json') }}
+
+    - name: Verify frozen installation
+      shell: bash
+      run: bun install --frozen-lockfile
+
+    - name: Seed installed dependencies
+      if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.restore.outputs.cache-hit != 'true'
+      uses: actions/cache/save@v4
+      with:
+        path: |
+          node_modules
+          packages/*/node_modules
+        key: ${{ steps.restore.outputs.cache-primary-key }}
