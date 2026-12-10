@@ -85,6 +85,53 @@ pub(super) fn open(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>) {
     open_view(state, cx, View::Menu);
 }
 
+pub(super) fn clear_profile(state: &Rc<RefCell<Picker>>, app: &App) {
+    let (workflow, session, account_id, role) = {
+        let mut picker = state.borrow_mut();
+        actions::remember_account_view(&mut picker);
+        let Some((account, session)) = picker
+            .account_highlight
+            .as_deref()
+            .and_then(|id| picker.account(id))
+            .zip(picker.snapshot.session.clone())
+        else {
+            return;
+        };
+        let Some(role) =
+            Picker::preferred_role(account).or_else(|| account.roles.first().map(String::as_str))
+        else {
+            return;
+        };
+        if !account.profiles.contains_key(role) {
+            return;
+        }
+        (
+            picker.workflow.clone(),
+            session,
+            account.account_id.clone(),
+            role.to_owned(),
+        )
+    };
+    actions::run(
+        state,
+        app,
+        Operation::Write,
+        "Clearing CLI profile…",
+        async move {
+            workflow.set_profile(&session, &account_id, &role, "")?;
+            workflow.untrack_role_credentials(&account_id, &role)?;
+            workflow.snapshot(Some(&session), false)
+        },
+        |state, _, snapshot| {
+            let mut picker = state.borrow_mut();
+            picker.replace_snapshot(snapshot);
+            picker.show_accounts();
+            picker.message("");
+            picker.success("CLI profile cleared");
+        },
+    );
+}
+
 pub(super) fn open_view(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, view: View) {
     let mut picker = state.borrow_mut();
     actions::remember_account_view(&mut picker);
@@ -482,7 +529,7 @@ fn show_roles(picker: &mut Picker, cx: &mut Cx<'_>, id: &str, action: RoleAction
         .filter(|account| !account.roles.is_empty())
     else {
         close(picker, cx);
-        picker.error("No roles found for this account");
+        picker.toast(super::Variant::Error, "No roles found for this account", 3);
         return;
     };
     if matches!(action, RoleAction::Profile) && account.roles.len() == 1 {
@@ -569,26 +616,24 @@ fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, view: View) {
                 .collect();
             if name.is_empty() {
                 close(&mut picker, cx);
-                picker.error("Invalid profile name");
+                picker.toast(super::Variant::Error, "Invalid profile name", 3);
                 return;
             }
             let account_id = account.account_id.clone();
-            let account_name = display(&account.name);
+            let account_name = account.name.clone();
             let Some(session) = picker.snapshot.session.clone() else {
                 return;
             };
             let workflow = picker.workflow.clone();
-            let message = format!(
-                "Credentials Set\nAccount: {account_name}\nRole: {}\nProfile: {name}",
-                display(&role)
-            );
+            let display_role = role.clone();
+            let profile = name.clone();
             close(&mut picker, cx);
             drop(picker);
             actions::run(
                 state,
                 cx.app(),
                 Operation::Write,
-                "Setting CLI profile…",
+                actions::Progress::ToastErrors("Setting CLI profile…"),
                 async move {
                     let saved = workflow.set_profile(&session, &account_id, &role, &name)?;
                     let activation = workflow
@@ -601,14 +646,16 @@ fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, view: View) {
                     let mut picker = state.borrow_mut();
                     picker.replace_snapshot(snapshot);
                     picker.show_accounts();
+                    picker.message("");
                     match activation {
                         Ok(activation) => {
-                            if picker.eval {
-                                picker.selection = Some(Selection(activation));
-                            }
-                            picker.success(&message);
+                            picker.selection = Some(Selection(activation));
+                            picker.credentials_set(&account_name, &display_role, Some(&profile));
                         }
-                        Err(error) => picker.error(&format!("{error:#}")),
+                        Err(error) => {
+                            picker.error(&format!("Failed to get credentials: {error:#}"));
+                            picker.toast_error(&error);
+                        }
                     }
                 },
             );
@@ -675,9 +722,9 @@ fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, view: View) {
         View::ConfirmGroupRemoval(group) => (Change::Remove(group), View::Groups, String::new()),
     };
     let message = match &change {
-        Change::Region(region) => format!("Region set to {region}"),
-        Change::Role(role) => format!("Default role set to {}", display(role)),
-        _ => "Preferences saved.".to_owned(),
+        Change::Region(region) => Some(format!("Region set to {region}")),
+        Change::Role(role) => Some(format!("Default role set to {}", display(role))),
+        _ => None,
     };
     let Some(session) = picker.snapshot.session.clone() else {
         picker.error("No SSO session selected.");
@@ -693,7 +740,11 @@ fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, view: View) {
         state,
         cx.app(),
         Operation::Write,
-        "Saving preferences…",
+        if message.is_none() {
+            actions::Progress::ToastErrors("Saving preferences…")
+        } else {
+            actions::Progress::Status("Saving preferences…")
+        },
         async move { change.save(&workflow, &session, account_id.as_deref()) },
         move |state, cx, snapshot| {
             let mut picker = state.borrow_mut();
@@ -703,7 +754,12 @@ fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, view: View) {
             } else {
                 show(&mut picker, cx, destination, "", Some(&highlight));
             }
-            picker.message(&message);
+            if let Some(message) = message {
+                picker.message("");
+                picker.success(&message);
+            } else {
+                picker.message("Preferences saved.");
+            }
         },
     );
 }

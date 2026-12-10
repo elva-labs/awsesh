@@ -1,6 +1,6 @@
 use super::keybindings::Control;
 use super::{
-    Operation, Picker, Screen, actions,
+    Operation, Picker, Screen, Selection, actions,
     chrome::{self, Page, Row, Tone},
     dialog::Row as DialogRow,
     matches_query,
@@ -132,21 +132,21 @@ impl Change {
         }
     }
 
-    async fn apply(self, workflow: &Workflow) -> Result<String> {
-        match self {
+    async fn apply(self, workflow: &Workflow) -> Result<(String, Option<Selection>)> {
+        let message = match self {
             Self::Renew(credential) => {
-                workflow
-                    .renew_credential(
+                let activation = workflow
+                    .renew_credential_for_shell(
                         &credential.session_name,
                         &credential.account_id,
                         &credential.role_name,
                         &credential.profile_name,
                     )
                     .await?;
-                Ok(format!(
-                    "Refreshed credential \"{}\".",
-                    credential.profile_name
-                ))
+                return Ok((
+                    format!("Refreshed credential \"{}\"", credential.profile_name),
+                    Some(Selection(activation)),
+                ));
             }
             Self::Remove(credential) => {
                 workflow.clear_credential(
@@ -155,10 +155,7 @@ impl Change {
                     &credential.profile_name,
                     None,
                 )?;
-                Ok(format!(
-                    "Removed credential \"{}\".",
-                    credential.profile_name
-                ))
+                format!("Removed credential \"{}\"", credential.profile_name)
             }
             Self::ClearAll | Self::CleanupAll => {
                 let sessions = workflow.snapshot(None, false)?.sessions;
@@ -178,23 +175,22 @@ impl Change {
                     "All credentials removed; {}",
                     failures.join("; ")
                 );
-                Ok("All credentials removed.".into())
+                "All credentials removed".into()
             }
             Self::CleanupSession(session) => {
                 workflow.sign_out(&session)?;
-                Ok(format!("Credentials for \"{session}\" removed"))
+                format!("Credentials for \"{session}\" removed")
             }
             Self::KillSession(session) => {
                 workflow.sign_out(&session)?;
-                Ok(format!("Killed credentials for \"{session}\""))
+                format!("Killed credentials for \"{session}\"")
             }
             Self::SignOut(session) => {
                 workflow.sign_out(&session)?;
-                Ok(format!(
-                    "Signed out of \"{session}\" and removed its CLI credentials."
-                ))
+                format!("Signed out of \"{session}\" and removed its CLI credentials.")
             }
-        }
+        };
+        Ok((message, None))
     }
 }
 
@@ -668,11 +664,23 @@ fn cancel_confirmation(picker: &mut Picker, app: &App) {
 
 fn run_change(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, change: Change) {
     let preferred = change.credential_id();
+    let renew = matches!(change, Change::Renew(_));
+    let legacy_success = !matches!(change, Change::SignOut(_));
     let progress = change.progress();
     let label = change.label();
     let (workflow, session) = {
         let mut picker = state.borrow_mut();
         change.restore_picker(&mut picker, cx.app(), preferred.as_deref());
+        if let Change::Renew(credential) = &change
+            && !picker
+                .snapshot
+                .sessions
+                .iter()
+                .any(|session| session.name == credential.session_name)
+        {
+            picker.toast(super::Variant::Error, "Session not found", 3);
+            return;
+        }
         (picker.workflow.clone(), picker.snapshot.session.clone())
     };
     let completed = change.clone();
@@ -696,12 +704,30 @@ fn run_change(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, change: Change) {
                 Err(error) => Some(format!("Could not refresh credentials: {error:#}")),
             };
             completed.restore_picker(&mut picker, cx.app(), preferred.as_deref());
-            match (outcome, refresh_error) {
-                (Ok(message), None) => picker.success(&message),
-                (Ok(message), Some(error)) => picker.warning(&format!("{message} {error}")),
-                (Err(error), None) => picker.error(&format!("{label} failed: {error:#}")),
-                (Err(error), Some(refresh)) => {
-                    picker.error(&format!("{label} failed: {error:#}. {refresh}"))
+            match outcome {
+                Ok((message, selection)) => {
+                    if let Some(selection) = selection {
+                        picker.selection = Some(selection);
+                    }
+                    if legacy_success {
+                        picker.success(&message);
+                    } else {
+                        picker.message(&message);
+                    }
+                    if let Some(error) = refresh_error {
+                        picker.warning(&error);
+                    }
+                }
+                Err(error) if renew => {
+                    picker.toast_error(&error);
+                    picker.error(&format!("Failed to get credentials: {error:#}"));
+                }
+                Err(error) => {
+                    let mut message = format!("{label} failed: {error:#}");
+                    if let Some(refresh) = refresh_error {
+                        message.push_str(&format!(". {refresh}"));
+                    }
+                    picker.error(&message);
                 }
             }
         },

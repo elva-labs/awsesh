@@ -1,5 +1,6 @@
 use super::{
-    Operation, Picker, RoleIntent, Screen, Selection, account_view, authentication, sessions,
+    Operation, Picker, RoleIntent, Screen, Selection, Variant, account_view, authentication,
+    sessions,
 };
 use crate::{shell::open_browser, snapshot::display};
 use anyhow::Result;
@@ -7,21 +8,45 @@ use opentui::prelude::*;
 use sesh_workflow::{Snapshot, Workflow};
 use std::{cell::RefCell, future::Future, rc::Rc};
 
-pub(super) fn run<T: Send + 'static>(
+pub(super) enum Progress<'a> {
+    Status(&'a str),
+    ToastErrors(&'a str),
+}
+
+impl<'a> From<&'a str> for Progress<'a> {
+    fn from(message: &'a str) -> Self {
+        Self::Status(message)
+    }
+}
+
+pub(super) fn run<'a, T: Send + 'static>(
     state: &Rc<RefCell<Picker>>,
     app: &App,
     category: Operation,
-    message: &str,
+    progress: impl Into<Progress<'a>>,
     operation: impl Future<Output = Result<T>> + Send + 'static,
     finish: impl FnOnce(&Rc<RefCell<Picker>>, &mut Cx<'_>, T) + 'static,
 ) {
+    let progress = progress.into();
+    let (message, toast_errors) = match progress {
+        Progress::Status(message) => (message, false),
+        Progress::ToastErrors(message) => (message, true),
+    };
     let completion_state = Rc::clone(state);
     let task = app.spawn(operation, move |cx, result| {
         let state = completion_state;
         state.borrow_mut().pending = None;
         match result {
             Ok(value) => finish(&state, cx, value),
-            Err(error) => state.borrow().error(&format!("{error:#}")),
+            Err(error) => {
+                let picker = state.borrow();
+                if toast_errors {
+                    picker.message("");
+                    picker.toast_error(&error);
+                } else {
+                    picker.error(&format!("{error:#}"));
+                }
+            }
         }
     });
     let mut picker = state.borrow_mut();
@@ -68,7 +93,7 @@ pub(super) fn select_session(state: &Rc<RefCell<Picker>>, app: &App, name: Strin
         state,
         app,
         Operation::Write,
-        "Loading accounts…",
+        Progress::ToastErrors("Loading accounts…"),
         async move { workflow.select_cached_session(&name) },
         |state, cx, snapshot| {
             let load_accounts = !snapshot.accounts_cached
@@ -82,7 +107,7 @@ pub(super) fn select_session(state: &Rc<RefCell<Picker>>, app: &App, name: Strin
                 update_accounts(&mut picker, snapshot, "");
             }
             if load_accounts {
-                refresh(state, cx.app());
+                refresh_accounts(state, cx.app(), false);
             }
         },
     );
@@ -103,22 +128,34 @@ fn select_session_interactive(state: &Rc<RefCell<Picker>>, app: &App, name: Stri
 }
 
 pub(super) fn refresh(state: &Rc<RefCell<Picker>>, app: &App) {
+    refresh_accounts(state, app, true);
+}
+
+fn refresh_accounts(state: &Rc<RefCell<Picker>>, app: &App, requested: bool) {
     let Some((workflow, name)) = session(state) else {
         return;
+    };
+    let progress = if requested {
+        Progress::ToastErrors("Refreshing accounts…")
+    } else {
+        Progress::Status("Refreshing accounts…")
     };
     run(
         state,
         app,
         Operation::RefreshAccounts,
-        "Refreshing accounts…",
+        progress,
         async move {
             workflow.refresh_accounts(&name).await?;
             workflow.snapshot(Some(&name), false)
         },
-        |state, _, snapshot| {
+        move |state, _, snapshot| {
             let mut picker = state.borrow_mut();
             remember_account_view(&mut picker);
-            update_accounts(&mut picker, snapshot, "Accounts refreshed.");
+            update_accounts(&mut picker, snapshot, "");
+            if requested {
+                picker.success("Accounts refreshed");
+            }
         },
     );
 }
@@ -158,7 +195,7 @@ pub(super) fn collapse_group(
             state,
             app,
             Operation::Write,
-            "Updating favorites…",
+            Progress::ToastErrors("Updating favorites…"),
             async move { workflow.layout().collapse_favorites(&name, collapsed) },
             |state, _, layout| {
                 let mut picker = state.borrow_mut();
@@ -173,7 +210,7 @@ pub(super) fn collapse_group(
         state,
         app,
         Operation::Write,
-        "Updating account group…",
+        Progress::ToastErrors("Updating account group…"),
         async move { workflow.collapse_account_group(&name, &group, collapsed) },
         |state, _, snapshot| update_accounts(&mut state.borrow_mut(), snapshot, ""),
     );
@@ -197,7 +234,7 @@ fn authenticate(state: &Rc<RefCell<Picker>>, app: &App, name: String, switch_ses
             }
             update_accounts(&mut picker, snapshot, "Signed in.");
         }
-        refresh(state, cx.app());
+        refresh_accounts(state, cx.app(), false);
     });
 }
 
@@ -229,7 +266,7 @@ pub(super) fn toggle_favorite(state: &Rc<RefCell<Picker>>, app: &App) {
         state,
         app,
         Operation::Write,
-        "Updating favorites…",
+        Progress::ToastErrors("Updating favorites…"),
         async move { workflow.pin_account(&name, &account_id, pinned) },
         move |state, _, snapshot| {
             let mut picker = state.borrow_mut();
@@ -288,7 +325,12 @@ fn show_roles(state: &Rc<RefCell<Picker>>, app: &App, account_id: String, intent
     };
     if account.roles.is_empty() {
         picker.show_accounts();
-        picker.error("No roles found for this account");
+        let message = match intent {
+            RoleIntent::Prefer => "No roles found for this account",
+            RoleIntent::Console => "No role available for this account",
+        };
+        picker.message("");
+        picker.toast(Variant::Error, message, 3);
         return;
     }
     let preferred = Picker::preferred_role(account).map(str::to_owned);
@@ -329,7 +371,9 @@ pub(super) fn select_role(
                 "Saving preferred role…",
                 async move { workflow.prefer_role(&name, &account_id, &role) },
                 move |state, _, snapshot| {
-                    update_accounts(&mut state.borrow_mut(), snapshot, &message)
+                    let mut picker = state.borrow_mut();
+                    update_accounts(&mut picker, snapshot, "");
+                    picker.success(&message);
                 },
             );
         }
@@ -339,7 +383,7 @@ pub(super) fn select_role(
                 state,
                 app,
                 Operation::Browse,
-                "Opening AWS Console…",
+                Progress::ToastErrors("Opening AWS Console…"),
                 async move {
                     let url = workflow.console_url(&name, Some(&account_id), Some(&role))?;
                     tokio::task::spawn_blocking(move || open_browser(&url)).await?
@@ -347,7 +391,8 @@ pub(super) fn select_role(
                 |state, _cx, ()| {
                     let mut picker = state.borrow_mut();
                     picker.show_accounts();
-                    picker.message("Opened AWS Console in browser.");
+                    picker.message("");
+                    picker.success("Opening AWS Console in browser...");
                 },
             );
         }
@@ -358,7 +403,7 @@ fn activate(state: &Rc<RefCell<Picker>>, app: &App, account_id: String) {
     let Some((workflow, session_name)) = session(state) else {
         return;
     };
-    let (account_name, role_name, eval) = {
+    let role_name = {
         let mut picker = state.borrow_mut();
         remember_account_view(&mut picker);
         let Some(account) = picker.account(&account_id) else {
@@ -371,46 +416,38 @@ fn activate(state: &Rc<RefCell<Picker>>, app: &App, account_id: String) {
             choose_default_role(state, app, workflow, session_name, account_id);
             return;
         };
-        (account.name.clone(), role.to_owned(), picker.eval)
+        role.to_owned()
     };
-    if eval {
-        run(
-            state,
-            app,
-            Operation::Write,
-            "Activating credentials…",
-            async move {
-                workflow
-                    .assume_role_for_shell(&session_name, &account_id, &role_name)
-                    .await
-            },
-            |state, cx, activation| {
-                state.borrow_mut().selection = Some(Selection(activation));
-                cx.quit();
-            },
-        );
-        return;
-    }
-
-    let message = format!(
-        "Credentials Set\nAccount: {}\nRole: {}",
-        display(&account_name),
-        display(&role_name)
-    );
     run(
         state,
         app,
         Operation::Write,
         "Activating credentials…",
         async move {
-            workflow
-                .assume_role(&session_name, &account_id, &role_name)
-                .await
+            let activation = workflow
+                .assume_role_for_shell(&session_name, &account_id, &role_name)
+                .await;
+            let snapshot = workflow.snapshot(Some(&session_name), false);
+            Ok((activation, snapshot))
         },
-        move |state, _, snapshot| {
+        |state, _, (activation, snapshot)| {
             let mut picker = state.borrow_mut();
-            update_accounts(&mut picker, snapshot, "");
-            picker.success(&message);
+            match activation {
+                Ok(activation) => {
+                    match snapshot {
+                        Ok(snapshot) => update_accounts(&mut picker, snapshot, ""),
+                        Err(error) => {
+                            picker.error(&format!("Could not refresh credentials: {error:#}"))
+                        }
+                    }
+                    picker.credentials_set(&activation.account_name, &activation.role_name, None);
+                    picker.selection = Some(Selection(activation));
+                }
+                Err(error) => {
+                    picker.error(&format!("Failed to get credentials: {error:#}"));
+                    picker.toast_error(&error);
+                }
+            }
         },
     );
 }
@@ -442,6 +479,7 @@ pub(super) fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>) {
     };
     match &picker.screen {
         Screen::SessionForm(_)
+        | Screen::Startup(_)
         | Screen::Help(_)
         | Screen::Roles { .. }
         | Screen::AccessSets(_)

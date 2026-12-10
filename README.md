@@ -324,7 +324,8 @@ a saved definition. `awsesh access-sets` and `awsesh profiles` are aliases.
 
 To select a role in the picker and apply its exports to your current shell, add
 one of these helpers to your shell config. Use `awsesh` directly for commands
-that print listings or help.
+that print listings or help. Quit the picker after choosing a role to apply the
+most recent successful selection.
 
 **Bash/Zsh:**
 

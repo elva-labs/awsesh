@@ -1,5 +1,5 @@
 use super::keybindings::Control;
-use super::{Operation, Picker, dialog::Dialog};
+use super::{Operation, Picker, Screen, Variant, dialog::Dialog};
 use crate::snapshot::display;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
@@ -164,7 +164,11 @@ impl View {
                 let mut picker = state.borrow_mut();
                 picker.cancel_pending();
                 close(&mut picker, cx.app());
-                picker.error("Authentication timed out");
+                if matches!(picker.screen, Screen::Sessions) {
+                    picker.toast(Variant::Error, "Authentication timed out", 5);
+                } else {
+                    picker.error("Authentication timed out");
+                }
             } else {
                 countdown.set_text(remaining(expires_at));
             }
@@ -288,7 +292,11 @@ fn fail(picker: &mut Picker, app: &App, name: &str, error: anyhow::Error) {
     picker.pending = None;
     picker.workflow.cancel_login(name);
     close(picker, app);
-    picker.error(&format!("{error:#}"));
+    if matches!(picker.screen, Screen::Sessions) {
+        picker.toast_error(&error);
+    } else {
+        picker.error(&format!("{error:#}"));
+    }
 }
 
 fn close(picker: &mut Picker, app: &App) {

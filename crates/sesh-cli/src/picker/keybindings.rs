@@ -1,6 +1,6 @@
 use opentui::{
     input::{KeyCode, KeyEvent, KeyEventKind, Modifiers, Shortcut},
-    prelude::{App, AppOptions, Color, Theme},
+    prelude::{App, AppOptions},
 };
 use serde_json::Value;
 use std::{
@@ -164,7 +164,7 @@ impl Settings {
         }
     }
 
-    pub(super) fn appearance(&self, app: &App) -> (Theme, Color) {
+    pub(super) fn appearance(&self, app: &App) -> super::palette::Appearance {
         super::palette::terminal_colors(
             &self.config,
             &self.config_dir,

@@ -792,7 +792,9 @@ fn load(
             };
             let query = picker.input.value();
             show_with_query(&mut picker, cx, view, preferred.as_deref(), &query);
-            picker.message(message);
+            if !message.is_empty() {
+                picker.success(message);
+            }
         },
     );
 }
@@ -803,7 +805,7 @@ fn choose_session(state: &Rc<RefCell<Picker>>, app: &App, edit: Edit) {
         state,
         app,
         Operation::Browse,
-        "Loading SSO sessions…",
+        actions::Progress::ToastErrors("Loading SSO sessions…"),
         async move {
             if let Edit::Create(name) = &edit {
                 anyhow::ensure!(
@@ -836,7 +838,7 @@ fn load_accounts(state: &Rc<RefCell<Picker>>, app: &App, edit: Edit, name: Strin
         state,
         app,
         Operation::Browse,
-        "Loading AWS accounts…",
+        actions::Progress::ToastErrors("Loading AWS accounts…"),
         async move {
             let mut snapshot = workflow.snapshot(Some(&name), false)?;
             let authenticated = snapshot
@@ -873,7 +875,7 @@ fn sign_in(state: &Rc<RefCell<Picker>>, app: &App, edit: Edit, name: String) {
         state,
         app,
         Operation::SignIn(name.clone()),
-        "Starting SSO sign-in…",
+        actions::Progress::ToastErrors("Starting SSO sign-in…"),
         async move { login.start_login(&login_name).await },
         move |state, cx, prompt| {
             let message = format!(
@@ -886,7 +888,7 @@ fn sign_in(state: &Rc<RefCell<Picker>>, app: &App, edit: Edit, name: String) {
                 state,
                 cx.app(),
                 Operation::SignIn(name.clone()),
-                &message,
+                actions::Progress::ToastErrors(&message),
                 async move {
                     tokio::task::spawn_blocking(move || {
                         let _ = open_browser(&prompt.url);
@@ -935,7 +937,7 @@ fn load_roles(
         state,
         cx.app(),
         Operation::Browse,
-        "Loading IAM roles…",
+        actions::Progress::ToastErrors("Loading IAM roles…"),
         async move {
             let snapshot = workflow
                 .load_roles(&session, &account.account_id, refresh)
@@ -965,8 +967,10 @@ fn confirm_member_removal(
     member: AccessProfile,
 ) {
     if set.profiles.len() == 1 {
-        picker.message(
-            "An access set needs at least one profile. Delete the set to remove its only profile.",
+        picker.toast(
+            super::Variant::Error,
+            "An access set needs at least one profile.",
+            5,
         );
     } else {
         show(picker, cx, View::ConfirmRemoval(set, Some(member)), None);
@@ -983,10 +987,11 @@ fn save_member(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, edit: Edit, binding
             None,
             vec![binding],
             alias,
-            "Access set created.",
+            "Access set created".to_owned(),
         ),
         Edit::Add(set) => {
             let mut profiles = set.profiles.iter().map(profile_binding).collect::<Vec<_>>();
+            let message = format!("Added {}", binding.alias);
             profiles.push(binding);
             persist(
                 state,
@@ -995,7 +1000,7 @@ fn save_member(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, edit: Edit, binding
                 Some(set),
                 profiles,
                 alias,
-                "Profile added.",
+                message,
             );
         }
         Edit::Replace(set, member) => {
@@ -1026,7 +1031,7 @@ fn save_member(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, edit: Edit, binding
                 Some(set),
                 profiles,
                 alias,
-                "Profile updated.",
+                "Profile updated".to_owned(),
             );
         }
     }
@@ -1039,14 +1044,14 @@ fn persist(
     original: Option<AccessSet>,
     profiles: Vec<ProfileBinding>,
     preferred: Option<String>,
-    message: &'static str,
+    message: String,
 ) {
     let workflow = state.borrow().workflow.clone();
     actions::run(
         state,
         app,
         Operation::Write,
-        "Saving access set…",
+        actions::Progress::ToastErrors("Saving access set…"),
         async move {
             let original = original.map(|set| {
                 let profiles = set.profiles.iter().map(profile_binding).collect::<Vec<_>>();
@@ -1060,7 +1065,7 @@ fn persist(
         move |state, cx, set| {
             let mut picker = state.borrow_mut();
             show(&mut picker, cx, View::Detail(set), preferred.as_deref());
-            picker.message(message);
+            picker.success(&message);
         },
     );
 }
@@ -1080,7 +1085,7 @@ fn remove(state: &Rc<RefCell<Picker>>, app: &App, set: AccessSet, member: Option
             Some(set),
             profiles,
             None,
-            "Profile removed.",
+            "Profile removed".to_owned(),
         );
         return;
     }
@@ -1089,14 +1094,14 @@ fn remove(state: &Rc<RefCell<Picker>>, app: &App, set: AccessSet, member: Option
         state,
         app,
         Operation::Write,
-        "Deleting access set…",
+        actions::Progress::ToastErrors("Deleting access set…"),
         async move {
             let original = set.profiles.iter().map(profile_binding).collect::<Vec<_>>();
             workflow.remove_access_set(&set.name, &original).await
         },
         |state, cx, ()| {
             show(&mut state.borrow_mut(), cx, View::List(Vec::new()), None);
-            load(state, cx.app(), None, None, "Access set deleted.");
+            load(state, cx.app(), None, None, "Access set deleted");
         },
     );
 }
@@ -1109,15 +1114,19 @@ fn assume(state: &Rc<RefCell<Picker>>, app: &App, set: AccessSet) {
             .warning("Add a profile before assuming this access set.");
         return;
     }
-    let message = format!("Assumed access set {}.", display(&set.name));
+    let message = format!("Assumed access set \"{}\"", display(&set.name));
     let progress = format!("Assuming {}…", display(&set.name));
     actions::run(
         state,
         app,
         Operation::Write,
-        &progress,
+        progress.as_str(),
         async move { workflow.assume_access_set(&set.name).await },
-        move |state, _, _| state.borrow().message(&message),
+        move |state, _, _| {
+            let picker = state.borrow();
+            picker.message("");
+            picker.success(&message);
+        },
     );
 }
 

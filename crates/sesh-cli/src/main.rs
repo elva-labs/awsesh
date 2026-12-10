@@ -125,12 +125,12 @@ impl Context {
         })
     }
 
-    fn picker(&self, session: Option<&str>, eval: bool) -> Result<Option<picker::Selection>> {
+    fn picker(&self, session: Option<&str>) -> Result<Option<picker::Selection>> {
         ensure!(
             io::stdin().is_terminal() && io::stdout().is_terminal(),
             "the account picker needs an interactive terminal; use 'sesh accounts --json' for scripts"
         );
-        picker::pick(self.workflow(), session, eval)
+        picker::pick(self.workflow(), session)
     }
 }
 
@@ -210,7 +210,9 @@ fn run_picker(context: &Context, session: Option<&str>, eval: bool) -> Result<i3
     if eval {
         return sesh_command_service::run_picker_eval(session);
     }
-    context.picker(session, false)?;
+    if let Some(selection) = context.picker(session)? {
+        selection.print_summary();
+    }
     Ok(0)
 }
 
@@ -221,7 +223,7 @@ fn run_eval_picker(context: &Context, session: Option<&str>, capture: &Path) -> 
         "invalid picker capture file"
     );
     let output = fs::OpenOptions::new().write(true).open(capture)?;
-    if let Some(selection) = context.picker(session, true)? {
+    if let Some(selection) = context.picker(session)? {
         selection.write_shell_environment(output)?;
     }
     Ok(())

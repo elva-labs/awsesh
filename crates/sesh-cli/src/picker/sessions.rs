@@ -239,7 +239,7 @@ fn save(state: &Rc<RefCell<Picker>>, app: &App, session: Session, original_name:
         state,
         app,
         Operation::Write,
-        "Saving SSO session…",
+        actions::Progress::ToastErrors("Saving SSO session…"),
         async move { workflow.save_session(&session, creating, original_name.as_deref()) },
         move |state, cx, snapshot| {
             cx.app().blur();
@@ -249,10 +249,10 @@ fn save(state: &Rc<RefCell<Picker>>, app: &App, session: Session, original_name:
                 picker.replace_snapshot(snapshot);
                 picker.show_sessions();
                 picker.render(Some(&name));
-                picker.message(if creating {
-                    "SSO session created."
+                picker.success(if creating {
+                    "SSO Session created"
                 } else {
-                    "SSO session updated."
+                    "SSO Session updated"
                 });
             }
             if creating {
@@ -315,19 +315,19 @@ pub(super) fn delete_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Cont
 
 pub(super) fn delete(state: &Rc<RefCell<Picker>>, app: &App, name: String) {
     let workflow = state.borrow().workflow.clone();
-    let message = format!("Deleted SSO session {}.", display(&name));
+    let message = format!("SSO Session \"{}\" deleted", display(&name));
     actions::run(
         state,
         app,
         Operation::Write,
-        "Deleting SSO session…",
+        actions::Progress::ToastErrors("Deleting SSO session…"),
         async move { workflow.remove_session(&name) },
         move |state, _cx, snapshot| {
             let mut picker = state.borrow_mut();
             picker.dialog.close();
             picker.replace_snapshot(snapshot);
             picker.show_sessions();
-            picker.message(&message);
+            picker.success(&message);
         },
     );
 }

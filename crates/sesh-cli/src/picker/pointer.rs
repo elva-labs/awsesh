@@ -75,7 +75,10 @@ pub(super) fn bind(state: &Rc<RefCell<Picker>>, app: &App) {
             };
             let previous = press.take();
             let mut picker = state.borrow_mut();
-            if !available(&picker) || event.modifiers != Modifiers::NONE {
+            if !available(&picker)
+                || event.modifiers != Modifiers::NONE
+                || picker.toasts.borrow().contains(event.x, event.y)
+            {
                 return;
             }
             match event.kind {

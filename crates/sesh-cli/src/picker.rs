@@ -12,20 +12,51 @@ mod palette;
 mod pointer;
 mod preferences;
 mod sessions;
+mod startup;
+mod toasts;
 
 use crate::snapshot::display;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
 use keybindings::{Control, Keybindings, Settings, TimeFormat};
 use opentui::{app::TaskHandle, input::KeyEventKind, prelude::*};
+use palette::Appearance;
 use sesh_command_service::RoleEnvironment;
 use sesh_core::snapshot::Account;
 use sesh_workflow::{ShellRoleActivation, Snapshot, Workflow};
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Duration};
+use toasts::{Toasts, Variant};
 
 pub struct Selection(ShellRoleActivation);
 
 impl Selection {
+    pub fn print_summary(&self) {
+        let activation = &self.0;
+        let label = |text| sesh_command_service::paint("38;2;107;114;128", text);
+        let account_id = sesh_command_service::paint("2", &display(&activation.account_id));
+        println!();
+        println!(
+            "{}  {}",
+            label("Session"),
+            display(&activation.session_name)
+        );
+        println!(
+            "{}  {} {account_id}",
+            label("Account"),
+            display(&activation.account_name)
+        );
+        println!("{}     {}", label("Role"), display(&activation.role_name));
+        println!("{}   {}", label("Region"), display(&activation.region));
+        if activation.profile_name != "default" && !activation.profile_name.is_empty() {
+            println!(
+                "{}  {}",
+                label("Profile"),
+                display(&activation.profile_name)
+            );
+        }
+        println!();
+    }
+
     pub fn write_shell_environment(&self, output: impl std::io::Write) -> std::io::Result<()> {
         let activation = &self.0;
         RoleEnvironment {
@@ -51,6 +82,7 @@ enum Screen {
     Sessions,
     SessionForm(sessions::Form),
     ConfirmDelete(String),
+    Startup(startup::Prompt),
     Accounts,
     Roles {
         account_id: String,
@@ -82,7 +114,6 @@ struct Picker {
     account_order: Vec<usize>,
     screen: Screen,
     overlay: Option<commands::Overlay>,
-    eval: bool,
     pending: Option<(Operation, TaskHandle)>,
     authentication: Option<authentication::View>,
     filtering: bool,
@@ -93,10 +124,12 @@ struct Picker {
     keybindings: Keybindings,
     default_region: String,
     secondary: Color,
+    info: Color,
     time_format: TimeFormat,
     session_expirations: BTreeMap<String, DateTime<Utc>>,
     chrome: chrome::Chrome,
     dialog: dialog::Dialog,
+    toasts: Rc<RefCell<Toasts>>,
     title: Text,
     input: Input,
     list: Select,
@@ -164,7 +197,10 @@ impl Picker {
             Screen::AccessSets(_) => {
                 return access_sets::render(self, &self.app.clone(), preferred);
             }
-            Screen::SessionForm(_) | Screen::ConfirmDelete(_) | Screen::Preferences(_) => return,
+            Screen::SessionForm(_)
+            | Screen::ConfirmDelete(_)
+            | Screen::Startup(_)
+            | Screen::Preferences(_) => return,
             Screen::Credentials(_) => {
                 return credentials::render(self, &self.app.clone(), preferred);
             }
@@ -246,7 +282,25 @@ impl Picker {
     }
 
     fn success(&self, message: &str) {
-        self.notify(message, self.app.theme().success);
+        self.toast(Variant::Success, message, 3);
+    }
+
+    fn toast(&self, variant: Variant, message: &str, seconds: u64) {
+        Toasts::show(
+            &self.toasts,
+            &self.app,
+            variant,
+            message,
+            Duration::from_secs(seconds),
+        );
+    }
+
+    fn toast_error(&self, error: &anyhow::Error) {
+        self.toast(Variant::Error, &format!("{error:#}"), 5);
+    }
+
+    fn credentials_set(&self, account: &str, role: &str, profile: Option<&str>) {
+        Toasts::credentials(&self.toasts, &self.app, account, role, profile);
     }
 
     fn warning(&self, message: &str) {
@@ -441,6 +495,7 @@ impl Picker {
             match picker.screen {
                 Screen::SessionForm(_) => Some(sessions::form_key),
                 Screen::ConfirmDelete(_) => Some(sessions::delete_key),
+                Screen::Startup(_) => Some(startup::handle_key),
                 Screen::Roles { .. } => Some(account_view::role_key),
                 Screen::AccessSets(_) => Some(access_sets::handle_key),
                 Screen::Credentials(_) => Some(credentials::handle_key),
@@ -482,6 +537,7 @@ impl Picker {
                 Screen::Accounts => picker.show_sessions(),
                 Screen::Sessions => cx.quit(),
                 Screen::SessionForm(_)
+                | Screen::Startup(_)
                 | Screen::AccessSets(_)
                 | Screen::Credentials(_)
                 | Screen::Preferences(_)
@@ -538,6 +594,9 @@ impl Picker {
                     cx,
                     preferences::View::Roles(preferences::RoleAction::Profile),
                 );
+            } else if picker.keybindings.matches("profile_clear", key) {
+                drop(picker);
+                preferences::clear_profile(state, cx.app());
             } else if picker.keybindings.matches("region_set", key) {
                 if picker
                     .highlighted()
@@ -601,9 +660,27 @@ impl Picker {
         self.apply_appearance(app, appearance);
     }
 
-    fn apply_appearance(&mut self, app: &App, (theme, secondary): (Theme, Color)) {
+    fn appearance(&self) -> Appearance {
+        Appearance {
+            theme: self.app.theme(),
+            secondary: self.secondary,
+            info: self.info,
+        }
+    }
+
+    fn apply_appearance(
+        &mut self,
+        app: &App,
+        Appearance {
+            theme,
+            secondary,
+            info,
+        }: Appearance,
+    ) {
         app.set_theme(theme);
         self.secondary = secondary;
+        self.info = info;
+        self.toasts.borrow_mut().set_info(app, info);
         self.chrome.set_theme(theme, app.size().0);
         self.title.fg(theme.accent);
         self.status.fg(theme.muted);
@@ -636,7 +713,7 @@ fn matches_query(text: &str, query: &str) -> bool {
     })
 }
 
-pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Option<Selection>> {
+pub fn pick(workflow: Workflow, session: Option<&str>) -> Result<Option<Selection>> {
     let settings = Settings::load();
     let snapshot = workflow.snapshot(None, false)?;
     if let Some(name) = session
@@ -655,7 +732,11 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
     });
     options.host.terminal.mouse = opentui::native::MouseTracking::Motion;
     let app = App::new(options)?;
-    let (theme, secondary) = settings.appearance(&app);
+    let Appearance {
+        theme,
+        secondary,
+        info,
+    } = settings.appearance(&app);
     app.set_theme(theme);
     let time_format = settings.time_format();
     let title = Text::new(&app, "").bold().fg(theme.accent);
@@ -671,6 +752,7 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
     let chrome = chrome::Chrome::new(&app, theme, &list);
     chrome.mount(&app, &title, &input, &list, &status, &help);
     let dialog = dialog::Dialog::new(&app);
+    let toasts = Toasts::mount(&app, info);
 
     let picker = Rc::new(RefCell::new(Picker {
         app: app.clone(),
@@ -679,7 +761,6 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
         snapshot,
         screen: Screen::Sessions,
         overlay: None,
-        eval,
         pending: None,
         authentication: None,
         filtering: false,
@@ -690,10 +771,12 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
         keybindings: settings.keybindings,
         default_region: settings.default_region,
         secondary,
+        info,
         time_format,
         session_expirations: BTreeMap::new(),
         chrome,
         dialog,
+        toasts,
         title,
         input: input.clone(),
         list,
@@ -703,6 +786,19 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
     }));
     dialog::Dialog::bind(&picker, &app);
     pointer::bind(&picker, &app);
+    app.on_selection({
+        let picker = Rc::downgrade(&picker);
+        move |cx, text| {
+            if let Some(picker) = picker.upgrade()
+                && cx.app().copy_to_clipboard(text)
+            {
+                picker
+                    .borrow()
+                    .toast(Variant::Info, "Copied to clipboard", 3);
+                cx.app().clear_selection();
+            }
+        }
+    });
     picker.borrow_mut().show_sessions();
     input.on_change({
         let picker = Rc::downgrade(&picker);
@@ -746,6 +842,8 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
     });
     if let Some(name) = session {
         actions::select_session(&picker, &app, name.to_owned());
+    } else {
+        startup::check(&picker, &app);
     }
     let result = app.run();
     let mut picker = picker.borrow_mut();

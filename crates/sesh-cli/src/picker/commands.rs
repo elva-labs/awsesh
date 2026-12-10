@@ -36,7 +36,7 @@ struct ThemeSelection {
     names: Vec<String>,
     current: String,
     mode: String,
-    original: (Theme, Color),
+    original: palette::Appearance,
 }
 
 impl ThemeSelection {
@@ -60,11 +60,11 @@ impl ThemeSelection {
             mode: configuration::DialogSettings::from_config(config)
                 .mode
                 .to_owned(),
-            original: (picker.app.theme(), picker.secondary),
+            original: picker.appearance(),
         })
     }
 
-    fn colors(&self, app: &App, name: &str) -> (Theme, Color) {
+    fn colors(&self, app: &App, name: &str) -> palette::Appearance {
         if name == self.current {
             return self.original;
         }
@@ -100,6 +100,7 @@ enum Action {
     RemoveGroup(String),
     SetGroupCollapsed(String, bool),
     Profile,
+    ClearProfile,
     Region,
     Activate,
     Roles,
@@ -138,6 +139,7 @@ impl Action {
                 return format!("{action} group: {}", display(group)).into();
             }
             Self::Profile => "Set CLI Profile",
+            Self::ClearProfile => "Clear CLI Profile",
             Self::Region => "Set Region",
             Self::Activate => "Activate credentials for selected account",
             Self::Roles => "View Roles",
@@ -166,6 +168,7 @@ impl Action {
             | Self::Favorite(_)
             | Self::MoveToGroup
             | Self::Profile
+            | Self::ClearProfile
             | Self::Region => "Account",
             Self::RenameGroup(_) | Self::RemoveGroup(_) | Self::SetGroupCollapsed(..) => "Groups",
             _ => "Other",
@@ -189,6 +192,7 @@ impl Action {
             Self::Favorite(_) => "account_favorite",
             Self::MoveToGroup => "account_group",
             Self::Profile => "profile_set",
+            Self::ClearProfile => "profile_clear",
             Self::Region => "region_set",
             Self::SelectSession | Self::Activate => "select",
             Self::BackToSessions => "back",
@@ -222,8 +226,13 @@ impl Action {
                     actions.extend([Self::Favorite(account.pinned), Self::MoveToGroup]);
                 }
                 actions.push(Self::Refresh);
-                if account.is_some() {
+                if let Some(account) = account {
                     actions.extend([Self::Console, Self::Roles, Self::Profile, Self::Region]);
+                    let role = Picker::preferred_role(account)
+                        .or_else(|| account.roles.first().map(String::as_str));
+                    if role.is_some_and(|role| account.profiles.contains_key(role)) {
+                        actions.push(Self::ClearProfile);
+                    }
                 }
                 for group in preferences::groups(&picker.snapshot) {
                     let collapse = !picker
@@ -341,6 +350,7 @@ impl Action {
                         cx,
                         preferences::View::Roles(preferences::RoleAction::Profile),
                     ),
+                    Self::ClearProfile => preferences::clear_profile(state, cx.app()),
                     Self::Region => preferences::open_view(state, cx, preferences::View::Region),
                     Self::RenameGroup(group) => {
                         preferences::open_view(state, cx, preferences::View::RenameGroup(group));
@@ -589,7 +599,7 @@ pub(super) fn render(picker: &mut Picker, app: &App, preferred: Option<&str>) {
         && let Some(row) = rows.get(selected)
     {
         let colors = themes.colors(app, &row.id);
-        if colors != (app.theme(), picker.secondary) {
+        if colors != picker.appearance() {
             picker.apply_appearance(app, colors);
         }
     }
