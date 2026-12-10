@@ -37,6 +37,7 @@ jobs:
     outputs:
       commit: ${{ steps.source.outputs.commit }}
       frozen: ${{ steps.source.outputs.frozen }}
+      build: ${{ steps.source.outputs.build }}
     steps:
       - uses: actions/checkout@v6
         with:
@@ -87,6 +88,12 @@ jobs:
           fi
           echo "Verified main push CI run: $run ($commit)"
 
+          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          # The publish job verifies the frozen assets with its own draft-visible token.
+          if [[ "$RELEASE_OPERATION" == publish ]]; then
+            exit 0
+          fi
+
           frozen=false
           if release=$(gh release view "$AWSESH_TAG" --repo "$GITHUB_REPOSITORY" --json isDraft,assets 2>&1); then
             frozen=$(jq -er 'if (.isDraft | type) == "boolean" and (.assets | type) == "array" then
@@ -97,29 +104,27 @@ jobs:
             echo "$release" >&2
             exit 1
           fi
-          if [[ "$RELEASE_OPERATION" == publish && "$frozen" != true ]]; then
-            echo "::error::The matching release candidate must be staged before publication."
-            exit 1
-          fi
           if [[ "$frozen" != true && "$GITHUB_REF" == refs/heads/main ]] &&
              ! git diff --quiet "$GITHUB_WORKFLOW_SHA" "$commit" -- .github/release-drafter.yml \
                .github/workflows/{release,wsl-helper,sdk-prebuilds,terminal-build}.yml; then
             echo "::error::The release workflow differs from the tagged source. Stage from the candidate tag."
             exit 1
           fi
-          echo "commit=$commit" >> "$GITHUB_OUTPUT"
+          if [[ "$frozen" == false ]]; then
+            echo "build=true" >> "$GITHUB_OUTPUT"
+          fi
           echo "frozen=$frozen" >> "$GITHUB_OUTPUT"
 
   wsl-helper:
     needs: release-source
-    if: needs.release-source.outputs.frozen != 'true'
+    if: needs.release-source.outputs.build == 'true'
     uses: ./.github/workflows/wsl-helper.yml
     with:
       commit: ${{ needs.release-source.outputs.commit }}
 
   desktop-windows:
     needs: [release-source, wsl-helper]
-    if: needs.release-source.outputs.frozen != 'true'
+    if: needs.release-source.outputs.build == 'true'
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v6
@@ -163,7 +168,7 @@ jobs:
 
   sdk-prebuilds:
     needs: release-source
-    if: needs.release-source.outputs.frozen != 'true'
+    if: needs.release-source.outputs.build == 'true'
     uses: ./.github/workflows/sdk-prebuilds.yml
     with:
       commit: ${{ needs.release-source.outputs.commit }}
@@ -171,7 +176,7 @@ jobs:
 
   terminal-build:
     needs: release-source
-    if: needs.release-source.outputs.frozen != 'true'
+    if: needs.release-source.outputs.build == 'true'
     uses: ./.github/workflows/terminal-build.yml
     with:
       commit: ${{ needs.release-source.outputs.commit }}
@@ -179,7 +184,7 @@ jobs:
 
   artifacts-macos:
     needs: [release-source, sdk-prebuilds, terminal-build]
-    if: needs.release-source.outputs.frozen != 'true'
+    if: needs.release-source.outputs.build == 'true'
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
