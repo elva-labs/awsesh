@@ -55,3 +55,7 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# Optimize the UI runtime while keeping desktop code unoptimized for debugging.
+[profile.dev.package.rune]
+opt-level = 1
