@@ -24,7 +24,7 @@ pub struct ShellRoleActivation {
 
 impl Workflow {
     pub async fn assume_role(&self, name: &str, account_id: &str, role: &str) -> Result<Snapshot> {
-        self.activate_role(name, account_id, role).await?;
+        self.activate_role(name, account_id, role, None).await?;
         self.snapshot(Some(name), false)
     }
 
@@ -35,7 +35,20 @@ impl Workflow {
         account_id: &str,
         role: &str,
     ) -> Result<ShellRoleActivation> {
-        self.activate_role(name, account_id, role).await
+        self.activate_role(name, account_id, role, None).await
+    }
+
+    pub async fn assume_role_for_profile(
+        &self,
+        name: &str,
+        account_id: &str,
+        role: &str,
+        profile: &str,
+    ) -> Result<ShellRoleActivation> {
+        ensure!(!profile.is_empty(), "A profile name is required");
+        validation::profile(profile)?;
+        self.activate_role(name, account_id, role, Some(profile))
+            .await
     }
 
     async fn activate_role(
@@ -43,12 +56,14 @@ impl Workflow {
         name: &str,
         account_id: &str,
         role: &str,
+        profile: Option<&str>,
     ) -> Result<ShellRoleActivation> {
         let prepared = self.prepare_role(name, account_id, role, false).await?;
         let credentials = self
             .role_credentials(&prepared.session, &prepared.token, account_id, role)
             .await?;
         let _mutation = self.mutation();
+        let remember_account = profile.is_none();
         let options = SetCredentialOptions {
             credentials: credentials.clone(),
             session_name: name.to_owned(),
@@ -56,19 +71,20 @@ impl Workflow {
             account_name: prepared.account_name.clone(),
             role_name: role.to_owned(),
             region: Some(prepared.region.clone()),
-            profile_name: None,
+            profile_name: profile.map(str::to_owned),
         };
         let committed = if self.data_backend.is_some() {
             self.data(
                 "setCredential",
-                (&options, name, &prepared.scope),
+                (&options, name, &prepared.scope, remember_account),
                 || unreachable!(),
             )?
         } else {
-            self.credentials.set_credential(options, true, || {
-                self.verify_sign_in(&prepared.session, &prepared.scope, "role assumption")
-                    .map_err(activation_conflict)
-            })?
+            self.credentials
+                .set_credential(options, remember_account, || {
+                    self.verify_sign_in(&prepared.session, &prepared.scope, "role assumption")
+                        .map_err(activation_conflict)
+                })?
         };
         Ok(ShellRoleActivation {
             profile_name: committed.profile_name,

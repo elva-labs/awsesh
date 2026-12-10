@@ -1,6 +1,6 @@
 use super::keybindings::Control;
 use super::{
-    Operation, Picker, Screen, actions,
+    Operation, Picker, Screen, Selection, actions,
     dialog::{Dialog, Row},
     matches_query,
 };
@@ -590,14 +590,26 @@ fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, view: View) {
                 Operation::Write,
                 "Setting CLI profile…",
                 async move {
-                    workflow.set_profile(&session, &account_id, &role, &name)?;
-                    workflow.assume_role(&session, &account_id, &role).await
+                    let saved = workflow.set_profile(&session, &account_id, &role, &name)?;
+                    let activation = workflow
+                        .assume_role_for_profile(&session, &account_id, &role, &name)
+                        .await;
+                    let snapshot = workflow.snapshot(Some(&session), false).unwrap_or(saved);
+                    Ok((activation, snapshot))
                 },
-                move |state, _, snapshot| {
+                move |state, _, (activation, snapshot)| {
                     let mut picker = state.borrow_mut();
                     picker.replace_snapshot(snapshot);
                     picker.show_accounts();
-                    picker.success(&message);
+                    match activation {
+                        Ok(activation) => {
+                            if picker.eval {
+                                picker.selection = Some(Selection(activation));
+                            }
+                            picker.success(&message);
+                        }
+                        Err(error) => picker.error(&format!("{error:#}")),
+                    }
                 },
             );
             return;
