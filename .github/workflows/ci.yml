@@ -29,6 +29,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          filter: blob:none
           fetch-depth: 2
           persist-credentials: false
       - uses: oven-sh/setup-bun@v2
@@ -73,6 +74,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
+        with:
+          filter: blob:none
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v2
@@ -136,6 +139,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
+        with:
+          filter: blob:none
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -234,6 +239,8 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v6
+        with:
+          filter: blob:none
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -286,6 +293,8 @@ jobs:
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v6
+        with:
+          filter: blob:none
 
       - name: Install Rust toolchain
         run: |
