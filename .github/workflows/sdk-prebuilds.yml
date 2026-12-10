@@ -1,0 +1,211 @@
+name: SDK prebuilds
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        description: Source commit to build
+        required: true
+        type: string
+      upload:
+        description: Upload the verified prebuilds for release packaging
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: darwin-arm64
+            target: aarch64-apple-darwin
+            runner: macos-15
+          - platform: darwin-x64
+            target: x86_64-apple-darwin
+            runner: macos-15-intel
+          - platform: linux-arm64-gnu
+            target: aarch64-unknown-linux-gnu
+            runner: ubuntu-24.04-arm
+          - platform: linux-x64-gnu
+            target: x86_64-unknown-linux-gnu
+            runner: ubuntu-24.04
+          - platform: linux-arm64-musl
+            target: aarch64-unknown-linux-musl
+            runner: ubuntu-24.04-arm
+          - platform: linux-x64-musl
+            target: x86_64-unknown-linux-musl
+            runner: ubuntu-24.04
+          - platform: win32-x64
+            target: x86_64-pc-windows-msvc
+            runner: windows-2025
+    defaults:
+      run:
+        shell: bash
+    env:
+      RUST_TARGET: ${{ matrix.target }}
+      SDK_PLATFORM: ${{ matrix.platform }}
+      MACOSX_DEPLOYMENT_TARGET: "13.0"
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - uses: actions/setup-node@v6
+        if: ${{ !endsWith(matrix.target, '-musl') }}
+        with:
+          node-version: "20"
+          package-manager-cache: false
+
+      - name: Install Rust toolchain
+        if: matrix.target != 'aarch64-unknown-linux-gnu' && !endsWith(matrix.target, '-musl')
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --target "$RUST_TARGET"
+          rustup default 1.99.0
+
+      - uses: mlugg/setup-zig@v2
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        with:
+          version: "0.15.2"
+
+      - name: Install Linux CPU emulator
+        if: endsWith(matrix.target, '-linux-gnu')
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+
+      - name: Configure the x64 Linux GNU baseline
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
+        run: |
+          linker="$RUNNER_TEMP/sdk-gnu-linker"
+          archiver="$RUNNER_TEMP/sdk-gnu-archiver"
+          cat > "$linker" <<'EOF'
+          #!/bin/sh
+          # cc-rs supplies a target; keep the versioned Zig target last.
+          exec zig cc "$@" -target x86_64-linux-gnu.2.17
+          EOF
+          cat > "$archiver" <<'EOF'
+          #!/bin/sh
+          exec zig ar "$@"
+          EOF
+          chmod +x "$linker" "$archiver"
+          {
+            echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_LINKER=$linker"
+            echo 'CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C target-cpu=x86-64 -C linker-flavor=gcc -C linker-features=-lld'
+            echo "CC_x86_64_unknown_linux_gnu=$linker"
+            echo "AR_x86_64_unknown_linux_gnu=$archiver"
+          } >> "$GITHUB_ENV"
+
+      - name: Build native SDK addon
+        if: matrix.target != 'aarch64-unknown-linux-gnu' && !endsWith(matrix.target, '-musl')
+        run: bun run packages/core/script/build-native.ts "$RUST_TARGET" sdk-prebuild
+
+      - name: Build musl SDK addon with Alpine
+        if: endsWith(matrix.target, '-musl')
+        run: |
+          mkdir -p sdk-prebuild
+          docker run --rm -i --env RUST_TARGET --env SDK_PLATFORM \
+            --volume "$PWD:/source:ro" --volume "$PWD/sdk-prebuild:/prebuilds" --workdir /source \
+            rust:1.99.0-alpine@sha256:0cce0a5e0e8ba67b455257a3a02a1d99005f382748789d6464460028810f1627 \
+            sh -eu <<'BUILDER'
+          apk add --no-cache gcc musl-dev
+          export RUSTFLAGS="-C target-feature=-crt-static -C link-self-contained=no"
+          cargo build --release --locked --manifest-path crates/sesh-node/Cargo.toml \
+            --target "$RUST_TARGET" --target-dir /tmp/sdk-target
+          cp "/tmp/sdk-target/$RUST_TARGET/release/libsesh_node.so" "/prebuilds/sesh-node-$SDK_PLATFORM.node"
+          BUILDER
+
+      - name: Build ARM64 GNU SDK addon with manylinux2014
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          mkdir -p sdk-prebuild
+          docker run --rm -i --volume "$PWD:/source:ro" --volume "$PWD/sdk-prebuild:/prebuilds" --workdir /source \
+            quay.io/pypa/manylinux2014_aarch64@sha256:0cc97fd7dd03b7cc3165d195da5740db842514d4759238b9c33bafefd27529f5 \
+            bash -e -o pipefail <<'BUILDER'
+          export CARGO_HOME=/tmp/cargo RUSTUP_HOME=/tmp/rustup
+          export PATH="/opt/rh/devtoolset-10/root/usr/bin:$CARGO_HOME/bin:$PATH"
+          [[ "$(getconf GNU_LIBC_VERSION)" == "glibc 2.17" ]]
+          gcc --version
+          curl -fsSL https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain 1.99.0 --no-modify-path
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER=gcc
+          export CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUSTFLAGS="-C target-cpu=generic -C linker-flavor=gcc"
+          cargo build --release --locked --manifest-path crates/sesh-node/Cargo.toml \
+            --target aarch64-unknown-linux-gnu --target-dir /tmp/sdk-target
+          cp /tmp/sdk-target/aarch64-unknown-linux-gnu/release/libsesh_node.so /prebuilds/sesh-node-linux-arm64-gnu.node
+          BUILDER
+
+      - name: Verify Linux GNU ABI
+        if: endsWith(matrix.target, '-linux-gnu')
+        run: |
+          architecture=${SDK_PLATFORM#linux-}
+          python3 packages/scripts/verify-linux-elf.py abi "${architecture%-gnu}" "sdk-prebuild/sesh-node-${SDK_PLATFORM}.node"
+
+      - name: Verify Linux GNU CPU properties
+        if: endsWith(matrix.target, '-linux-gnu')
+        run: |
+          architecture=${SDK_PLATFORM#linux-}
+          python3 packages/scripts/verify-linux-elf.py cpu-notes "${architecture%-gnu}" "sdk-prebuild/sesh-node-${SDK_PLATFORM}.node"
+
+      - name: Verify native SDK addon with Node 20 and Bun
+        run: |
+          verify='
+            const assert = require("node:assert/strict")
+            const fs = require("node:fs")
+            const os = require("node:os")
+            const path = require("node:path")
+            const fixture = fs.mkdtempSync(path.join(os.tmpdir(), "awsesh-sdk-"))
+            const configDir = path.join(fixture, "config")
+            const dataDir = path.join(fixture, "data")
+            async function verify() {
+              const { nativeStorage, snapshotJson } = require(path.resolve(process.argv[1]))
+              const sortSessionEntries = process.versions.bun === undefined
+              const snapshot = JSON.parse(await snapshotJson(configDir, dataDir, sortSessionEntries))
+              assert.deepEqual(snapshot.sessions, [])
+              assert.deepEqual(snapshot.accounts, [])
+              assert.deepEqual(snapshot.credentials, [])
+
+               const session = "verification"
+               await nativeStorage(configDir, dataDir, "lastSession.save", JSON.stringify([session]))
+               assert.equal(JSON.parse(await nativeStorage(configDir, dataDir, "lastSession.get", "[]")), session)
+            }
+            verify().finally(() => fs.rmSync(fixture, { recursive: true, force: true }))
+              .catch((error) => { console.error(error); process.exitCode = 1 })
+          '
+          addon="sdk-prebuild/sesh-node-${SDK_PLATFORM}.node"
+          if [[ "$RUST_TARGET" == *-musl ]]; then
+            docker run --rm --volume "$PWD/sdk-prebuild:/sdk-prebuild:ro" --workdir / \
+              node:20-alpine node --eval "$verify" "/$addon"
+            docker run --rm --volume "$PWD/sdk-prebuild:/sdk-prebuild:ro" --workdir / \
+              oven/bun:1.4.4-alpine bun --eval "$verify" "/$addon"
+          else
+            node --eval "$verify" "$addon"
+            bun --eval "$verify" "$addon"
+            case "$SDK_PLATFORM" in
+              linux-x64-gnu)
+                qemu-x86_64 -cpu qemu64 "$(command -v node)" --jitless --eval "$verify" "$addon"
+                ;;
+              linux-arm64-gnu)
+                qemu-aarch64 -cpu cortex-a53 "$(command -v node)" --jitless --eval "$verify" "$addon"
+                ;;
+            esac
+          fi
+
+      - name: Upload SDK prebuild
+        if: inputs.upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: sdk-prebuild-${{ matrix.platform }}
+          path: sdk-prebuild/sesh-node-${{ matrix.platform }}.node
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true

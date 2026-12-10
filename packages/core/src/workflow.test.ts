@@ -1,17 +1,22 @@
-import { describe, expect, test, beforeEach, afterEach, spyOn } from "bun:test";
+import { describe, expect, test, beforeEach, afterEach } from "bun:test";
 import path from "node:path";
+import os from "node:os";
 import fs from "node:fs/promises";
-import { createAwsesh, createWorkflow } from "@awsesh/core";
-import type { SSOSession, RoleCredentials } from "@awsesh/core";
+import { Credentials, createAwsesh, createWorkflow } from "@awsesh/core";
+import type { SSOSession, RoleCredentials, ActiveCredential } from "@awsesh/core";
 
 describe("Full Workflow", () => {
   let tempConfigDir: string;
   let tempDataDir: string;
   let tempAwsDir: string;
   let awsesh: ReturnType<typeof createAwsesh>;
+  let workflowSdk: ReturnType<typeof createAwsesh>;
+  let server: ReturnType<typeof Bun.serve>;
+  let previousPortal: string | undefined;
+  let previousOidc: string | undefined;
 
   beforeEach(async () => {
-    const baseDir = path.join(import.meta.dir, ".tmp-workflow-" + Date.now());
+    const baseDir = await fs.mkdtemp(path.join(os.tmpdir(), "awsesh-workflow-test-"));
     tempConfigDir = path.join(baseDir, "config");
     tempDataDir = path.join(baseDir, "data");
     tempAwsDir = path.join(baseDir, "aws");
@@ -24,11 +29,78 @@ describe("Full Workflow", () => {
       dataDir: tempDataDir,
       awsDir: tempAwsDir,
     });
+    workflowSdk = createAwsesh({ configDir: tempConfigDir, dataDir: tempDataDir, awsDir: tempAwsDir });
+    const original = { ...awsesh.sso };
+    server = Bun.serve({ hostname: "127.0.0.1", port: 0, async fetch(request) {
+      try {
+        const url = new URL(request.url);
+        const token = request.headers.get("x-amz-sso_bearer_token") ?? "";
+        const sessions = await awsesh.sessions.list();
+        const session = sessions.find((session) => session.name === token) ?? sessions[0] ?? sampleSession;
+        const accountId = url.searchParams.get("account_id") ?? "";
+        const roleName = url.searchParams.get("role_name") ?? "";
+        switch (url.pathname) {
+          case "/assignment/accounts": {
+            if (awsesh.sso.listAccounts === original.listAccounts) break;
+            const accounts = await awsesh.sso.listAccounts(session, token);
+            return Response.json({ accountList: accounts.map(({ accountId, name }) => ({ accountId, accountName: name })) });
+          }
+          case "/assignment/roles": {
+            if (awsesh.sso.listRoles === original.listRoles) break;
+            return Response.json({ roleList: (await awsesh.sso.listRoles(session, token, accountId)).map((roleName) => ({ roleName })) });
+          }
+          case "/federation/credentials": {
+            if (awsesh.sso.getCredentials === original.getCredentials) break;
+            const credentials = await awsesh.sso.getCredentials(session, token, accountId, roleName);
+            return Response.json({ roleCredentials: { ...credentials, expiration: credentials.expiration.getTime() } });
+          }
+          case "/client/register":
+            return Response.json({ clientId: "private-client-id", clientSecret: "private-client-secret" });
+          case "/device_authorization": {
+            if (awsesh.sso.startLogin === original.startLogin) break;
+            const login = await awsesh.sso.startLogin(session);
+            return Response.json({ ...login, expiresIn: Math.ceil((login.expiresAt.getTime() - Date.now()) / 1000) });
+          }
+          case "/token": {
+            if (awsesh.sso.pollForToken === original.pollForToken) break;
+            const body = await request.json();
+            const login = await awsesh.sso.startLogin(session);
+            expect(body).toMatchObject({ deviceCode: login.deviceCode });
+            const result = await awsesh.sso.pollForToken(session, login);
+            return Response.json(result && { accessToken: result.token, expiresIn: 3600 });
+          }
+        }
+        return Response.json({ message: `Unexpected request: ${url.pathname}` }, { status: 404 });
+      } catch (error) {
+        return Response.json({ code: "InvalidRequestException", message: error instanceof Error ? error.message : String(error) }, { status: 400 });
+      }
+    } });
+    previousPortal = process.env.AWS_ENDPOINT_URL_SSO;
+    previousOidc = process.env.AWS_ENDPOINT_URL_SSO_OIDC;
+    process.env.AWS_ENDPOINT_URL_SSO = server.url.href;
+    process.env.AWS_ENDPOINT_URL_SSO_OIDC = server.url.href;
   });
 
   afterEach(async () => {
+    server.stop(true);
+    if (previousPortal === undefined) delete process.env.AWS_ENDPOINT_URL_SSO;
+    else process.env.AWS_ENDPOINT_URL_SSO = previousPortal;
+    if (previousOidc === undefined) delete process.env.AWS_ENDPOINT_URL_SSO_OIDC;
+    else process.env.AWS_ENDPOINT_URL_SSO_OIDC = previousOidc;
     await fs.rm(path.dirname(tempConfigDir), { recursive: true, force: true });
   });
+
+  function trackingFile() {
+    return path.join(tempDataDir, "storage", "credentials", "active.json");
+  }
+
+  async function expireProfiles(...names: string[]) {
+    const state: { active: ActiveCredential[] } = JSON.parse(await fs.readFile(trackingFile(), "utf8"));
+    for (const profile of state.active) {
+      if (names.includes(profile.profileName)) profile.expiration = new Date(0).toISOString();
+    }
+    await fs.writeFile(trackingFile(), JSON.stringify(state));
+  }
 
   const sampleSession: SSOSession = {
     name: "production",
@@ -44,8 +116,61 @@ describe("Full Workflow", () => {
     expiration: new Date(Date.now() + 3600000),
   };
 
+  test("accepts a structural SDK and calls its current method overrides", async () => {
+    const accountId = "123456789012";
+    const session = { ...sampleSession, name: "memory" };
+    const token = { token: "memory-token", startUrl: session.startUrl, expiresAt: sampleCreds.expiration };
+    let cache: Awaited<ReturnType<typeof awsesh.accounts.get>>;
+    const backend = {
+      ...workflowSdk,
+      sessions: {
+        ...workflowSdk.sessions,
+        list: async () => [session],
+        get: async (name: string) => name === session.name ? session : undefined,
+      },
+      tokens: { ...workflowSdk.tokens, get: async () => token },
+      accounts: {
+        ...workflowSdk.accounts,
+        get: async () => cache,
+        update: async (_name: string, update: Parameters<typeof workflowSdk.accounts.update>[1]) => {
+          cache = await update(cache);
+          return cache;
+        },
+      },
+      sso: { ...workflowSdk.sso },
+    } satisfies ReturnType<typeof createAwsesh>;
+    const workflow = createWorkflow(backend);
+    backend.sso.listAccounts = async (value, receivedToken) => {
+      expect(value).toEqual(session);
+      expect(receivedToken).toBe(token.token);
+      return [{ accountId, name: "Custom account", roles: [], rolesLoaded: false }];
+    };
+    const abort = new AbortController();
+    backend.sso.listRoles = async (_session, _token, _account, signal) => {
+      expect(signal).toBe(abort.signal);
+      return ["ReadOnly"];
+    };
+    await workflow.refreshAccounts(session.name);
+    await workflow.fetchRoles(session, accountId, abort.signal);
+    expect(await workflow.snapshot(session.name, true)).toMatchObject({
+      sessions: [{ name: session.name, authenticated: true }],
+      accountViews: { [session.name]: { accounts: [{ accountId, roles: ["ReadOnly"] }] } },
+      accounts: [{ accountId, roles: ["ReadOnly"] }],
+    });
+    expect(await workflowSdk.accounts.get(session.name)).toBeUndefined();
+    const cause = new TypeError("custom transport failure");
+    const response = Promise.withResolvers<never>();
+    const started = Promise.withResolvers<void>();
+    backend.sso.listAccounts = () => { started.resolve(); return response.promise; };
+    const pending = [workflow.refreshAccounts(session.name), workflow.refreshAccounts(session.name)]
+      .map((refresh) => refresh.catch((error: unknown) => error));
+    await started.promise;
+    response.reject(cause);
+    for (const result of await Promise.all(pending)) expect(result).toBe(cause);
+  });
+
   test("interactive workflow owns account selection and credential lifecycle", async () => {
-    const workflow = createWorkflow(awsesh);
+    const workflow = createWorkflow(workflowSdk);
     await workflow.saveSession(sampleSession, true);
     await awsesh.tokens.save(sampleSession.startUrl, "private-token", new Date(Date.now() + 3600000));
     let requests = 0;
@@ -114,11 +239,11 @@ describe("Full Workflow", () => {
 
   test("current selection follows activations and retains the set snapshot through partial expiry, rename and sign-out", async () => {
     const now = Date.now();
-    const workflow = createWorkflow(awsesh);
+    const workflow = createWorkflow(workflowSdk);
     const secondary = { ...sampleSession, name: "secondary", startUrl: "https://secondary.awsapps.com/start" };
     for (const value of [sampleSession, secondary]) {
       await workflow.saveSession(value, true);
-      await awsesh.tokens.save(value.startUrl, "mock-token", new Date(now + 3600000));
+      await awsesh.tokens.save(value.startUrl, value.name, new Date(now + 3600000));
     }
     const first = { alias: "primary-admin", sessionName: sampleSession.name, accountId: "123456789012", roleName: "Admin" };
     const second = { alias: "secondary-admin", sessionName: secondary.name, accountId: "234567890123", roleName: "Admin" };
@@ -133,12 +258,8 @@ describe("Full Workflow", () => {
     await workflow.assumeRole(first.sessionName, first.accountId, first.roleName);
     const single = await awsesh.currentSelection.get();
     expect(single).toMatchObject({ kind: "single", credential: { profileName: "default" } });
-    const singleExpiryClock = spyOn(Date, "now").mockReturnValue(now + 7200000);
-    try {
-      expect(await awsesh.currentSelection.get()).toBeUndefined();
-    } finally {
-      singleExpiryClock.mockRestore();
-    }
+    await expireProfiles("default");
+    expect(await awsesh.currentSelection.get()).toBeUndefined();
 
     await awsesh.profileGroups.save("team", [first, second]);
     await awsesh.profileGroups.save("primary", [first]);
@@ -168,14 +289,15 @@ describe("Full Workflow", () => {
     const profiles = await workflow.assumeAccessSet("team");
     await awsesh.profileGroups.remove("team");
     const restarted = createAwsesh({ configDir: tempConfigDir, dataDir: tempDataDir, awsDir: tempAwsDir });
-    const clock = spyOn(Date, "now").mockReturnValue(now + 20000);
-    try {
+    await expireProfiles(first.alias);
+    {
       expect(await restarted.currentSelection.get()).toMatchObject({
         kind: "access-set", name: "team", profiles, activeProfiles: [profiles[1]],
       });
-      clock.mockReturnValue(now + 7200000);
+      const partial = await fs.readFile(trackingFile());
+      await expireProfiles(second.alias);
       expect(await restarted.currentSelection.get()).toBeUndefined();
-      clock.mockReturnValue(now + 20000);
+      await fs.writeFile(trackingFile(), partial);
       await awsesh.clearCredential(first.accountId, first.roleName, first.alias);
       await awsesh.activeCredentials.save({ ...profiles[0], expiration: sampleCreds.expiration.toISOString() });
       expect(await restarted.currentSelection.get()).toMatchObject({ activeProfiles: [profiles[1]] });
@@ -190,13 +312,11 @@ describe("Full Workflow", () => {
       await workflow.clearAllCredentials();
       expect(await restarted.currentSelection.get()).toBeUndefined();
       expect(await restarted.activeCredentials.list()).toEqual([]);
-    } finally {
-      clock.mockRestore();
     }
   });
 
   test("renewing an access-set profile preserves its alias, region and current selection", async () => {
-    const workflow = createWorkflow(awsesh);
+    const workflow = createWorkflow(workflowSdk);
     const name = sampleSession.name;
     const member = { alias: "team-admin", sessionName: name, accountId: "123456789012", roleName: "Admin" };
     const other = { ...member, alias: "team-reader", accountId: "234567890123", roleName: "ReadOnly" };
@@ -245,7 +365,7 @@ describe("Full Workflow", () => {
   });
 
   test("failed set and single activations roll back credentials and preserve the current selection", async () => {
-    const workflow = createWorkflow(awsesh);
+    const workflow = createWorkflow(workflowSdk);
     const accountId = "123456789012";
     const roleName = "Admin";
     const sessionName = sampleSession.name;
@@ -267,45 +387,38 @@ describe("Full Workflow", () => {
     expect(await fs.readFile(file, "utf8")).toBe(previousFile);
 
     awsesh.sso.getCredentials = async () => sampleCreds;
-    const trackingFile = path.join(tempDataDir, "storage", "credentials", "active.json");
-    const rename = fs.rename.bind(fs);
-    const failure = spyOn(fs, "rename").mockImplementation(async (source, target) => {
-      if (target === trackingFile) throw new Error("Credential tracking unavailable");
-      await rename(source, target);
+    let resolutions = 0;
+    const switching = createAwsesh({
+      configDir: tempConfigDir, dataDir: tempDataDir, awsDir: tempAwsDir,
+      resolveAwsDir: async () => ++resolutions === 1 ? tempAwsDir : path.join(tempAwsDir, "switched"),
     });
-    try {
-      await expect(workflow.assumeAccessSet("team")).rejects.toThrow("Credential tracking unavailable");
-      expect(await awsesh.currentSelection.get()).toEqual(previous);
-      expect(await fs.readFile(file, "utf8")).toBe(previousFile);
-    } finally {
-      failure.mockRestore();
-    }
+    await expect(createWorkflow(switching).assumeAccessSet("team")).rejects.toThrow("directory changed");
+    await expect(Credentials.writeProfiles(tempAwsDir, [{
+      profileName: "team-admin", credentials: sampleCreds,
+    }], async () => { throw new Error("Credential tracking unavailable"); }))
+      .rejects.toThrow("Credential tracking unavailable");
+    expect(await awsesh.currentSelection.get()).toEqual(previous);
+    expect(await fs.readFile(file, "utf8")).toBe(previousFile);
 
     await workflow.assumeAccessSet("team");
     const activeSet = await awsesh.currentSelection.get();
     const setFile = await fs.readFile(file, "utf8");
     const profiles = await awsesh.lastProfiles.getAll(sessionName);
     const selected = await awsesh.lastSelected.get();
-    const singleFailure = spyOn(fs, "rename").mockImplementation(async (source, target) => {
-      if (target === trackingFile) throw new Error("Credential tracking unavailable");
-      await rename(source, target);
-    });
-    try {
-      await expect(awsesh.setCredential({
-        credentials: { ...sampleCreds, accessKeyId: "replacement" },
-        sessionName, accountId, accountName: "Replacement", roleName, profileName: "other",
-      })).rejects.toThrow("Credential tracking unavailable");
-      expect(await awsesh.currentSelection.get()).toEqual(activeSet);
-      expect(await fs.readFile(file, "utf8")).toBe(setFile);
-      expect(await awsesh.lastProfiles.getAll(sessionName)).toEqual(profiles);
-      expect(await awsesh.lastSelected.get()).toEqual(selected);
-    } finally {
-      singleFailure.mockRestore();
-    }
+    await expect(awsesh.setCredential({
+      credentials: { ...sampleCreds, accessKeyId: "replacement" },
+      sessionName, accountId, accountName: "Replacement", roleName, profileName: "other",
+    }, {
+      rememberAccount: false, validate: async () => { await fs.appendFile(trackingFile(), "\n"); },
+    })).rejects.toThrow("changed");
+    expect(await awsesh.currentSelection.get()).toEqual(activeSet);
+    expect(await fs.readFile(file, "utf8")).toBe(setFile);
+    expect(await awsesh.lastProfiles.getAll(sessionName)).toEqual(profiles);
+    expect(await awsesh.lastSelected.get()).toEqual(selected);
   });
 
   test("account revalidation replaces the cached list without discarding roles or clearing it on failure", async () => {
-    const workflow = createWorkflow(awsesh);
+    const workflow = createWorkflow(workflowSdk);
     const name = sampleSession.name;
     const retained = { accountId: "111", name: "Old name", roles: ["ReadOnly"], rolesLoaded: true };
     const removed = { accountId: "222", name: "Removed", roles: [], rolesLoaded: false };
@@ -337,7 +450,7 @@ describe("Full Workflow", () => {
     await Promise.all([refresh, manualRefresh]);
     expect(requests).toBe(1);
     const refreshed = await workflow.snapshot(name);
-    expect(refreshed.accounts).toMatchObject([{ ...retained, name: "Renamed", roles: ["Admin"] }, added]);
+    expect(refreshed.accounts).toMatchObject([added, { ...retained, name: "Renamed", roles: ["Admin"] }]);
     expect(await awsesh.accounts.get(name)).toMatchObject({ accounts: refreshed.accounts.map(({ accountId }) => ({ accountId })) });
 
     awsesh.sso.listAccounts = async () => { throw new Error("Service unavailable"); };
@@ -346,7 +459,7 @@ describe("Full Workflow", () => {
   });
 
   test("a new sign-in refreshes independently and reloads roles for the same account", async () => {
-    const workflow = createWorkflow(awsesh);
+    const workflow = createWorkflow(workflowSdk);
     const name = sampleSession.name;
     const account = { accountId: "111", name: "Account", roles: [], rolesLoaded: false };
     const expiresAt = new Date(Date.now() + 3600000);
@@ -386,13 +499,14 @@ describe("Full Workflow", () => {
     expect((await workflow.loadRoles(name, account.accountId)).accounts[0].roles).toEqual(["ReadOnlyAccess"]);
     obsolete.resolve([]);
     obsoleteRoles.resolve(["AdministratorAccess"]);
-    expect(await staleResult).toEqual(new Error("SSO session changed during refresh"));
-    expect(await staleRoles).toEqual(new Error("SSO session changed during refresh"));
+    expect(await staleResult).toMatchObject({ name: "Error", message: "SSO session changed during refresh" });
+    expect(await staleRoles).toMatchObject({ name: "Error", message: "SSO session changed during refresh" });
     expect((await workflow.snapshot(name)).accounts[0].roles).toEqual(["ReadOnlyAccess"]);
   });
 
   test("interactive workflow validates session and preference inputs before writing", async () => {
-    const workflow = createWorkflow(awsesh);
+    const workflow = createWorkflow(workflowSdk);
+    await expect(workflow.saveSession({ ...sampleSession, startUrl: "invalid" })).rejects.toBeInstanceOf(TypeError);
     await expect(workflow.saveSession({ ...sampleSession, name: "   " })).rejects.toThrow("required");
     await expect(workflow.saveSession({ ...sampleSession, startUrl: "http://example.com" })).rejects.toThrow("HTTPS");
     await expect(workflow.saveSession({ ...sampleSession, ssoRegion: "invalid" })).rejects.toThrow("region");
@@ -416,7 +530,7 @@ describe("Full Workflow", () => {
   });
 
   test("session and account names survive credential and profile operations", async () => {
-    const workflow = createWorkflow(awsesh);
+    const workflow = createWorkflow(workflowSdk);
     awsesh.sso.listRoles = async () => ["AdministratorAccess"];
     awsesh.sso.getCredentials = async () => sampleCreds;
     await awsesh.tokens.save(sampleSession.startUrl, "mock-token", new Date(Date.now() + 3600000));
@@ -438,7 +552,7 @@ describe("Full Workflow", () => {
   });
 
   test("renaming from either client preserves all session state and rejects collisions", async () => {
-    const workflow = createWorkflow(awsesh);
+    const workflow = createWorkflow(workflowSdk);
     await fs.mkdir(path.join(tempConfigDir, "sessions"), { recursive: true });
     await fs.writeFile(path.join(tempConfigDir, "sessions", "Lantmännen.json"), JSON.stringify({ ...sampleSession, name: "Lantmännen" }));
     await fs.mkdir(path.join(tempDataDir, "storage", "accounts"), { recursive: true });
@@ -489,7 +603,7 @@ describe("Full Workflow", () => {
   });
 
   test("interactive workflow arranges accounts per session", async () => {
-    const workflow = createWorkflow(awsesh);
+    const workflow = createWorkflow(workflowSdk);
     await workflow.saveSession(sampleSession, true);
     await workflow.saveSession({ ...sampleSession, name: "secondary" }, true);
     await awsesh.accounts.save(sampleSession.name, {
@@ -543,7 +657,7 @@ describe("Full Workflow", () => {
   });
 
   test("interactive workflow keeps device authorization inside the SDK", async () => {
-    const workflow = createWorkflow(awsesh);
+    const workflow = createWorkflow(workflowSdk);
     await workflow.saveSession(sampleSession);
     awsesh.sso.startLogin = async () => ({
       verificationUri: "https://example.com/verify",
@@ -564,7 +678,7 @@ describe("Full Workflow", () => {
     awsesh.sso.startLogin = async () => ({
       verificationUri: "https://example.com", verificationUriComplete: "https://example.com",
       userCode: "ABC", deviceCode: "private", interval: 1, clientId: "private", clientSecret: "private",
-      expiresAt: new Date(Date.now() - 1), startUrl: sampleSession.startUrl,
+      expiresAt: new Date(Date.now() - 1000), startUrl: sampleSession.startUrl,
     });
     await workflow.startLogin("production");
     await expect(workflow.pollLogin("production")).rejects.toThrow("expired");

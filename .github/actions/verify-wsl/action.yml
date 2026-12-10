@@ -46,6 +46,4 @@ runs:
 
     - name: Verify packaged WSL workspace
       shell: pwsh
-      env:
-        AWSESH_REQUIRE_WSL: "1"
-      run: bun test packages/desktop/bridge/wsl.test.ts
+      run: cargo test --manifest-path packages/desktop/Cargo.toml --locked --target x86_64-pc-windows-msvc packaged_wsl_workspace -- --ignored

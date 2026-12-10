@@ -1,0 +1,22 @@
+[package]
+name = "sesh-command-service"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+license = "MIT"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4.6", features = ["derive"] }
+crossterm = { version = "0.29", default-features = false, features = ["events", "windows"] }
+icu_collator = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sesh-credentials = { path = "../sesh-credentials" }
+sesh-sso = { path = "../sesh-sso" }
+sesh-storage = { path = "../sesh-storage" }
+sesh-workflow = { path = "../sesh-workflow" }
+tempfile = "3"
+unicode-width = "0.2"

@@ -11,12 +11,9 @@
     ".": "./src/index.ts"
   },
   "scripts": {
-    "typecheck": "tsc --noEmit",
-    "build": "bun run ./script/build.ts"
-  },
-  "dependencies": {
-    "@aws-sdk/client-sso": "^3.1171.0",
-    "@aws-sdk/client-sso-oidc": "^3.1171.0"
+    "typecheck": "tsc --noEmit && tsc --project tsconfig.build.json --noEmit",
+    "build": "bun run ./script/build.ts",
+    "build:native": "bun run ./script/build-native.ts"
   },
   "devDependencies": {
     "@awsesh/script": "workspace:*",

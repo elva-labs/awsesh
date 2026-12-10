@@ -1,0 +1,10 @@
+[package]
+name = "sesh-profile-access"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+sesh-profiles = { path = "../sesh-profiles" }
+sesh-sso = { path = "../sesh-sso" }
+sesh-storage = { path = "../sesh-storage" }

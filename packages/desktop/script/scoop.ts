@@ -11,7 +11,10 @@ export interface ScoopManifest {
   bin: string[][]
   shortcuts: string[][]
   checkver: { github: string }
-  autoupdate: { architecture: Record<string, { url: string } | undefined> }
+  autoupdate: {
+    architecture: Record<string, { url: string } | undefined>
+    hash: { url: string }
+  }
 }
 
 /**
@@ -36,6 +39,7 @@ export function scoopManifest(version: string, hash: string): ScoopManifest {
     checkver: { github: `https://github.com/${repository}` },
     autoupdate: {
       architecture: { "64bit": { url: `https://github.com/${repository}/releases/download/v$version/${asset}` } },
+      hash: { url: "$baseurl/SHA256SUMS" },
     },
   }
 }

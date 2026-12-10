@@ -1,0 +1,410 @@
+mod activation;
+pub mod help;
+mod identity;
+mod platform;
+
+pub use platform::{
+    aws_directory, choose, copy_to_clipboard, display_collation, open_browser, run_picker_eval,
+};
+
+use anyhow::{Result, anyhow};
+use clap::{Args, CommandFactory, Parser, Subcommand, error::ErrorKind};
+use sesh_credentials::CredentialStore;
+use sesh_storage::{Session, Storage, TokenCache};
+use sesh_workflow::{SnapshotPaths, Workflow};
+
+#[derive(Parser)]
+#[command(name = "awsesh", args_override_self = true)]
+struct Arguments {
+    /// Output environment variables for shell eval.
+    #[arg(short = 'e', long, global = true, overrides_with = "no_eval")]
+    eval: bool,
+    #[arg(long, global = true, hide = true, overrides_with = "eval")]
+    no_eval: bool,
+    /// Open the AWS console for the active default profile.
+    #[arg(short, long, overrides_with = "no_browser")]
+    browser: bool,
+    /// Cancel an earlier --browser flag.
+    #[arg(long, overrides_with = "browser")]
+    no_browser: bool,
+    /// Legacy flag accepted for compatibility.
+    #[arg(long, global = true, overrides_with = "no_print_logs")]
+    print_logs: bool,
+    /// Legacy flag accepted for compatibility.
+    #[arg(long, global = true, overrides_with = "print_logs")]
+    no_print_logs: bool,
+    /// Legacy flag accepted for compatibility.
+    #[arg(long, global = true, overrides_with = "no_log_file")]
+    log_file: bool,
+    /// Legacy flag accepted for compatibility.
+    #[arg(long, global = true, overrides_with = "log_file")]
+    no_log_file: bool,
+    /// Legacy flag accepted for compatibility.
+    #[arg(long, global = true, value_parser = ["DEBUG", "INFO", "WARN", "ERROR"])]
+    log_level: Option<String>,
+    #[command(subcommand)]
+    command: Option<Command>,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    /// Authenticate with AWS SSO.
+    Auth(Auth),
+    /// Directly set credentials for a specific account and role.
+    Session {
+        /// Configured SSO session name.
+        sso_session: String,
+        /// AWS account name.
+        account_name: String,
+        /// IAM role name. If omitted, use the last role for this session and account.
+        role_name: Option<String>,
+        #[command(flatten)]
+        options: activation::Options,
+    },
+    /// Set AWS credentials for an account and role.
+    Set {
+        /// Configured SSO session name.
+        session: Option<String>,
+        /// AWS account to select.
+        account: Option<String>,
+        /// IAM role to select.
+        role: Option<String>,
+        /// Output the resulting credential metadata as JSON.
+        #[arg(short, long)]
+        json: bool,
+        #[command(flatten)]
+        options: activation::Options,
+    },
+    /// List active credentials.
+    Credentials {
+        /// Limit the list to a configured SSO session.
+        session: Option<String>,
+        /// Output as JSON.
+        #[arg(short, long)]
+        json: bool,
+        /// Include expired credentials.
+        #[arg(short, long)]
+        all: bool,
+    },
+    /// Show current AWS identity.
+    Whoami {
+        /// Output as JSON.
+        #[arg(short, long)]
+        json: bool,
+    },
+    /// Open the configuration directory in an editor.
+    Config,
+    /// Open the data directory in an editor.
+    Data,
+}
+
+#[derive(Args)]
+struct Auth {
+    /// Configured SSO session name.
+    session: Option<String>,
+    /// List configured SSO sessions.
+    #[arg(short, long)]
+    list: bool,
+    /// Delete an SSO session by name.
+    #[arg(short, long)]
+    delete: Option<String>,
+    /// Open the verification URL in a browser (default).
+    #[arg(long, overrides_with = "no_browser")]
+    browser: bool,
+    /// Skip opening a browser on headless hosts.
+    #[arg(long, overrides_with = "browser")]
+    no_browser: bool,
+}
+
+struct Context {
+    paths: SnapshotPaths,
+    storage: Storage,
+    credentials: CredentialStore,
+    workflow: Workflow,
+}
+
+impl Context {
+    fn new() -> Result<Self> {
+        let paths = SnapshotPaths::from_environment().map_err(anyhow::Error::msg)?;
+        let storage = Storage::new(&paths.config_dir, &paths.data_dir);
+        let config_dir = paths.config_dir.clone();
+        let resolve = move || aws_directory(&config_dir);
+        let credentials = CredentialStore::new(paths.data_dir.join("storage"), resolve.clone());
+        let workflow = Workflow::with_aws_directory(paths.clone(), resolve);
+        Ok(Self {
+            paths,
+            storage,
+            credentials,
+            workflow,
+        })
+    }
+
+    async fn login(
+        &self,
+        session: &Session,
+        explicit: bool,
+        browser: bool,
+        quiet: bool,
+    ) -> Result<TokenCache> {
+        if !explicit && let Some(token) = self.storage.get_token(&session.start_url)? {
+            return Ok(token);
+        }
+
+        let status = |message: &str| {
+            if quiet {
+                eprintln!("{message}");
+            } else {
+                platform::info(message);
+            }
+        };
+        let instructions = |message: &str| {
+            if quiet {
+                eprintln!("{message}");
+            } else {
+                println!("{message}");
+            }
+        };
+
+        if explicit {
+            status(&format!(
+                "Authenticating with session '{}'...",
+                platform::display(&session.name)
+            ));
+            status(&format!(
+                "Start URL: {}",
+                platform::display(&session.start_url)
+            ));
+            status(&format!(
+                "SSO Region: {}\n",
+                platform::display(&session.sso_region)
+            ));
+        } else {
+            status(&format!(
+                "\nAuthenticating with '{}'...",
+                platform::display(&session.name)
+            ));
+        }
+        let prompt = self.workflow.start_login(&session.name).await?;
+        if explicit {
+            status("Please visit the following URL and enter the code:\n");
+        } else {
+            instructions("");
+        }
+        instructions(&format!(
+            "  URL:  {}\n  Code: {}\n",
+            platform::display(&prompt.url),
+            platform::display(&prompt.code)
+        ));
+        if platform::copy_to_clipboard(&prompt.code) {
+            status(if explicit {
+                "Verification code copied to clipboard!\n"
+            } else {
+                "Verification code copied to clipboard"
+            });
+        }
+        let opened = browser && platform::open_browser(&prompt.url);
+        if explicit {
+            status(if opened {
+                "Opening browser...\n"
+            } else {
+                "Visit the URL above to authorize.\n"
+            });
+        } else if !opened {
+            status("Could not open a browser — visit the URL above to authorize.");
+        }
+
+        status("Waiting for authorization...");
+        loop {
+            match self.workflow.poll_login(&session.name).await {
+                Ok(progress) if !progress.complete => {}
+                Ok(_) => break,
+                Err(error) if explicit => return Err(anyhow!("Authentication failed: {error}")),
+                Err(error) => return Err(error),
+            }
+        }
+        if !explicit && !quiet {
+            status("Authenticated");
+        }
+        self.storage.get_token(&session.start_url)?.ok_or_else(|| {
+            anyhow!(
+                "No valid token found for '{}'.",
+                platform::display(&session.name)
+            )
+        })
+    }
+
+    async fn auth(&self, args: Auth) -> Result<i32> {
+        if args.list {
+            let sessions = self.storage.sessions()?;
+            if sessions.is_empty() {
+                platform::info("No SSO sessions configured.");
+                platform::info("Run 'awsesh auth' to create a new session.");
+            } else {
+                platform::info(&format!("Found {} SSO session(s):\n", sessions.len()));
+                for session in sessions {
+                    println!("  - {}", platform::display(&session.name));
+                    println!("    Start URL: {}", platform::display(&session.start_url));
+                    println!("    SSO Region: {}", platform::display(&session.sso_region));
+                    println!(
+                        "    Default Region: {}\n",
+                        platform::display(&session.default_region)
+                    );
+                }
+            }
+            return Ok(0);
+        }
+        if let Some(name) = args.delete.filter(|name| !name.is_empty()) {
+            let label = platform::display(&name);
+            if !self.storage.session_exists(&name)? {
+                return Ok(platform::failure(&format!(
+                    "SSO Session '{label}' does not exist."
+                )));
+            }
+            self.storage.remove_session(&name)?;
+            platform::success(&format!("SSO Session '{label}' deleted successfully."));
+            return Ok(0);
+        }
+        let Some(name) = args.session.filter(|name| !name.is_empty()) else {
+            let status = platform::failure("No SSO session specified.");
+            platform::info("Usage: awsesh auth <session>");
+            platform::info("   or: awsesh auth --list");
+            platform::info("\nTo create a new session, run 'awsesh' and follow the prompts.");
+            return Ok(status);
+        };
+        let Some(session) = self.storage.session(&name)? else {
+            let status = platform::failure(&format!(
+                "SSO Session '{}' not found.",
+                platform::display(&name)
+            ));
+            platform::info("Run 'awsesh auth --list' to see available sessions.");
+            return Ok(status);
+        };
+        let token = self.login(&session, true, !args.no_browser, false).await?;
+        platform::success("Authentication successful!");
+        platform::info(&format!(
+            "Token cached and will expire at {}",
+            platform::local_date(token.expires_at)
+        ));
+        Ok(0)
+    }
+}
+
+fn handles(args: &[String]) -> bool {
+    let mut root_action = false;
+    let mut command = None;
+    let mut log_level = false;
+    let mut help_flag = false;
+    let mut help_command = false;
+    for arg in args {
+        if log_level {
+            log_level = false;
+            continue;
+        }
+        match arg.as_str() {
+            "--" => break,
+            "--version" | "-v" => return false,
+            "--help" | "-h" => help_flag = true,
+            "--log-level" => log_level = true,
+            "--eval" | "-e" | "--browser" | "-b" => root_action = true,
+            _ if arg.starts_with('-') && !arg.starts_with("--") => {
+                root_action |= arg.contains(['b', 'e']);
+            }
+            _ if arg.starts_with('-') => {}
+            "help" if command.is_none() && !help_command => help_command = true,
+            _ if command.is_none() => command = Some(arg.as_str()),
+            _ => {}
+        }
+    }
+    if let Some(command) = command {
+        matches!(
+            command,
+            "auth" | "session" | "set" | "credentials" | "whoami" | "config" | "data"
+        )
+    } else {
+        root_action && !help_flag && !help_command
+    }
+}
+
+/// Run a legacy command with arguments excluding the executable name.
+/// Return `None` when the caller should dispatch the command.
+pub async fn run(args: &[String]) -> std::result::Result<Option<i32>, String> {
+    run_with_terminal_width(args, None).await
+}
+
+/// Run a legacy command with the terminal width available for help formatting.
+pub async fn run_with_terminal_width(
+    args: &[String],
+    columns: Option<u16>,
+) -> std::result::Result<Option<i32>, String> {
+    if !handles(args) {
+        return Ok(None);
+    }
+    let args = std::iter::once("awsesh").chain(args.iter().map(String::as_str));
+    let arguments = match Arguments::try_parse_from(args.clone()) {
+        Ok(arguments) => arguments,
+        Err(error) => {
+            if error.kind() == ErrorKind::DisplayHelp {
+                help::print(Arguments::command(), args, columns, false)
+                    .map_err(|error| error.to_string())?;
+                return Ok(Some(0));
+            }
+            error.print().map_err(|error| error.to_string())?;
+            return Ok(Some(1));
+        }
+    };
+    run_command(arguments)
+        .await
+        .map(Some)
+        .map_err(|error| format!("{error:#}"))
+}
+
+async fn run_command(args: Arguments) -> Result<i32> {
+    let context = Context::new()?;
+    match args.command {
+        Some(Command::Auth(auth)) => context.auth(auth).await,
+        Some(Command::Session {
+            sso_session,
+            account_name,
+            role_name,
+            options,
+        }) => activation::direct(
+            &context,
+            sso_session,
+            account_name,
+            role_name,
+            options,
+            args.eval,
+        )
+        .await
+        .map_err(|error| anyhow!("Failed to set credentials: {error}")),
+        Some(Command::Set {
+            session,
+            account,
+            role,
+            json,
+            options,
+        }) => {
+            activation::set(
+                &context,
+                activation::SetRequest {
+                    session,
+                    account,
+                    role,
+                    options,
+                    eval: args.eval,
+                    json,
+                },
+            )
+            .await
+        }
+        Some(Command::Credentials { session, json, all }) => {
+            identity::list(&context, session.as_deref(), json, all)
+        }
+        Some(Command::Whoami { json }) => identity::whoami(&context, json),
+        Some(Command::Config) => platform::open_path("config", &context.paths.config_dir),
+        Some(Command::Data) => platform::open_path("data", &context.paths.data_dir),
+        None if args.browser => identity::open_default(&context),
+        None if args.eval => run_picker_eval(None),
+        None => Ok(0),
+    }
+}

@@ -17,6 +17,7 @@ describe("scoopManifest", () => {
     expect(manifest.autoupdate.architecture["64bit"]?.url).toBe(
       "https://github.com/elva-labs/awsesh/releases/download/v$version/awsesh-desktop-win32-x64.zip",
     )
+    expect(manifest.autoupdate.hash.url).toBe("$baseurl/SHA256SUMS")
   })
 
   test("rejects an invalid hash or version", () => {

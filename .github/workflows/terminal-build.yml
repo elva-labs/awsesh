@@ -1,0 +1,403 @@
+name: Terminal builds
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        description: Source commit to build
+        required: true
+        type: string
+      upload:
+        description: Upload the verified terminal archives for release packaging
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: ${{ matrix.package }}
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - package: awsesh-linux-arm64
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            archive: tar.gz
+            architecture: arm64
+            emulator: qemu-aarch64
+            cpu: cortex-a53
+          - package: awsesh-linux-x64
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            architecture: x64
+          - package: awsesh-linux-x64-baseline
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-gnu
+            archive: tar.gz
+            architecture: x64
+            emulator: qemu-x86_64
+            cpu: Nehalem
+          - package: awsesh-linux-arm64-musl
+            runner: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-musl
+            archive: tar.gz
+            architecture: arm64
+            emulator: qemu-aarch64
+            cpu: cortex-a53
+          - package: awsesh-linux-x64-musl
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            architecture: x64
+          - package: awsesh-linux-x64-baseline-musl
+            runner: ubuntu-24.04
+            target: x86_64-unknown-linux-musl
+            archive: tar.gz
+            architecture: x64
+            emulator: qemu-x86_64
+            cpu: Nehalem
+          - package: awsesh-darwin-arm64
+            runner: macos-15
+            target: aarch64-apple-darwin
+            archive: zip
+          - package: awsesh-darwin-x64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: zip
+          - package: awsesh-darwin-x64-baseline
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            archive: zip
+          - package: awsesh-windows-x64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            archive: zip
+          - package: awsesh-windows-x64-baseline
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            archive: zip
+    defaults:
+      run:
+        shell: bash
+    env:
+      TERMINAL_PACKAGE: ${{ matrix.package }}
+      RUST_TARGET: ${{ matrix.target }}
+      TERMINAL_ARCHIVE: packages/awsesh/dist/${{ matrix.package }}.${{ matrix.archive }}
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - uses: mlugg/setup-zig@v2
+        if: startsWith(matrix.target, 'x86_64-unknown-linux-')
+        with:
+          version: "0.15.2"
+
+      - name: Install Rust toolchain
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --target "$RUST_TARGET"
+          rustup default 1.99.0
+
+      - name: Install ARM64 musl toolchain
+        if: matrix.target == 'aarch64-unknown-linux-musl'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y musl-tools
+
+      - name: Install dependencies
+        run: bun install --frozen-lockfile
+
+      - name: Build and package Rust terminal
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        run: bun run --cwd packages/awsesh build --target "$TERMINAL_PACKAGE" --archive --skip-install
+
+      - name: Build and package GNU ARM64 terminal on glibc 2.17
+        if: matrix.target == 'aarch64-unknown-linux-gnu'
+        run: |
+          build_home=$(mktemp -d)
+          trap 'rm -rf "$build_home"' EXIT
+          docker run --rm --user "$(id -u):$(id -g)" --workdir /source \
+            --volume "$PWD:/source" --volume "$build_home:/build" \
+            --volume "$(command -v bun):/usr/local/bin/bun:ro" \
+            --env HOME=/build --env RUSTUP_INIT_SKIP_SUDO_CHECK=yes --env TERMINAL_PACKAGE \
+            quay.io/pypa/manylinux2014_aarch64@sha256:0cc97fd7dd03b7cc3165d195da5740db842514d4759238b9c33bafefd27529f5 \
+            bash -o pipefail -ec '
+              export PATH="$HOME/.cargo/bin:/opt/python/cp311-cp311/bin:$PATH"
+              curl -fsSL https://sh.rustup.rs | sh -s -- --default-toolchain 1.99.0 --profile minimal --no-modify-path -y
+              bun run --cwd packages/awsesh build --target "$TERMINAL_PACKAGE" --archive --skip-install
+            '
+
+      - name: Install Linux CPU emulator
+        if: matrix.emulator != ''
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y qemu-user
+
+      - name: Verify the packaged executable
+        env:
+          TERMINAL_ARCHITECTURE: ${{ matrix.architecture }}
+          TERMINAL_EMULATOR: ${{ matrix.emulator }}
+          TERMINAL_CPU: ${{ matrix.cpu }}
+        run: |
+          fixture=$(mktemp -d)
+          trap 'rm -rf "$fixture"' EXIT
+          case "$RUNNER_OS" in
+            Linux)
+              tar -xzf "$TERMINAL_ARCHIVE" -C "$fixture"
+              binary="$fixture/awsesh"
+              python3 packages/scripts/verify-linux-elf.py abi "$TERMINAL_ARCHITECTURE" "$binary"
+              if [[ "$TERMINAL_CPU" != "" ]]; then
+                python3 packages/scripts/verify-linux-elf.py cpu-notes "$TERMINAL_ARCHITECTURE" "$binary"
+              fi
+              headers=$(readelf --wide --program-headers "$binary")
+              dynamic=$(readelf --wide --dynamic "$binary")
+              if [[ "$RUST_TARGET" == *-musl ]]; then
+                [[ "$headers" != *INTERP* && "$dynamic" != *NEEDED* ]]
+              else
+                [[ "$headers" == *INTERP* ]]
+                grep -Fq 'Shared library: [libc.so.6]' <<< "$dynamic"
+              fi
+              ;;
+            macOS)
+              unzip -q "$TERMINAL_ARCHIVE" -d "$fixture"
+              binary="$fixture/awsesh"
+              codesign --verify --strict "$binary"
+              ;;
+            Windows)
+              python -m zipfile -e "$TERMINAL_ARCHIVE" "$fixture"
+              binary="$fixture/awsesh.exe"
+              ;;
+          esac
+
+          command=("$binary")
+          if [[ -n "$TERMINAL_EMULATOR" ]]; then
+            command=("$TERMINAL_EMULATOR" -cpu "$TERMINAL_CPU" "$binary")
+          fi
+          mkdir "$fixture/home"
+          runtime_fixture="$fixture"
+          packaged_binary="$binary"
+          if [[ "$RUNNER_OS" == Windows ]]; then
+            runtime_fixture=$(cygpath -am "$fixture")
+            packaged_binary=$(cygpath -am "$binary")
+          fi
+          isolated=(
+            env -i PATH="$PATH" SYSTEMROOT="${SYSTEMROOT:-}" HOME="$runtime_fixture/home" USERPROFILE="$runtime_fixture/home"
+            XDG_CONFIG_HOME="$runtime_fixture/config" XDG_DATA_HOME="$runtime_fixture/data"
+            APPDATA="$runtime_fixture/config" LOCALAPPDATA="$runtime_fixture/data"
+            TMPDIR="$runtime_fixture" TMP="$runtime_fixture" TEMP="$runtime_fixture"
+          )
+          verify() {
+            "${isolated[@]}" "${command[@]}" "$@"
+          }
+          expected=$(bun -p 'require("./package.json").version')
+          [[ "$(verify --version | tr -d '\r')" == "$expected" ]]
+          verify --help
+          [[ "$(verify sessions --json | tr -d '\r')" == '[]' ]]
+          if [[ "$RUNNER_OS" != Windows ]]; then
+            "${isolated[@]}" TERM=xterm-256color AWS_ENDPOINT_URL=http://127.0.0.1:1 \
+              python3 - "$TERMINAL_EMULATOR" "${command[@]}" <<'PY'
+          import errno
+          import fcntl
+          import hashlib
+          import json
+          import os
+          from pathlib import Path
+          import pty
+          import select
+          import signal
+          import struct
+          import subprocess
+          import sys
+          import termios
+          import time
+
+          emulator, *command = sys.argv[1:]
+          config = Path(os.environ["XDG_CONFIG_HOME"]) / "awsesh"
+
+          def picker(arguments, exercise, capture=False):
+              master, slave = pty.openpty()
+              def resize(rows, columns):
+                  fcntl.ioctl(master, termios.TIOCSWINSZ, struct.pack("HHHH", rows, columns, 0, 0))
+              resize(32, 120)
+              output = subprocess.PIPE if capture else slave
+              with subprocess.Popen([*command, *arguments], stdin=slave, stdout=output, stderr=slave) as terminal:
+                  os.close(slave)
+                  screen = bytearray()
+                  def drain_until(ready, seconds=15):
+                      deadline = time.monotonic() + seconds
+                      while not ready() and time.monotonic() < deadline:
+                          if not select.select([master], [], [], 0.1)[0]:
+                              continue
+                          try:
+                              data = os.read(master, 8192)
+                          except OSError as error:
+                              if error.errno != errno.EIO:
+                                  raise
+                              break
+                          if not data:
+                              break
+                          screen.extend(data)
+
+                  def expect_screen(*texts):
+                      encoded = [text.encode() for text in texts]
+                      drain_until(lambda: all(text in screen for text in encoded))
+                      missing = [text for text in texts if text.encode() not in screen]
+                      if missing:
+                          raise AssertionError(f"Picker did not render {missing}: {screen[-2000:]!r}")
+                      screen.clear()
+
+                  def send(keys):
+                      os.write(master, keys)
+
+                  def resize_picker(rows, columns):
+                      resize(rows, columns)
+                      terminal.send_signal(signal.SIGWINCH)
+
+                  try:
+                      exercise(expect_screen, send, resize_picker)
+                      drain_until(lambda: terminal.poll() is not None, 5)
+                      if terminal.wait(timeout=1) != 0:
+                          raise AssertionError(f"The picker failed to exit cleanly: {screen[-2000:]!r}")
+                      if capture and terminal.stdout.read() != b"":
+                          raise AssertionError("A cancelled picker must leave stdout empty")
+                  finally:
+                      if terminal.poll() is None:
+                          terminal.kill()
+                      os.close(master)
+
+          def empty_sessions(expect_screen, send, _resize):
+              expect_screen("AWS SSO Sessions", "No SSO sessions configured")
+              send(b"\x1b")
+
+          picker(["tui"], empty_sessions)
+          if not emulator:
+              picker(["--eval"], empty_sessions, capture=True)
+
+          config.mkdir(parents=True, exist_ok=True)
+          (config / "config.json").write_text(json.dumps({"keybinds": {"select": ["ctrl+g"]}}))
+          name = "Lantmännen / 東京"
+
+          def edit_sessions(expect_screen, send, resize):
+              expect_screen("AWS SSO Sessions", "No SSO sessions configured")
+              send(b"a")
+              expect_screen("Add SSO Session", "Session Name")
+              resize(21, 95)
+              expect_screen("Add SSO Session", "Organization")
+              send(name.encode() + b"\texample")
+              send(b"\r")
+              expect_screen("example.awsapps.com/start")
+              if list((config / "sessions").glob("**/*.json")):
+                  raise AssertionError("Enter saved the form despite the remapped binding")
+              send(b"\x07")
+              expect_screen("refresh accounts or use roles")
+              send(b"\x1b")
+              expect_screen("SSO Sessions", "1 sessions")
+              send(b"e")
+              expect_screen("Edit SSO Session")
+              send(b" renamed\x07")
+              expect_screen("SSO session updated.")
+              send(b"\x1b")
+
+          picker(["tui"], edit_sessions)
+          listing = subprocess.check_output([*command, "sessions", "--json"])
+          sessions = json.loads(listing)
+          if [session["name"] for session in sessions] != [name + " renamed"]:
+              raise AssertionError(f"Unicode session was not saved and renamed: {sessions!r}")
+
+          name += " renamed"
+          storage = Path(os.environ["XDG_DATA_HOME"]) / "awsesh/storage"
+          accounts = storage / "accounts/by-name"
+          accounts.mkdir(parents=True, exist_ok=True)
+          cache_key = hashlib.sha256(name.encode()).hexdigest()
+          session = sessions[0]
+          sign_in = "fixture-sign-in"
+          start_url = session["startUrl"]
+          token = storage / f"token/{hashlib.sha256(start_url.encode()).hexdigest()[:16]}.json"
+          token.parent.mkdir(parents=True, exist_ok=True)
+          token.write_text(json.dumps({
+              "startUrl": start_url, "token": "fixture-token",
+              "signInId": sign_in, "expiresAt": "2099-12-31T12:34:00.000Z",
+          }))
+          scope = json.dumps([start_url, session["ssoRegion"], sign_in], separators=(",", ":"))
+          (accounts / f"{cache_key}.json").write_text(json.dumps({
+              "lastUpdated": 0,
+              "roleScope": hashlib.sha256(scope.encode()).hexdigest(),
+              "accounts": [
+                  {"name": "Beacon", "accountId": "123456789011"},
+                  {"name": "FilteredTarget", "accountId": "123456789012"},
+                  {"name": "Fleet Pórtal", "accountId": "987654321098",
+                   "roles": ["Ops::Nordic", "Read Översikt", "Översikt"], "rolesLoaded": True},
+              ],
+          }))
+          layout_file = storage / "preference/account-layout.json"
+          layout_file.write_text(json.dumps({name: {
+              "pinned": ["123456789011"],
+              "groups": {
+                  "123456789011": "Favorites",
+                  "123456789012": "Favorites",
+                  "987654321098": "Ops::Nordic",
+              },
+              "collapsed": ["Favorites", "Ops::Nordic"],
+          }}))
+          (config / "config.json").write_text(json.dumps({
+              "keybinds": {"select": ["ctrl+g"], "nav_down": ["p"], "filter": ["f"]},
+          }))
+
+          def grouped_accounts(expect_screen, send, _resize):
+              expect_screen("Beacon", "Ops::Nordic", "3 accounts")
+              send(b"p\x07")
+              expect_screen("FilteredTarget")
+              send(b"ffleetportal")
+              expect_screen("987654321098")
+              send(b"\x07r")
+              expect_screen("Select Role")
+              send(b"over")
+              expect_screen("over")
+              send(b"\x07")
+              expect_screen("Preferred role set to")
+              send(b"\x03")
+
+          picker(["tui", name], grouped_accounts)
+          if json.loads(layout_file.read_text())[name]["collapsed"] != ["Ops::Nordic"]:
+              raise AssertionError("Group navigation and filtering changed the wrong collapsed section")
+          preferred = json.loads((storage / "preference/preferred-roles.json").read_text())
+          if preferred[name]["987654321098"] != "Översikt":
+              raise AssertionError("Filtering the role chooser did not save the selected accented role")
+
+          (config / "sessions/aland.json").write_text(json.dumps({**session, "name": "Åland"}))
+
+          def command_prompt(expect_screen, send, _resize):
+              expect_screen("Select SSO session", "> 1. Lantmännen")
+              send(b"\x1b[B")
+              expect_screen("> 2. Åland")
+              send(b"\x1b")
+
+          picker(["set", "--json"], command_prompt, capture=True)
+          print("The packaged picker passed session editing and grouped account navigation checks")
+          PY
+          fi
+          if [[ -z "$TERMINAL_EMULATOR" ]]; then
+            "${isolated[@]}" AWSESH_CLI_BINARY="$packaged_binary" \
+              bun test ./packages/awsesh/test/cli-integration.test.ts
+          fi
+
+      - name: Upload terminal archive
+        if: inputs.upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: terminal-release-${{ matrix.package }}
+          path: ${{ env.TERMINAL_ARCHIVE }}
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true

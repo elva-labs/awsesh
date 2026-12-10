@@ -1,6 +1,7 @@
 # @awsesh/core
 
 AWS SSO session management SDK for Node.js 20+ and Bun.
+The package uses a Node-API addon to call the shared Rust SDK.
 
 ## Installation
 
@@ -54,11 +55,31 @@ For a complete working example, see [awsesh-sdk-example](https://github.com/elva
 
 ## API Reference
 
+### `readNativeSnapshot()`
+
+```typescript
+import { readNativeSnapshot } from "@awsesh/core"
+
+const snapshot = await readNativeSnapshot()
+```
+
+Reads the shared Rust core's startup snapshot as a JavaScript value. Each call
+uses the process's current `XDG_CONFIG_HOME` and `XDG_DATA_HOME`, or the home
+directory defaults. Sessions follow the consuming runtime's directory traversal
+order. Use `createWorkflow(awsesh).snapshot()` for sessions selected by name or
+directories provided through `createAwsesh()`.
+
+The native addon is loaded on the first call. A package with a matching prebuild
+runs on Node.js 20+ or Bun without the `awsesh` executable, Cargo, a compiler, or
+an install script. Native operations require a prebuild for the current platform.
+
 ### `createWorkflow(awsesh)`
 
 Presentation-independent operations for interactive clients, including the native
-macOS app. Workflow results contain display metadata, never AWS credentials or
-access tokens. All methods are asynchronous.
+macOS app. Pass an `Awsesh` instance or a structurally compatible implementation.
+Workflow operations call its methods, including replacements installed after
+the workflow is created. Workflow results contain
+display metadata, never AWS credentials or access tokens. All methods are asynchronous.
 
 ```typescript
 import { createAwsesh, createWorkflow } from "@awsesh/core"
@@ -76,8 +97,8 @@ Available operations: `snapshot`, `selectSession` (optional force refresh),
 `saveSession` (optional create-only flag), `removeSession`, `startLogin`,
 `pollLogin`, `cancelLogin`, `loadRoles`, `preferRole`, `setRegion`, `setProfile`,
 `pinAccount`, `setAccountGroup`, `renameAccountGroup`, `removeAccountGroup`,
-`collapseAccountGroup`, `assumeRole`, `consoleUrl`, `clearCredential`, `signOut`,
-and `setAppearance`.
+`collapseAccountGroup`, `assumeRole`, `renewCredential`, `assumeAccessSet`,
+`consoleUrl`, `clearCredential`, `clearAllCredentials`, and `signOut`.
 
 The five account layout operations are also available under `workflow.layout`.
 They return the persisted `AccountLayout` without rebuilding a snapshot. The
@@ -86,8 +107,7 @@ returns the persisted layout, while `accountLayout.update` still returns `Promis
 
 Snapshots include sessions and their authentication status, cached accounts with
 role/region/profile preferences and their pin and group, the session's collapsed
-groups, active credential metadata, last selection/session,
-and the desktop appearance preference (`system`, `light`, or `dark`).
+groups, active credential metadata, and the last selection and session.
 `signOut` removes local tokens and tracked credential profiles, not browser sessions.
 
 ### `createAwsesh(options)`
@@ -600,6 +620,19 @@ await storage.write("key", { data: "value" })
 const data = await storage.read("key")
 ```
 
+`AWSClient` supports endpoint overrides through `AWS_ENDPOINT_URL_SSO`,
+`AWS_ENDPOINT_URL_SSO_OIDC`, or `AWS_ENDPOINT_URL`, and shared config endpoints
+in the selected `AWS_PROFILE`. Set `AWS_IGNORE_CONFIGURED_ENDPOINT_URLS=true`
+to disable endpoint overrides. The transport honors FIPS and dual-stack
+endpoint selection, `AWS_MAX_ATTEMPTS`, proxy variables, and CA bundles.
+`listAccountRoles` accepts an `AbortSignal`.
+Service errors expose AWS names, response fields, and `$metadata`. Modeled
+errors carry the same Smithy shape IDs as the AWS SDK, so current AWS SDK
+`instanceof` checks work without an AWS SDK dependency. Prototype identity and
+the AWS SDK's raw `$response` object are unavailable. The Rust HTTP client's
+connection errors, retry timing, and adaptive retry behavior differ from the
+AWS JavaScript SDK.
+
 ---
 
 ## Types
@@ -621,3 +654,26 @@ import type {
   LastSetCredential,
 } from "@awsesh/core"
 ```
+
+## Building SDK prebuilds
+
+From `packages/core`, build each addon on a runner with the matching Rust target
+and linker. Use a glibc baseline compatible with the supported Linux runtimes.
+For musl targets, compile the shared library with
+`RUSTFLAGS="-C target-feature=-crt-static"`.
+
+```sh
+bun run build:native aarch64-apple-darwin /absolute/path/to/prebuilds
+```
+
+The script lists accepted targets when run without arguments. Collect the
+resulting `.node` files from the target builds in one directory outside `dist`,
+then assemble and pack the SDK:
+
+```sh
+AWSESH_CORE_PREBUILDS=/absolute/path/to/prebuilds bun run build
+cd dist
+npm pack --ignore-scripts
+```
+
+The archive must contain the supplied prebuilds for its supported platforms.

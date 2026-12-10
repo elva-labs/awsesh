@@ -1,6 +1,7 @@
-use crate::{Request, Sesh, Tx};
-use serde::Deserialize;
-use serde_json::{Value, json};
+use crate::{Sesh, Tx, updater_install, updater_release};
+use anyhow::Result;
+use serde_json::json;
+use std::sync::mpsc::{self, Sender};
 
 /// The running release, including any `-beta.N` suffix.
 pub const VERSION: &str = match option_env!("AWSESH_RELEASE_VERSION") {
@@ -13,22 +14,12 @@ const CHECK_INTERVAL: f64 = 6. * 60. * 60.;
 /// gives up after two minutes, so this must stay well below that.
 const RESTART_GRACE: f64 = 10.;
 
-#[derive(Clone, Deserialize)]
+#[derive(Clone)]
 pub struct Release {
     pub version: String,
     pub url: String,
     /// The package-manager command that updates this installation, when Sesh must not.
     pub command: Option<String>,
-}
-
-#[derive(Deserialize)]
-struct Check {
-    supported: bool,
-    available: bool,
-    version: Option<String>,
-    url: Option<String>,
-    #[serde(default)]
-    command: Option<String>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -37,8 +28,73 @@ enum Job {
     Install,
 }
 
+#[derive(Debug, PartialEq)]
+pub enum Operation {
+    Check,
+    Install(String),
+}
+
+pub struct Request {
+    pub id: u64,
+    pub operation: Operation,
+}
+
+pub enum Response {
+    Checked(Result<updater_release::Check>),
+    Installed(Result<()>),
+}
+
+pub enum Event {
+    Ready,
+    Complete(u64, Response),
+}
+
+fn runtime_error(error: &std::io::Error) -> anyhow::Error {
+    anyhow::anyhow!("Cannot start update worker: {error}")
+}
+
+pub fn start_worker(respond: impl Fn(Event) -> bool + Send + 'static) -> Sender<Request> {
+    let (sender, requests) = mpsc::channel::<Request>();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build();
+        if runtime.is_ok() && !respond(Event::Ready) {
+            return;
+        }
+        while let Ok(request) = requests.recv() {
+            let result = match request.operation {
+                Operation::Check => Response::Checked(
+                    runtime
+                        .as_ref()
+                        .map_err(runtime_error)
+                        .and_then(|runtime| runtime.block_on(updater_release::check(VERSION))),
+                ),
+                Operation::Install(version) => Response::Installed(
+                    runtime
+                        .as_ref()
+                        .map_err(runtime_error)
+                        .and_then(|runtime| runtime.block_on(updater_install::install(&version))),
+                ),
+            };
+            if !respond(Event::Complete(request.id, result)) {
+                break;
+            }
+        }
+    });
+    sender
+}
+
+enum Startup {
+    AwaitingWorker,
+    AwaitingWindow,
+    Confirmed,
+}
+
 pub struct Updates {
+    pub sender: Option<Sender<Request>>,
     job: Option<(u64, Job)>,
+    startup: Startup,
     pub available: Option<Release>,
     pub checked: bool,
     pub supported: bool,
@@ -50,7 +106,9 @@ pub struct Updates {
 impl Default for Updates {
     fn default() -> Self {
         Self {
+            sender: None,
             job: None,
+            startup: Startup::AwaitingWorker,
             available: None,
             checked: false,
             supported: true,
@@ -62,8 +120,26 @@ impl Default for Updates {
 }
 
 impl Updates {
-    pub fn checking(&self) -> bool {
-        matches!(self.job, Some((_, Job::Check { .. })))
+    pub fn worker_ready(&mut self) {
+        if matches!(self.startup, Startup::AwaitingWorker) {
+            self.startup = Startup::AwaitingWindow;
+        }
+    }
+
+    pub fn confirm_startup(&mut self, preview: bool, window_open: bool) -> bool {
+        if preview || !window_open || !matches!(self.startup, Startup::AwaitingWindow) {
+            return false;
+        }
+        self.startup = Startup::Confirmed;
+        true
+    }
+
+    pub fn can_check(&self) -> bool {
+        self.supported && self.job.is_none() && !self.restarting
+    }
+
+    pub fn can_install(&self) -> bool {
+        self.can_check() && self.available.is_some()
     }
 
     pub fn installing(&self) -> bool {
@@ -79,7 +155,7 @@ impl Updates {
                 Some(release) => format!("Downloading Sesh {}…", release.version),
                 None => "Downloading update…".into(),
             }
-        } else if self.checking() {
+        } else if matches!(self.job, Some((_, Job::Check { .. }))) {
             "Checking for updates…".into()
         } else if !self.supported {
             "Automatic updates are not available on this platform".into()
@@ -100,19 +176,13 @@ impl Updates {
 }
 
 impl Sesh {
-    /// Sends a request the helper runs concurrently; its reply arrives as a background event.
-    fn send_update_request(&mut self, operation: &'static str, args: Value, job: Job) -> bool {
+    fn send_update_request(&mut self, operation: Operation, job: Job) -> bool {
         let id = self.next_id();
-        let sent = self.sender.as_ref().is_some_and(|sender| {
-            sender
-                .send(Request {
-                    id,
-                    operation,
-                    args,
-                    form: None,
-                })
-                .is_ok()
-        });
+        let sent = self
+            .updates
+            .sender
+            .as_ref()
+            .is_some_and(|sender| sender.send(Request { id, operation }).is_ok());
         if sent {
             self.updates.job = Some((id, job));
         }
@@ -120,7 +190,13 @@ impl Sesh {
     }
 
     pub fn check_for_updates(&mut self, manual: bool) {
-        if self.preview || self.updates.job.is_some() || self.updates.restarting {
+        if self.preview
+            || !self.updates.can_check()
+            || self
+                .form
+                .as_ref()
+                .is_some_and(|form| form.operation == "installUpdate")
+        {
             return;
         }
         self.updates.due = self.clock + CHECK_INTERVAL;
@@ -128,24 +204,19 @@ impl Sesh {
             self.error = false;
             self.message.clear();
         }
-        if !self.send_update_request(
-            "checkUpdate",
-            json!({"version": VERSION}),
-            Job::Check { manual },
-        ) && manual
-        {
+        if !self.send_update_request(Operation::Check, Job::Check { manual }) && manual {
             self.error = true;
-            self.message = "SDK worker stopped. Restart Sesh.".into();
+            self.message = "Update worker stopped. Restart Sesh.".into();
         }
     }
 
-    pub fn install_update(&mut self, tx: &mut Tx) {
+    pub fn offer_update_install(&mut self, tx: &mut Tx) {
+        if self.preview || !self.updates.can_install() {
+            return;
+        }
         let Some(release) = self.updates.available.clone() else {
             return;
         };
-        if self.preview || self.updates.job.is_some() || self.updates.restarting {
-            return;
-        }
         self.error = false;
         if let Some(command) = release.command {
             self.message =
@@ -154,92 +225,130 @@ impl Sesh {
             return;
         }
         self.message.clear();
-        let args = json!({"version": release.version, "pid": std::process::id()});
-        if !self.send_update_request("installUpdate", args, Job::Install) {
+        self.show_form(
+            &format!("Update to Sesh {}?", release.version),
+            "Sesh will download the update and restart when it is ready.",
+            vec![],
+            "installUpdate",
+            json!({"version": release.version}),
+            tx,
+        );
+    }
+
+    pub fn install_confirmed_update(&mut self, version: &str) {
+        if self.preview
+            || !self.updates.can_install()
+            || !self
+                .updates
+                .available
+                .as_ref()
+                .is_some_and(|release| release.version == version && release.command.is_none())
+        {
+            return;
+        }
+        self.form = None;
+        self.error = false;
+        self.message.clear();
+        if !self.send_update_request(Operation::Install(version.into()), Job::Install) {
             self.error = true;
-            self.message = "SDK worker stopped. Restart Sesh.".into();
+            self.message = "Update worker stopped. Restart Sesh.".into();
         }
     }
 
-    /// Applies a helper reply that belongs to an update job. Returns false for other replies.
-    pub fn update_event(&mut self, id: u64, result: &anyhow::Result<Value>) -> bool {
+    pub fn update_event(&mut self, id: u64, result: Response) {
         let Some((_, job)) = self.updates.job.filter(|(pending, _)| *pending == id) else {
-            return false;
+            return;
         };
         self.updates.job = None;
         match (job, result) {
-            (Job::Check { manual }, Ok(value)) => {
-                match serde_json::from_value::<Check>(value.clone()) {
-                    Ok(check) => {
-                        self.updates.checked = true;
-                        self.updates.supported = check.supported;
-                        self.updates.available = match (check.available, check.version, check.url) {
-                            (true, Some(version), Some(url)) => Some(Release {
-                                version,
-                                url,
-                                command: check.command,
-                            }),
-                            _ => None,
-                        };
-                        if manual && self.updates.available.is_none() {
-                            self.message = self.updates.status();
-                        }
-                    }
-                    Err(error) if manual => {
-                        self.error = true;
-                        self.message = format!("Invalid update information: {error}");
-                    }
-                    Err(_) => {}
+            (Job::Check { manual }, Response::Checked(Ok(check))) => {
+                self.updates.checked = true;
+                self.updates.supported = check.supported;
+                self.updates.available = match (check.available, check.version, check.url) {
+                    (true, Some(version), Some(url)) => Some(Release {
+                        version,
+                        url,
+                        command: check.command,
+                    }),
+                    _ => None,
+                };
+                if manual && self.updates.available.is_none() {
+                    self.message = self.updates.status();
                 }
             }
-            (Job::Check { manual: true }, Err(error)) => {
+            (Job::Check { manual: true }, Response::Checked(Err(error))) => {
                 self.error = true;
                 self.message = format!("Cannot check for updates: {error}");
             }
-            (Job::Check { manual: false }, Err(_)) => {}
-            (Job::Install, Ok(_)) => {
+            (Job::Install, Response::Installed(Ok(()))) => {
                 self.updates.restarting = true;
                 self.updates.restart_due = self.clock + RESTART_GRACE;
                 self.message = self.updates.status();
                 self.flush_preferences();
             }
-            (Job::Install, Err(error)) => {
+            (Job::Install, Response::Installed(Err(error))) => {
                 self.error = true;
                 self.message = format!("Cannot install the update: {error}");
             }
-        }
-        true
-    }
-
-    pub fn update_disconnected(&mut self) {
-        if self
-            .updates
-            .job
-            .take()
-            .is_some_and(|(_, job)| job != Job::Check { manual: false })
-        {
-            self.error = true;
-            self.message = "The SDK helper stopped unexpectedly. Restart Sesh.".into();
+            _ => {}
         }
     }
 
     /// Runs scheduled checks and quits once a staged update is waiting for Sesh to exit.
     pub fn poll_updates(&mut self, tx: &mut Tx) -> bool {
+        if self
+            .updates
+            .confirm_startup(self.preview, self.window.is_some())
+        {
+            updater_install::confirm_launch();
+        }
         if self.updates.restarting {
             if !self.appearance_pending.is_empty() {
                 self.appearance_due = Some(self.clock);
             }
-            let settled =
-                !self.busy() && self.appearance_due.is_none() && self.preferences.is_empty();
+            let settled = !self.busy()
+                && self.account_refreshes.is_empty()
+                && self.appearance_due.is_none()
+                && self.preferences.is_empty();
             if settled || self.clock >= self.updates.restart_due {
                 self.quit(tx);
+                return true;
             }
             return false;
         }
-        if !self.preview && self.updates.job.is_none() && self.clock >= self.updates.due {
+        if self.updates.can_check() && self.clock >= self.updates.due {
             self.check_for_updates(false);
-            return true;
+            return self.updates.job.is_some();
         }
         false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn native_worker_reports_readiness_and_routes_install_failures_by_id() {
+        let (events, replies) = mpsc::channel();
+        let worker = start_worker(move |event| events.send(event).is_ok());
+        let receive = || replies.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(matches!(receive(), Event::Ready));
+        for id in [83, 7] {
+            worker
+                .send(Request {
+                    id,
+                    operation: Operation::Install("invalid-release".into()),
+                })
+                .unwrap();
+        }
+        for expected in [83, 7] {
+            let Event::Complete(id, Response::Installed(Err(error))) = receive() else {
+                panic!("expected an installation error from the native worker");
+            };
+            assert_eq!(id, expected);
+            assert!(error.to_string().contains("MAJOR.MINOR.PATCH"));
+        }
     }
 }

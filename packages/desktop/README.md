@@ -37,16 +37,20 @@ exists, the sidebar and Settings offer **Update and restart**, which is also in
 the command palette. Stable builds follow the latest stable release; beta
 builds also see newer betas.
 
-The SDK helper downloads the platform archive, rejects it unless it matches the
-release's `SHA256SUMS`, and on macOS also requires a valid Developer ID
-signature from the same team that passes Gatekeeper. Sesh then quits, and a
-separate script waits for it to exit, swaps the new files in and starts Sesh
-again. macOS replaces the whole `Sesh.app`; Windows replaces the files inside
-the install folder. The previous version is kept until the new one starts and
-its SDK helper reports in. If a step fails, or the new version has not started
-within a minute, the script restores the previous version and starts it
-instead. The script logs to `sesh-update.log` in the user's temporary
-directory.
+After confirmation, a native worker downloads the platform archive and checks
+it against the release's `SHA256SUMS`. Checks and installation do not use the
+AWS workspace, even when WSL is selected. On macOS, the staged bundle must have
+the expected identifier, executable and release version, pass signature and
+Gatekeeper verification, and match the installed signing team when one is present.
+
+Sesh flushes preferences and quits. A separate script then replaces the whole
+`Sesh.app` on macOS or the packaged files in the portable folder on Windows.
+Windows PowerShell acknowledges the handoff before Sesh quits and relaunches
+Sesh through Explorer. The previous files are kept until the new application
+confirms its version-specific launch marker. If replacement or launch fails,
+or startup is not confirmed within a minute, the script attempts to restore
+and relaunch the previous version. See `sesh-update.log` in the user's temporary
+directory for the outcome.
 
 Homebrew and portable installs update in the app. The cask declares
 `auto_updates`, so `brew upgrade` leaves a self-updated app alone. Sesh never
@@ -55,6 +59,14 @@ and `scoop-install.json` next to itself, it shows `scoop update awsesh-desktop` 
 the command instead. If Sesh cannot write to its install location, it shows the
 package-manager command to run instead. Updates only install from packaged
 builds; `dev:desktop` can check but not install.
+
+If you ran an unreleased Windows portable build from #156, upgrade manually
+once: quit Sesh and extract the new ZIP into a fresh folder. The old updater
+requires `awsesh-sdk.exe`, which the new package omits. Scoop installs still
+update with `scoop update awsesh-desktop`. Published builds through v1.6.2
+predate that updater. On macOS, the native app recognizes the old updater's
+fresh temporary launch marker for a standard `Sesh.app` when the expected
+backup is present.
 
 ## Development
 
@@ -89,8 +101,8 @@ cargo run -- --scene expanded --size 1200x780 --snap expanded.png --chrome
 cargo run -- --scene folded --size 1200x780 --snap folded.png --chrome
 ```
 
-`--preview` and the named snapshot scenes use sample data, do not start the SDK
-helper, and do not save window geometry. Other scenes include `settings`,
+`--preview` and the named snapshot scenes use sample data, skip workspace access,
+and do not save window geometry. Other scenes include `settings`,
 `credentials`, `credentials-selected`, `authenticated`, `session-form`,
 `commands` and `large` (1,000 accounts across ten groups). Headless snapshot and
 script tooling requires `--features rune/tooling` when building or running.
@@ -106,8 +118,7 @@ window.
 bun run build:desktop
 ```
 
-`script/build.ts` dispatches on the host. Both targets compile the native
-executable and a standalone Bun SDK helper, and neither requires Bun, Node,
+`script/build.ts` dispatches on the host. Neither package requires Bun, Node,
 Rust, the CLI or this checkout at runtime.
 
 ### macOS
@@ -122,8 +133,16 @@ compiler is required.
 
 ### Windows
 
-Produces `packages/desktop/dist/awsesh-desktop-win32-x64.zip`. See
-[Windows package](#windows-package).
+Set `AWSESH_WSL_HELPER` to the path of the prebuilt `awsesh-sdk` from the same
+source revision. On a Linux x64 build host with the musl toolchain installed:
+
+```sh
+cargo build --manifest-path crates/sesh-dispatch/Cargo.toml --release --locked \
+  --target x86_64-unknown-linux-musl --bin awsesh-sdk
+```
+
+The Windows build packages that executable alongside `sesh.exe` and produces
+`packages/desktop/dist/awsesh-desktop-win32-x64.zip`.
 
 ## Windows package
 
@@ -134,7 +153,6 @@ Releases attach this ZIP as a release asset. The Scoop manifest (package
 ```text
 Sesh/
   sesh.exe
-  awsesh-sdk.exe
   awsesh-sdk-linux-x64
   LICENSE
 ```
@@ -169,9 +187,9 @@ sets of files:
   tracking: Linux `~/.local/share/awsesh/storage/`.
 - AWS credentials: Linux `~/.aws/credentials`.
 
-The packaged Windows helper launches the bundled Linux helper through `wsl.exe`;
-all AWS workflow operations run inside Linux. No Bun, Node or awsesh installation
-is required in WSL. An x64 glibc distribution such as Ubuntu is required. The
+The Windows application launches the bundled Rust Linux helper through `wsl.exe`
+when WSL is selected; AWS workflow operations then run inside Linux. No Bun, Node
+or awsesh installation is required in WSL. An x64 WSL distribution is required. The
 helper runs through `sh -lc`, so the Linux login environment's `XDG_CONFIG_HOME`
 and `XDG_DATA_HOME` overrides apply. Exports only made in an interactive shell
 are not necessarily available to the helper.
@@ -202,48 +220,44 @@ read-modify-write race limitation.
 For development, build the bundled Linux helper with `bun run build:desktop`
 before enabling WSL mode in `dev:desktop`.
 
-CI opens the packaged Windows app with sample data and verifies the
-Windows-to-WSL transport in Ubuntu on WSL 2, including
-workspace switching, shared Linux state, helper recovery and local Windows
-appearance settings. Release staging runs the same checks before uploading the
-Windows package. These checks use temporary workspaces and do not perform live
-AWS authorization.
+CI opens the packaged Windows app with sample data. Its Ubuntu WSL 2 checks use
+the native desktop service to switch into temporary workspaces with the packaged
+Linux helper. They also verify recovery after a helper exits during a mutation.
+Release staging runs the same checks before uploading the Windows package.
 
 ## Architecture
 
 - `src/main.rs`: transient state, navigation, preference debounce and serialized
-  SDK requests on a background worker that wakes Rune when responses arrive.
+  requests on a background worker that wakes Rune when responses arrive.
 - `src/ui.rs`: Rune workspace, virtualized account sections, inspectors, settings,
   dialogs and the animated titlebar island.
 - `src/platform.rs`: platform shortcuts, application menus and Windows acrylic.
 - `src/select.rs`: searchable Rune component options.
 - `src/theme.rs`: resolved palette transport types and the Rune/rune-kit adapter.
 - `src/window_state.rs`: native window geometry persistence.
+- `src/sdk.rs`: local workflow routing through `sesh-dispatch`, appearance through
+  `sesh-appearance`, and Windows workspace selection and Linux helper transport
+  through `sesh-workspace`.
 - `src/update.rs`: update checks, install state and the restart once an update is
   staged.
-- `src/sdk.rs`: helper discovery and the private JSON-lines transport.
+- `src/updater_release.rs` and `src/updater_install.rs`: release selection,
+  checksum verification, package and permission checks, staging and launch confirmation.
+- `update/`: the shell and PowerShell swap scripts embedded in the native
+  executable. `script/update.test.ts` exercises these same files with disposable
+  installations rather than launching a real app.
 - `build.rs`: Windows icon, application manifest and VERSIONINFO resources.
-- `bridge/index.ts`: allowlisted JSON-lines transport over private process pipes.
-- `bridge/appearance.ts`: desktop appearance preferences and theme transport,
-  independent of AWS workflows.
-- `bridge/update.ts`: release lookup, checksum-verified download, staging, the
-  swap scripts with rollback, and Scoop detection.
-- `script/`: host dispatcher, per-platform packaging, helper protocol
-  verification, package validation and the Scoop manifest generator.
-- `@awsesh/themes`: shared definitions, validation and color resolution.
-- `@awsesh/core`'s `createWorkflow()`: session CRUD, authorization, account/role
-  caching, preferences and credential lifecycle. Reusable by other clients.
+- `script/`: host dispatcher, per-platform packaging, package validation and the
+  Scoop manifest generator.
 
 Account sections construct rows lazily with stable account-ID keys. Search text,
 group names and visible-list projections are cached and invalidated when snapshots,
 queries or collapsed groups change. Account menus are built only when opened.
 
-The helper is long-lived so device authorization stays inside the SDK. Access
-tokens, device secrets and role credentials never cross into Rust. Requests are
-serialized and run off the UI thread. Closing the app terminates its helper; on
-Windows the helper also exits if the parent is killed, because its standard input
-closes. The app shares the CLI/TUI's XDG configuration and data directories and
-`~/.aws`. Development can select a Bun executable with `AWSESH_BUN`.
+Foreground requests run serially off the UI thread. Background account
+revalidation can run while the worker handles foreground requests. The WSL helper
+stays alive across requests and closes with the app. Snapshots exclude access
+tokens, device secrets and role credentials. The app shares the CLI/TUI's XDG
+configuration and data directories and `~/.aws`.
 
 The macOS toolbar design was inspired by
 [Zeron](https://github.com/zeronsh/zeron). Rune keeps the real AppKit traffic lights

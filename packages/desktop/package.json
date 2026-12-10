@@ -8,10 +8,6 @@
     "build": "bun run script/build.ts",
     "typecheck": "tsc --noEmit"
   },
-  "dependencies": {
-    "@awsesh/core": "workspace:*",
-    "@awsesh/themes": "workspace:*"
-  },
   "devDependencies": {
     "@types/bun": "1.4.4",
     "fflate": "^0.8.2",

@@ -1,0 +1,22 @@
+[package]
+name = "sesh-workflow"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+futures = "0.3"
+regex = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sesh-core = { path = "../sesh-core" }
+sesh-credentials = { path = "../sesh-credentials" }
+sesh-profile-access = { path = "../sesh-profile-access" }
+sesh-profiles = { path = "../sesh-profiles" }
+sesh-sso = { path = "../sesh-sso" }
+sesh-storage = { path = "../sesh-storage" }
+tokio = { version = "1", features = ["macros", "sync", "time"] }
+tokio-util = "0.7"
+url = "2"

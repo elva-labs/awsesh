@@ -3,21 +3,20 @@ type Target = {
   arch: "arm64" | "x64"
   abi?: "musl"
   avx2?: false
-  compile: Bun.Build.CompileTarget
 }
 
 export const allTargets: Target[] = [
-  { os: "linux", arch: "arm64", compile: "bun-linux-arm64" },
-  { os: "linux", arch: "x64", compile: "bun-linux-x64" },
-  { os: "linux", arch: "x64", avx2: false, compile: "bun-linux-x64-baseline" },
-  { os: "linux", arch: "arm64", abi: "musl", compile: "bun-linux-arm64-musl" },
-  { os: "linux", arch: "x64", abi: "musl", compile: "bun-linux-x64-musl" },
-  { os: "linux", arch: "x64", abi: "musl", avx2: false, compile: "bun-linux-x64-baseline-musl" },
-  { os: "darwin", arch: "arm64", compile: "bun-darwin-arm64" },
-  { os: "darwin", arch: "x64", compile: "bun-darwin-x64" },
-  { os: "darwin", arch: "x64", avx2: false, compile: "bun-darwin-x64-baseline" },
-  { os: "win32", arch: "x64", compile: "bun-windows-x64" },
-  { os: "win32", arch: "x64", avx2: false, compile: "bun-windows-x64-baseline" },
+  { os: "linux", arch: "arm64" },
+  { os: "linux", arch: "x64" },
+  { os: "linux", arch: "x64", avx2: false },
+  { os: "linux", arch: "arm64", abi: "musl" },
+  { os: "linux", arch: "x64", abi: "musl" },
+  { os: "linux", arch: "x64", abi: "musl", avx2: false },
+  { os: "darwin", arch: "arm64" },
+  { os: "darwin", arch: "x64" },
+  { os: "darwin", arch: "x64", avx2: false },
+  { os: "win32", arch: "x64" },
+  { os: "win32", arch: "x64", avx2: false },
 ]
 
 export function targetName(target: Target) {

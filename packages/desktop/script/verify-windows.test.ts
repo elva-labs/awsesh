@@ -5,12 +5,20 @@ import path from "node:path"
 import { zipSync } from "fflate"
 import { validatePackageNames, verifyWindowsPackage } from "./verify-windows"
 
-const required = ["Sesh/LICENSE", "Sesh/awsesh-sdk-linux-x64", "Sesh/awsesh-sdk.exe", "Sesh/sesh.exe"]
+const required = ["Sesh/LICENSE", "Sesh/awsesh-sdk-linux-x64", "Sesh/sesh.exe"]
 
 function linuxExecutable(): Uint8Array {
-  const bytes = new Uint8Array(64)
-  bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1])
-  new DataView(bytes.buffer).setUint16(18, 62, true)
+  const bytes = new Uint8Array(120)
+  bytes.set([0x7f, 0x45, 0x4c, 0x46, 2, 1, 1])
+  const view = new DataView(bytes.buffer)
+  view.setUint16(16, 3, true)
+  view.setUint16(18, 62, true)
+  view.setUint32(20, 1, true)
+  view.setBigUint64(32, 64n, true)
+  view.setUint16(54, 56, true)
+  view.setUint16(56, 1, true)
+  view.setUint32(64, 1, true)
+  view.setUint32(68, 5, true)
   return bytes
 }
 
@@ -60,15 +68,19 @@ describe("validatePackageNames", () => {
   })
 
   test("rejects backslash separators", () => {
-    expect(() => validatePackageNames(["Sesh\\sesh.exe", "Sesh/awsesh-sdk.exe", "Sesh/LICENSE"])).toThrow()
+    expect(() => validatePackageNames(["Sesh\\sesh.exe", "Sesh/awsesh-sdk-linux-x64", "Sesh/LICENSE"])).toThrow()
   })
 
   test("rejects parent traversal", () => {
-    expect(() => validatePackageNames(["Sesh/../sesh.exe", "Sesh/awsesh-sdk.exe", "Sesh/LICENSE"])).toThrow()
+    expect(() => validatePackageNames(["Sesh/../sesh.exe", "Sesh/awsesh-sdk-linux-x64", "Sesh/LICENSE"])).toThrow()
   })
 
   test("rejects extra files", () => {
     expect(() => validatePackageNames([...required, "Sesh/extra.txt"])).toThrow()
+  })
+
+  test("rejects the retired Windows helper", () => {
+    expect(() => validatePackageNames([...required, "Sesh/awsesh-sdk.exe"])).toThrow()
   })
 
   test("rejects missing files", () => {
@@ -80,7 +92,6 @@ describe("verifyWindowsPackage", () => {
   test("accepts a valid package", async () => {
     const { directory, archive } = await writeArchive({
       "Sesh/sesh.exe": portableExecutable("1.1.3"),
-      "Sesh/awsesh-sdk.exe": portableExecutable("1.1.3", 3),
       "Sesh/awsesh-sdk-linux-x64": linuxExecutable(),
       "Sesh/LICENSE": new TextEncoder().encode("MIT"),
     })
@@ -91,7 +102,7 @@ describe("verifyWindowsPackage", () => {
     }
   })
 
-  test("rejects a package missing the helper", async () => {
+  test("rejects a missing Linux helper", async () => {
     const { directory, archive } = await writeArchive({
       "Sesh/sesh.exe": portableExecutable("1.1.3"),
       "Sesh/LICENSE": new TextEncoder().encode("MIT"),
@@ -106,7 +117,6 @@ describe("verifyWindowsPackage", () => {
   test("rejects a non-PE executable", async () => {
     const { directory, archive } = await writeArchive({
       "Sesh/sesh.exe": new TextEncoder().encode("not a portable executable"),
-      "Sesh/awsesh-sdk.exe": portableExecutable("1.1.3", 3),
       "Sesh/awsesh-sdk-linux-x64": linuxExecutable(),
       "Sesh/LICENSE": new TextEncoder().encode("MIT"),
     })
@@ -120,7 +130,6 @@ describe("verifyWindowsPackage", () => {
   test("rejects a console subsystem application", async () => {
     const { directory, archive } = await writeArchive({
       "Sesh/sesh.exe": portableExecutable("1.1.3", 3),
-      "Sesh/awsesh-sdk.exe": portableExecutable("1.1.3", 3),
       "Sesh/awsesh-sdk-linux-x64": linuxExecutable(),
       "Sesh/LICENSE": new TextEncoder().encode("MIT"),
     })
@@ -134,7 +143,6 @@ describe("verifyWindowsPackage", () => {
   test("rejects a mismatched release version", async () => {
     const { directory, archive } = await writeArchive({
       "Sesh/sesh.exe": portableExecutable("9.9.9"),
-      "Sesh/awsesh-sdk.exe": portableExecutable("1.1.3", 3),
       "Sesh/awsesh-sdk-linux-x64": linuxExecutable(),
       "Sesh/LICENSE": new TextEncoder().encode("MIT"),
     })
@@ -148,21 +156,7 @@ describe("verifyWindowsPackage", () => {
   test("rejects a version that only shares a prefix", async () => {
     const { directory, archive } = await writeArchive({
       "Sesh/sesh.exe": portableExecutable("1.1.30"),
-      "Sesh/awsesh-sdk.exe": portableExecutable("1.1.30", 3),
       "Sesh/awsesh-sdk-linux-x64": linuxExecutable(),
-      "Sesh/LICENSE": new TextEncoder().encode("MIT"),
-    })
-    try {
-      await expect(verifyWindowsPackage(directory, archive, "1.1.3")).rejects.toThrow()
-    } finally {
-      await rm(directory, { recursive: true, force: true })
-    }
-  })
-
-  test("rejects a missing Linux helper", async () => {
-    const { directory, archive } = await writeArchive({
-      "Sesh/sesh.exe": portableExecutable("1.1.3"),
-      "Sesh/awsesh-sdk.exe": portableExecutable("1.1.3", 3),
       "Sesh/LICENSE": new TextEncoder().encode("MIT"),
     })
     try {
@@ -175,7 +169,6 @@ describe("verifyWindowsPackage", () => {
   test("rejects an invalid Linux helper", async () => {
     const { directory, archive } = await writeArchive({
       "Sesh/sesh.exe": portableExecutable("1.1.3"),
-      "Sesh/awsesh-sdk.exe": portableExecutable("1.1.3", 3),
       "Sesh/awsesh-sdk-linux-x64": portableExecutable("1.1.3", 3),
       "Sesh/LICENSE": new TextEncoder().encode("MIT"),
     })

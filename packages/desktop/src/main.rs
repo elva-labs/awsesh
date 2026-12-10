@@ -7,6 +7,8 @@ mod select;
 mod theme;
 mod ui;
 mod update;
+mod updater_install;
+mod updater_release;
 mod window_state;
 
 use rune::{App, AppSpec, Key, KeyEvent, TextEdit, Tx, Waker};
@@ -213,7 +215,8 @@ struct Response {
 
 enum SdkMessage {
     Response(Response),
-    Background(sdk::BackgroundEvent),
+    AccountRefresh(sdk::RefreshEvent),
+    Update(update::Event),
 }
 
 struct AccountRefresh {
@@ -424,12 +427,6 @@ impl Sesh {
         self.active.is_some() || !self.requests.is_empty()
     }
 
-    fn accounts_loading(&self) -> bool {
-        self.account_refreshes
-            .values()
-            .any(|refresh| self.data.session.as_ref() == Some(&refresh.name))
-    }
-
     fn account_list_known(&self) -> bool {
         self.data
             .accounts_cached
@@ -487,17 +484,6 @@ impl Sesh {
         }
     }
 
-    fn background_event(&mut self, event: sdk::BackgroundEvent) {
-        match &event {
-            sdk::BackgroundEvent::Complete(id, result) if self.update_event(*id, result) => {}
-            sdk::BackgroundEvent::Disconnected => {
-                self.update_disconnected();
-                self.account_refresh_event(event);
-            }
-            _ => self.account_refresh_event(event),
-        }
-    }
-
     fn quit(&self, tx: &mut Tx) {
         if !self.preview
             && let Some(window) = &self.window
@@ -507,21 +493,8 @@ impl Sesh {
         tx.quit();
     }
 
-    fn account_refresh_event(&mut self, event: sdk::BackgroundEvent) {
-        let sdk::BackgroundEvent::Complete(id, result) = event else {
-            let navigation_disconnected = self
-                .session_navigation
-                .is_some_and(|id| self.account_refreshes.contains_key(&id));
-            if navigation_disconnected {
-                self.session_navigation = None;
-            }
-            if navigation_disconnected || self.accounts_loading() {
-                self.error = true;
-                self.message = "The SDK helper stopped unexpectedly. Restart Sesh.".into();
-            }
-            self.account_refreshes.clear();
-            return;
-        };
+    fn account_refresh_event(&mut self, event: sdk::RefreshEvent) {
+        let sdk::RefreshEvent(id, result) = event;
         let Some(AccountRefresh { name, manual }) = self.account_refreshes.remove(&id) else {
             return;
         };
@@ -2012,6 +1985,12 @@ impl Sesh {
                 let Some(form) = &self.form else { return };
                 if form.submission.is_some() { return; }
                 let (id, operation, mut args) = (form.id, form.operation, form.args.clone());
+                if operation == "installUpdate" {
+                    if let Some(version) = args["version"].as_str() {
+                        self.install_confirmed_update(version);
+                    }
+                    return;
+                }
                 for (key, edit) in &form.fields {
                     args[key] = json!(if key == "startUrl" { sso_start_url(&edit.text) }
                         else if matches!(key.as_str(), "name" | "sessionName") { edit.text.to_owned() } else { edit.text.trim().to_owned() });
@@ -2065,7 +2044,7 @@ impl Sesh {
             Command::Theme(theme) => self.request("setAppearance", json!({"theme": theme})),
             Command::OpenThemeDirectory => self.request("openThemeDirectory", json!({})),
             Command::CheckForUpdates => self.check_for_updates(true),
-            Command::InstallUpdate => self.install_update(tx),
+            Command::InstallUpdate => self.offer_update_install(tx),
             Command::Translucency(value) => {
                 self.appearance.translucency = value.clamp(0., 100.);
                 self.save_appearance("translucency", json!(self.appearance.translucency), tx);
@@ -2194,7 +2173,6 @@ impl Sesh {
             ),
             ("Settings".into(), Command::Settings),
             ("Refresh".into(), Command::Refresh),
-            ("Check for updates".into(), Command::CheckForUpdates),
             (
                 if self.appearance.sidebar_visible {
                     "Hide sidebar"
@@ -2205,7 +2183,12 @@ impl Sesh {
                 Command::ToggleSidebar,
             ),
         ];
-        if let Some(release) = &self.updates.available {
+        if self.updates.can_check() {
+            commands.push(("Check for updates".into(), Command::CheckForUpdates));
+        }
+        if self.updates.can_install()
+            && let Some(release) = &self.updates.available
+        {
             let label = match release.command {
                 Some(_) => format!("Copy the Sesh {} update command", release.version),
                 None => format!("Update to Sesh {} and restart", release.version),
@@ -2357,14 +2340,6 @@ fn suggested_profile_name(account_name: &str, account_id: &str, role: &str) -> S
     )
 }
 
-/// Operations the helper runs concurrently and answers by request ID.
-fn is_background(operation: &str) -> bool {
-    matches!(
-        operation,
-        "revalidateAccounts" | "checkUpdate" | "installUpdate"
-    )
-}
-
 fn setup(state: &mut Sesh, waker: Waker) {
     if state.preview {
         return;
@@ -2373,44 +2348,66 @@ fn setup(state: &mut Sesh, waker: Waker) {
     let (responses, receiver) = mpsc::channel();
     state.sender = Some(sender);
     state.receiver = Some(receiver);
+    let reply = move |message| {
+        let sent = responses.send(message).is_ok();
+        if sent {
+            waker();
+        }
+        sent
+    };
+    let update_reply = reply.clone();
+    state.updates.sender = Some(update::start_worker(move |event| {
+        update_reply(SdkMessage::Update(event))
+    }));
     std::thread::spawn(move || {
-        let mut sdk = None;
+        let worker = sdk::DesktopService::new().and_then(|service| {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()?;
+            Ok((service, runtime))
+        });
         while let Ok(request) = requests.recv() {
-            let result = (|| -> anyhow::Result<Value> {
-                if sdk.is_none() {
-                    let responses = responses.clone();
-                    let waker = waker.clone();
-                    sdk = Some(sdk::Sdk::start(move |event| {
-                        if responses.send(SdkMessage::Background(event)).is_ok() {
-                            waker();
-                        }
-                    })?);
-                }
-                let sdk = sdk
-                    .as_mut()
-                    .ok_or_else(|| anyhow::anyhow!("SDK unavailable"))?;
-                if is_background(request.operation) {
-                    sdk.background(request.operation, request.id, request.args.clone())?;
-                    Ok(Value::Null)
-                } else {
-                    sdk.request(request.operation, request.args.clone())
-                }
-            })();
-            let message = if is_background(request.operation) {
-                if result.is_ok() {
+            let refreshing = request.operation == "revalidateAccounts";
+            let result = match &worker {
+                Ok((service, runtime)) if refreshing => {
+                    let workspace = runtime.block_on(service.uses_wsl_workspace());
+                    let service = service.clone();
+                    let reply = reply.clone();
+                    runtime.spawn(async move {
+                        let result = match workspace {
+                            Ok(use_wsl) => {
+                                service
+                                    .revalidate_accounts(request.id, request.args, use_wsl)
+                                    .await
+                            }
+                            Err(error) => Err(error),
+                        };
+                        reply(SdkMessage::AccountRefresh(sdk::RefreshEvent(
+                            request.id, result,
+                        )));
+                    });
                     continue;
                 }
-                SdkMessage::Background(sdk::BackgroundEvent::Complete(request.id, result))
+                Ok((service, runtime)) => {
+                    runtime.block_on(service.request(request.operation, request.args.clone()))
+                }
+                Err(error) => Err(anyhow::anyhow!("{error}")),
+            };
+            let message = if refreshing {
+                SdkMessage::AccountRefresh(sdk::RefreshEvent(request.id, result))
             } else {
                 SdkMessage::Response(Response {
                     request,
                     result: result.map_err(|error| error.to_string()),
                 })
             };
-            if responses.send(message).is_err() {
+            if !reply(message) {
                 break;
             }
-            waker();
+        }
+        if let Ok((service, runtime)) = worker {
+            runtime.block_on(service.close());
         }
     });
     state.request("getAppearance", json!({}));
@@ -2435,7 +2432,11 @@ fn poll(state: &mut Sesh, clock: f64, tx: &mut Tx) -> bool {
     {
         match message {
             SdkMessage::Response(response) => state.receive(response, tx),
-            SdkMessage::Background(event) => state.background_event(event),
+            SdkMessage::AccountRefresh(event) => state.account_refresh_event(event),
+            SdkMessage::Update(update::Event::Ready) => state.updates.worker_ready(),
+            SdkMessage::Update(update::Event::Complete(id, result)) => {
+                state.update_event(id, result)
+            }
         }
         changed = true;
     }
@@ -2463,7 +2464,7 @@ fn poll(state: &mut Sesh, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    if clock >= state.refresh_due && !state.preview {
+    if clock >= state.refresh_due && !state.preview && !state.updates.restarting {
         state.refresh_due = clock + 30.;
         if !state.busy() && !state.modal() {
             if state.initialized {
@@ -3463,11 +3464,48 @@ mod tests {
     }
 
     #[test]
+    fn update_launch_confirmation_does_not_depend_on_workspace_startup() {
+        for result in [
+            Err("WSL workspace unavailable".into()),
+            Ok(json!({"sessions": "invalid"})),
+        ] {
+            let mut state = Sesh::default();
+            let mut tx = Tx::default();
+            let (workflow, requests) = mpsc::channel();
+            let (responses, receiver) = mpsc::channel();
+            state.sender = Some(workflow);
+            assert!(!state.updates.confirm_startup(false, true));
+
+            state.request("desktopStartup", json!({}));
+            let request = requests.try_recv().unwrap();
+            responses
+                .send(SdkMessage::Response(Response { request, result }))
+                .unwrap();
+            responses
+                .send(SdkMessage::Update(update::Event::Ready))
+                .unwrap();
+            state.receiver = Some(receiver);
+            poll(&mut state, 1., &mut tx);
+
+            assert!(state.error);
+            assert!(!state.initialized);
+            assert!(!state.updates.confirm_startup(true, true));
+            assert!(!state.updates.confirm_startup(false, false));
+            assert!(state.updates.confirm_startup(false, true));
+            assert!(!state.updates.confirm_startup(false, true));
+        }
+    }
+
+    #[test]
     fn update_checks_offer_and_install_releases_from_background_replies() {
         let mut state = Sesh::default();
         let mut tx = Tx::default();
-        let (sender, requests) = mpsc::channel();
-        state.sender = Some(sender);
+        let (workflow, workflow_requests) = mpsc::channel();
+        let (updates, requests) = mpsc::channel();
+        state.sender = Some(workflow);
+        state.updates.sender = Some(updates);
+        state.request("snapshot", json!({}));
+        assert_eq!(workflow_requests.try_recv().unwrap().operation, "snapshot");
 
         state.clock = 1.;
         state.poll_updates(&mut tx);
@@ -3475,65 +3513,75 @@ mod tests {
         state.clock = 6.;
         state.poll_updates(&mut tx);
         let check = requests.try_recv().unwrap();
-        assert_eq!(check.operation, "checkUpdate");
-        assert_eq!(check.args, json!({"version": update::VERSION}));
-        assert!(state.updates.checking());
+        assert_eq!(check.operation, update::Operation::Check);
+        assert_eq!(state.updates.status(), "Checking for updates…");
+        assert!(state.busy());
         state.poll_updates(&mut tx);
         assert!(requests.try_recv().is_err());
 
-        state.background_event(sdk::BackgroundEvent::Complete(
+        state.update_event(
             check.id,
-            Err(anyhow::anyhow!("offline")),
-        ));
+            update::Response::Checked(Err(anyhow::anyhow!("offline"))),
+        );
         assert!(!state.error);
         assert!(state.message.is_empty());
-        assert!(!state.updates.checking());
+        assert!(state.updates.can_check());
 
         state.dispatch(Command::CheckForUpdates, &mut tx);
         let check = requests.try_recv().unwrap();
-        state.background_event(sdk::BackgroundEvent::Complete(
+        state.update_event(
             check.id,
-            Ok(
-                json!({"supported": true, "available": false, "version": update::VERSION,
-                "url": "https://github.com/elva-labs/awsesh/releases/tag/v1.0.0"}),
-            ),
-        ));
+            update::Response::Checked(Ok(updater_release::Check {
+                supported: true,
+                available: false,
+                version: Some(update::VERSION.into()),
+                url: Some("https://github.com/elva-labs/awsesh/releases/tag/v1.0.0".into()),
+                command: None,
+            })),
+        );
         assert_eq!(state.message, "Sesh is up to date");
         assert!(state.updates.available.is_none());
 
         state.dispatch(Command::CheckForUpdates, &mut tx);
         let check = requests.try_recv().unwrap();
-        state.background_event(sdk::BackgroundEvent::Complete(
+        state.update_event(
             check.id,
-            Ok(
-                json!({"supported": true, "available": true, "version": "9.9.9",
-                "url": "https://github.com/elva-labs/awsesh/releases/tag/v9.9.9"}),
-            ),
-        ));
+            update::Response::Checked(Ok(updater_release::Check {
+                supported: true,
+                available: true,
+                version: Some("9.9.9".into()),
+                url: Some("https://github.com/elva-labs/awsesh/releases/tag/v9.9.9".into()),
+                command: None,
+            })),
+        );
         assert_eq!(state.updates.status(), "Sesh 9.9.9 is available");
         assert!(state.commands().iter().any(|(label, command)| {
             label == "Update to Sesh 9.9.9 and restart" && matches!(command, Command::InstallUpdate)
         }));
 
         state.dispatch(Command::InstallUpdate, &mut tx);
+        assert!(requests.try_recv().is_err());
+        state.dispatch(Command::Cancel, &mut tx);
+        assert!(requests.try_recv().is_err());
+        state.dispatch(Command::InstallUpdate, &mut tx);
+        state.dispatch(Command::Confirm, &mut tx);
         let install = requests.try_recv().unwrap();
-        assert_eq!(install.operation, "installUpdate");
         assert_eq!(
-            install.args,
-            json!({"version": "9.9.9", "pid": std::process::id()})
+            install.operation,
+            update::Operation::Install("9.9.9".into())
         );
+        assert!(state.busy());
         assert!(state.updates.installing());
         state.dispatch(Command::InstallUpdate, &mut tx);
         state.dispatch(Command::CheckForUpdates, &mut tx);
         assert!(requests.try_recv().is_err());
 
-        state.background_event(sdk::BackgroundEvent::Complete(
-            install.id,
-            Ok(json!({"version": "9.9.9"})),
-        ));
+        state.update_event(install.id, update::Response::Installed(Ok(())));
         assert!(state.updates.restarting);
-        state.clock = 1e9;
-        state.poll_updates(&mut tx);
+        state.clock = 15.;
+        assert!(!state.poll_updates(&mut tx));
+        state.clock = 16.;
+        assert!(state.poll_updates(&mut tx));
         assert!(requests.try_recv().is_err());
     }
 
@@ -3542,18 +3590,20 @@ mod tests {
         let mut state = Sesh::default();
         let mut tx = Tx::default();
         let (sender, requests) = mpsc::channel();
-        state.sender = Some(sender);
+        state.updates.sender = Some(sender);
 
         state.dispatch(Command::CheckForUpdates, &mut tx);
         let check = requests.try_recv().unwrap();
-        state.background_event(sdk::BackgroundEvent::Complete(
+        state.update_event(
             check.id,
-            Ok(
-                json!({"supported": true, "available": true, "version": "9.9.9",
-                "url": "https://github.com/elva-labs/awsesh/releases/tag/v9.9.9",
-                "command": "scoop update awsesh-desktop"}),
-            ),
-        ));
+            update::Response::Checked(Ok(updater_release::Check {
+                supported: true,
+                available: true,
+                version: Some("9.9.9".into()),
+                url: Some("https://github.com/elva-labs/awsesh/releases/tag/v9.9.9".into()),
+                command: Some("scoop update awsesh-desktop".into()),
+            })),
+        );
         assert_eq!(
             state.updates.status(),
             "Sesh 9.9.9 is available. Update with: scoop update awsesh-desktop"
@@ -3574,7 +3624,7 @@ mod tests {
         let mut state = Sesh::default();
         let mut tx = Tx::default();
         let (sender, requests) = mpsc::channel();
-        state.sender = Some(sender);
+        state.updates.sender = Some(sender);
         state.updates.available = Some(update::Release {
             version: "9.9.9".into(),
             url: "https://github.com/elva-labs/awsesh/releases/tag/v9.9.9".into(),
@@ -3582,11 +3632,12 @@ mod tests {
         });
 
         state.dispatch(Command::InstallUpdate, &mut tx);
+        state.dispatch(Command::Confirm, &mut tx);
         let install = requests.try_recv().unwrap();
-        state.background_event(sdk::BackgroundEvent::Complete(
+        state.update_event(
             install.id,
-            Err(anyhow::anyhow!("checksum mismatch")),
-        ));
+            update::Response::Installed(Err(anyhow::anyhow!("checksum mismatch"))),
+        );
         assert!(state.error);
         assert_eq!(
             state.message,
@@ -3595,9 +3646,10 @@ mod tests {
         assert!(!state.updates.installing());
 
         state.dispatch(Command::InstallUpdate, &mut tx);
-        assert_eq!(requests.try_recv().unwrap().operation, "installUpdate");
-        state.background_event(sdk::BackgroundEvent::Disconnected);
+        drop(requests);
+        state.dispatch(Command::Confirm, &mut tx);
         assert!(state.error);
+        assert_eq!(state.message, "Update worker stopped. Restart Sesh.");
         assert!(!state.updates.installing());
         assert!(!state.updates.restarting);
     }
@@ -3636,7 +3688,7 @@ mod tests {
 
         let failed = requests.try_recv().unwrap();
         assert_eq!(failed.operation, "revalidateAccounts");
-        state.account_refresh_event(sdk::BackgroundEvent::Complete(
+        state.account_refresh_event(sdk::RefreshEvent(
             failed.id,
             Err(anyhow::anyhow!("Service unavailable")),
         ));
@@ -3647,7 +3699,7 @@ mod tests {
         let previous = requests.try_recv().unwrap();
         state.refresh_accounts("Example".into(), true);
         let refresh = requests.try_recv().unwrap();
-        state.account_refresh_event(sdk::BackgroundEvent::Complete(
+        state.account_refresh_event(sdk::RefreshEvent(
             previous.id,
             Err(anyhow::anyhow!("Obsolete account refresh")),
         ));
@@ -3657,7 +3709,7 @@ mod tests {
         state.request("snapshot", json!({"name": "Example"}));
         respond(&mut state, "snapshot", Ok(snapshot("Cached")));
         assert_eq!(state.data.accounts[0].name, "Cached");
-        state.account_refresh_event(sdk::BackgroundEvent::Complete(refresh.id, Ok(Value::Null)));
+        state.account_refresh_event(sdk::RefreshEvent(refresh.id, Ok(Value::Null)));
         respond(&mut state, "snapshot", Ok(snapshot("Updated")));
         assert_eq!(state.data.accounts[0].name, "Updated");
     }
@@ -3771,8 +3823,7 @@ mod tests {
                 },
                 tx,
             );
-            state
-                .account_refresh_event(sdk::BackgroundEvent::Complete(refresh.id, Ok(Value::Null)));
+            state.account_refresh_event(sdk::RefreshEvent(refresh.id, Ok(Value::Null)));
         });
         let second_request = requests.try_recv().unwrap();
         runtime.update(|state, tx| state.receive(Response {

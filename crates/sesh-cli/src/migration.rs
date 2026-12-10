@@ -1,0 +1,168 @@
+use sesh_core::SnapshotPaths;
+use sesh_storage::{Session, Storage};
+use std::{
+    collections::BTreeMap,
+    env, fs,
+    io::{self, Write},
+    path::{Path, PathBuf},
+};
+
+pub fn run(args: &[String]) -> Result<(), String> {
+    let mut preview = false;
+    let mut force = false;
+    for argument in args {
+        match argument.as_str() {
+            "--dry-run" => preview = true,
+            "--force" => force = true,
+            "-h" | "--help" => {
+                println!("Usage: sesh migrate [--dry-run] [--force]");
+                return Ok(());
+            }
+            _ => return Err(format!("Unexpected migration option {argument:?}")),
+        }
+    }
+
+    let config_file = env::var_os("AWS_CONFIG_FILE")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .or_else(|| env::home_dir().map(|home| home.join(".aws/config")))
+        .ok_or("Cannot locate the legacy configuration directory")?;
+    let directory = config_file.parent().ok_or("Invalid AWS config path")?;
+    let source = directory.join("awsesh");
+    let Some(contents) = read_regular(&source)? else {
+        println!("No old config found. Nothing to migrate.");
+        return Ok(());
+    };
+    let paths = SnapshotPaths::from_environment()?;
+    if !force && !paths.workflow_snapshot(None)?.sessions.is_empty() {
+        println!("You already have sessions in the new format. Use --force to migrate anyway.");
+        return Ok(());
+    }
+    let sessions = parse_sessions(&contents);
+    println!("Sessions to migrate: {}", sessions.len());
+    for session in &sessions {
+        println!("  - {}", super::snapshot::display(&session.name));
+    }
+    if preview {
+        println!("Dry run complete. No changes made.");
+        return Ok(());
+    }
+    if sessions.is_empty() {
+        println!("No sessions to migrate. No changes made.");
+        return Ok(());
+    }
+    println!(
+        "Back up the old config, migrate sessions and remove the old profiles, tokens and accounts?"
+    );
+    println!("Press Enter to continue, Ctrl+C to cancel.");
+    io::stdout().flush().map_err(|error| error.to_string())?;
+    let mut answer = String::new();
+    if io::stdin()
+        .read_line(&mut answer)
+        .map_err(|error| error.to_string())?
+        == 0
+        || !answer.trim().is_empty()
+    {
+        return Err("Migration cancelled".into());
+    }
+    if read_regular(&source)?.as_ref() != Some(&contents) {
+        return Err("The old configuration changed. Run migration again.".into());
+    }
+    let backup = directory.join("awsesh.bak");
+    if let Some(previous) = read_regular(&backup)? {
+        if previous != contents {
+            return Err("The migration backup already exists with different contents.".into());
+        }
+    } else {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&backup).map_err(|error| error.to_string())?;
+        file.write_all(contents.as_bytes())
+            .and_then(|_| file.sync_all())
+            .map_err(|error| error.to_string())?;
+    }
+    let storage = Storage::new(paths.config_dir, paths.data_dir);
+    for session in &sessions {
+        storage
+            .save_session(session, None)
+            .map_err(|error| error.to_string())?;
+    }
+    if read_regular(&source)?.as_ref() != Some(&contents) {
+        return Err("The old configuration changed. Old files have been retained.".into());
+    }
+    for name in ["awsesh-tokens", "awsesh-accounts", "awsesh"] {
+        let path = directory.join(name);
+        match fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+            Err(error) => return Err(format!("Could not remove {}: {error}", path.display())),
+        }
+    }
+    println!("Migration complete. Backup: {}", backup.display());
+    Ok(())
+}
+
+fn read_regular(path: &Path) -> Result<Option<String>, String> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.is_file() => fs::read_to_string(path)
+            .map(Some)
+            .map_err(|error| format!("{}: {error}", path.display())),
+        Ok(_) => Err(format!("Expected a regular file at {}", path.display())),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(format!("{}: {error}", path.display())),
+    }
+}
+
+fn parse_sessions(contents: &str) -> Vec<Session> {
+    let mut sections: Vec<(&str, BTreeMap<&str, &str>)> = Vec::new();
+    let mut current = None;
+    for line in contents.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with(['#', ';']) {
+            continue;
+        }
+        if let Some(name) = line
+            .strip_prefix('[')
+            .and_then(|value| value.strip_suffix(']'))
+        {
+            let index = sections
+                .iter()
+                .position(|(existing, _)| *existing == name)
+                .unwrap_or_else(|| {
+                    sections.push((name, BTreeMap::new()));
+                    sections.len() - 1
+                });
+            current = Some(index);
+        } else if let Some(index) = current
+            && let Some((key, value)) = line.split_once('=')
+        {
+            sections[index].1.insert(key.trim(), value.trim());
+        }
+    }
+    sections
+        .into_iter()
+        .filter(|(name, _)| *name != "metadata")
+        .map(|(name, fields)| {
+            let field = |key, legacy| {
+                fields
+                    .get(key)
+                    .filter(|value| !value.is_empty())
+                    .or_else(|| fields.get(legacy))
+                    .copied()
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+            Session {
+                name: name.into(),
+                start_url: field("start_url", "startUrl"),
+                sso_region: field("sso_region", "ssoRegion"),
+                default_region: field("default_region", "defaultRegion"),
+                is_china: None,
+            }
+        })
+        .collect()
+}

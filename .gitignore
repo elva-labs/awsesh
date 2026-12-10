@@ -6,9 +6,15 @@ bun.lockb
 dist/
 build/
 target/
+# The executable and Node addon dependency graphs are locked for distribution.
+crates/*/Cargo.lock
+!crates/sesh-cli/Cargo.lock
+!crates/sesh-dispatch/Cargo.lock
+!crates/sesh-node/Cargo.lock
 *.js.map
 *.bun-build
 .bun-cache/
+packages/core/src/prebuilds/
 
 # Logs
 logs/

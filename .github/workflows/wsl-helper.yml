@@ -1,0 +1,112 @@
+name: WSL helper
+
+on:
+  workflow_call:
+    inputs:
+      commit:
+        description: Source commit to build
+        required: true
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          ref: ${{ inputs.commit }}
+          persist-credentials: false
+
+      - name: Install Rust and Linux verification tools
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal --target x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends binutils musl-tools qemu-user
+
+      - name: Build native Linux WSL helper
+        run: |
+          cargo +1.99.0 build --locked --release --manifest-path crates/sesh-dispatch/Cargo.toml \
+            --bin awsesh-sdk --target x86_64-unknown-linux-musl --target-dir dist/wsl-helper-build
+        env:
+          # musl-gcc can add an ELF interpreter even when linking a static PIE.
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_LINKER: rust-lld
+          CARGO_TARGET_X86_64_UNKNOWN_LINUX_MUSL_RUSTFLAGS: -C target-cpu=x86-64 -C target-feature=+crt-static -C link-self-contained=yes
+          CC_x86_64_unknown_linux_musl: musl-gcc
+          CFLAGS_x86_64_unknown_linux_musl: -march=x86-64 -mtune=generic
+
+      - name: Verify static x86-64 ELF
+        env:
+          LC_ALL: C
+        run: |
+          helper=dist/wsl-helper-build/x86_64-unknown-linux-musl/release/awsesh-sdk
+          header=$(readelf --wide --file-header "$helper")
+          grep -Eq '^[[:space:]]*Class:[[:space:]]+ELF64$' <<< "$header"
+          grep -Eq '^[[:space:]]*Machine:[[:space:]]+Advanced Micro Devices X86-64$' <<< "$header"
+          program_headers=$(readelf --wide --program-headers "$helper")
+          dynamic=$(readelf --wide --dynamic "$helper")
+          if grep -Eq '^[[:space:]]*INTERP[[:space:]]' <<< "$program_headers" ||
+            grep -Fq '(NEEDED)' <<< "$dynamic"; then
+            echo 'WSL helper must have no ELF interpreter or shared-library dependencies' >&2
+            grep -E 'Requesting program interpreter|\(NEEDED\)' <<< "$program_headers"$'\n'"$dynamic" >&2 || true
+            exit 1
+          fi
+          notes=$(readelf --wide --notes "$helper")
+          if grep -Eq 'ISA needed:.*\bx86-64-v[234]\b' <<< "$notes"; then
+            echo 'WSL helper declares an ISA requirement above baseline x86-64' >&2
+            exit 1
+          fi
+
+      - name: Smoke test the JSONL helper under x86-64 emulation
+        run: |
+          python3 - dist/wsl-helper-build/x86_64-unknown-linux-musl/release/awsesh-sdk <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+          import sys
+          import tempfile
+
+          with tempfile.TemporaryDirectory() as directory:
+              fixture = Path(directory)
+              requests = [
+                  {"operation": "snapshot", "args": {}},
+                  {"operation": "revalidateAccounts", "args": {}, "id": 7},
+              ]
+              result = subprocess.run(
+                  ["qemu-x86_64", "-cpu", "qemu64", str(Path(sys.argv[1]).resolve())],
+                  cwd=fixture,
+                  env={
+                      "PATH": os.defpath,
+                      "HOME": str(fixture),
+                      "XDG_CONFIG_HOME": str(fixture / "config"),
+                      "XDG_DATA_HOME": str(fixture / "data"),
+                      "XDG_CACHE_HOME": str(fixture / "cache"),
+                      "AWS_CONFIG_FILE": str(fixture / "aws-config"),
+                      "AWS_SHARED_CREDENTIALS_FILE": str(fixture / "aws-credentials"),
+                      "AWS_EC2_METADATA_DISABLED": "true",
+                  },
+                  input="".join(json.dumps(request) + "\n" for request in requests),
+                  stdout=subprocess.PIPE,
+                  text=True,
+                  check=True,
+                  timeout=30,
+              )
+              replies = [json.loads(line) for line in result.stdout.splitlines()]
+              assert len(replies) == 2, replies
+              snapshot, = [reply["result"] for reply in replies if "id" not in reply]
+              assert all(snapshot[key] == [] for key in ("sessions", "accounts", "credentials")), replies
+              revalidation, = [reply for reply in replies if reply.get("id") == 7]
+              assert isinstance(revalidation.get("error"), str), replies
+          PY
+
+      - name: Upload WSL helper
+        uses: actions/upload-artifact@v4
+        with:
+          name: awsesh-wsl-helper
+          path: dist/wsl-helper-build/x86_64-unknown-linux-musl/release/awsesh-sdk
+          if-no-files-found: error
+          retention-days: 1
+          overwrite: true

@@ -856,7 +856,7 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
         };
         sidebar_item("update-navigation", &title, false, c)
             .help(help)
-            .disabled(installing)
+            .disabled(!s.updates.can_install())
             .focus_ring(2., 1., c.accent)
             .child(icon(&DOWNLOAD, 17.).color(c.accent))
             .child(label(title, c.accent).grow(1.).min_w(0.))
@@ -2569,7 +2569,7 @@ fn settings(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -
 fn update_row(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
     let updates = &s.updates;
     let status = updates.status();
-    let ready = updates.available.is_some() && !updates.installing();
+    let ready = updates.can_install();
     let mut content = row().key("update-row").w_full().gap(12.).center_y().child(
         col()
             .grow(1.)
@@ -2596,7 +2596,7 @@ fn update_row(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
                     "Update and restart"
                 })
                 .variant(ButtonVariant::Contrast)
-                .disabled(updates.installing())
+                .disabled(!ready)
                 .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::InstallUpdate, tx))
                 .build(k)
                 .key("install-update"),
@@ -2605,7 +2605,7 @@ fn update_row(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
         content = content.child(
             Button::new("Check for updates")
                 .variant(ButtonVariant::Outline)
-                .disabled(updates.checking() || !updates.supported)
+                .disabled(!updates.can_check())
                 .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::CheckForUpdates, tx))
                 .build(k)
                 .key("check-updates"),
@@ -3010,6 +3010,8 @@ fn form(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -> Op
         "form-confirm",
         if form.submission.is_some() {
             "Saving…"
+        } else if form.operation == "installUpdate" {
+            "Update"
         } else if form.destructive {
             "Confirm"
         } else {

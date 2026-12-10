@@ -8,5 +8,5 @@
     "noEmit": true,
     "types": ["bun"]
   },
-  "include": ["bridge/**/*.ts", "script/**/*.ts"]
+  "include": ["script/**/*.ts"]
 }

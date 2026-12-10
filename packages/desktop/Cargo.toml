@@ -20,8 +20,20 @@ rune = { git = "https://github.com/anomalyco/rune", rev = "4c4abf5d6d2b47892b3b0
 rune-kit = { git = "https://github.com/anomalyco/rune", rev = "4c4abf5d6d2b47892b3b01c519341b943f5cebcf", default-features = false }
 chrono = "0.4"
 raw-window-handle = "0.6"
+reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+sesh-appearance = { path = "../../crates/sesh-appearance" }
+sesh-core = { path = "../../crates/sesh-core" }
+sesh-dispatch = { path = "../../crates/sesh-dispatch" }
+sesh-workspace = { path = "../../crates/sesh-workspace" }
+sha2 = "0.10"
+tempfile = "3"
+tokio = { version = "1", features = ["fs", "io-util", "rt-multi-thread"] }
+
+[dev-dependencies]
+http = "1"
+tokio = { version = "1", features = ["macros"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6.5"
