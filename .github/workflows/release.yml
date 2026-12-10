@@ -32,7 +32,8 @@ jobs:
     if: github.repository == 'elva-labs/awsesh' && (github.event_name != 'push' || !github.event.deleted)
     runs-on: ubuntu-latest
     permissions:
-      contents: read
+      # GitHub only exposes draft releases to callers with push access.
+      contents: write
       actions: read
     outputs:
       commit: ${{ steps.source.outputs.commit }}
