@@ -4,12 +4,19 @@ use serde_json::Value;
 use sesh_appearance::ThemeCatalog;
 use std::path::Path;
 
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct Appearance {
+    pub(super) theme: Theme,
+    pub(super) secondary: Color,
+    pub(super) info: Color,
+}
+
 pub(super) fn terminal_colors(
     config: &Value,
     config_dir: &Path,
     terminal: Option<&TerminalPalette>,
     detected: Option<ThemeMode>,
-) -> (Theme, Color) {
+) -> Appearance {
     let catalog = ThemeCatalog::load(config_dir).unwrap_or_default();
     theme_colors(
         &catalog,
@@ -26,7 +33,7 @@ pub(super) fn theme_colors(
     mode: &str,
     terminal: Option<&TerminalPalette>,
     detected: Option<ThemeMode>,
-) -> (Theme, Color) {
+) -> Appearance {
     let mode = match mode {
         "light" => ThemeMode::Light,
         "dark" => ThemeMode::Dark,
@@ -37,15 +44,11 @@ pub(super) fn theme_colors(
     if name == "system"
         && let Some(palette) = terminal.filter(|p| p.colors.first().is_some_and(Option::is_some))
     {
-        return (
-            system_theme(palette, mode),
-            palette
-                .colors
-                .get(5)
-                .copied()
-                .flatten()
-                .unwrap_or(Color::rgb(0, 0, 0)),
-        );
+        return Appearance {
+            theme: system_theme(palette, mode),
+            secondary: ansi_color(palette, 5),
+            info: ansi_color(palette, 6),
+        };
     }
     let variant = if mode == ThemeMode::Light {
         "light"
@@ -59,23 +62,33 @@ pub(super) fn theme_colors(
         .or_else(|| catalog.palettes("opencode").ok().flatten())
         .and_then(|palettes| {
             let palette = &palettes[variant];
-            Some((
-                map_palette(palette)?,
-                Color::parse(palette["secondary"].as_str()?)?,
-            ))
+            Some(Appearance {
+                theme: map_palette(palette)?,
+                secondary: Color::parse(palette["secondary"].as_str()?)?,
+                info: Color::parse(palette["info"].as_str()?)?,
+            })
         })
-        .unwrap_or_else(|| (Theme::for_mode(mode), Color::MAGENTA))
+        .unwrap_or_else(|| {
+            let theme = Theme::for_mode(mode);
+            Appearance {
+                theme,
+                secondary: Color::MAGENTA,
+                info: theme.accent,
+            }
+        })
+}
+
+fn ansi_color(palette: &TerminalPalette, index: usize) -> Color {
+    palette
+        .colors
+        .get(index)
+        .copied()
+        .flatten()
+        .unwrap_or(Color::rgb(0, 0, 0))
 }
 
 fn system_theme(palette: &TerminalPalette, mode: ThemeMode) -> Theme {
-    let entry = |index: usize| {
-        palette
-            .colors
-            .get(index)
-            .copied()
-            .flatten()
-            .unwrap_or(Color::rgb(0, 0, 0))
-    };
+    let entry = |index| ansi_color(palette, index);
     let background = palette.background.unwrap_or_else(|| entry(0));
     let foreground = palette
         .foreground

@@ -19,4 +19,5 @@ sesh-sso = { path = "../sesh-sso" }
 sesh-storage = { path = "../sesh-storage" }
 sesh-workflow = { path = "../sesh-workflow" }
 tempfile = "3"
+tokio = { version = "1", features = ["macros", "signal", "time"] }
 unicode-width = "0.2"

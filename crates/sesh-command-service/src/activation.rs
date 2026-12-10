@@ -1,4 +1,4 @@
-use crate::{Context, identity, platform};
+use crate::{Context, RoleEnvironment, identity, platform, progress, select::select};
 use anyhow::Result;
 use chrono::SecondsFormat;
 use clap::Args;
@@ -6,7 +6,7 @@ use serde::Serialize;
 use sesh_credentials::{RoleCredentials, SetCredentialOptions, SetCredentialResult};
 use sesh_sso::{Account, AwsClient};
 use sesh_storage::{Session, TokenCache};
-use std::io::{self, Write};
+use std::io;
 
 #[derive(Args, Default)]
 pub struct Options {
@@ -32,18 +32,25 @@ pub async fn direct(
     options: Options,
     eval: bool,
 ) -> Result<i32> {
+    let info = |message: &str| {
+        if eval {
+            eprintln!("{message}");
+        } else {
+            platform::info(message);
+        }
+    };
     let Some(session) = context.storage.session(&session_name)? else {
         let status = platform::failure(&format!(
             "SSO session '{}' not found.",
             platform::display(&session_name)
         ));
-        platform::info("Run 'awsesh auth --list' to see available sessions.");
+        info("Run 'awsesh auth --list' to see available sessions.");
         return Ok(status);
     };
     let Some(token) = context.storage.get_token(&session.start_url)? else {
         let name = platform::display(&session_name);
         let status = platform::failure(&format!("No valid token found for '{name}'."));
-        platform::info(&format!("Run 'awsesh auth {name}' to authenticate first."));
+        info(&format!("Run 'awsesh auth {name}' to authenticate first."));
         return Ok(status);
     };
     let client = AwsClient::new(&session.sso_region)?;
@@ -53,7 +60,7 @@ pub async fn direct(
             "Account '{}' not found.",
             platform::display(&account_name)
         ));
-        platform::info(&format!(
+        info(&format!(
             "Available accounts: {}",
             accounts
                 .iter()
@@ -78,7 +85,7 @@ pub async fn direct(
     };
     let Some(role) = role else {
         let status = platform::failure("No role specified and no previously selected role found.");
-        platform::info(&format!(
+        info(&format!(
             "Usage: awsesh {} {} <role-name>",
             platform::display(&session_name),
             platform::display(&account_name)
@@ -89,16 +96,13 @@ pub async fn direct(
         .list_account_roles(&token.token, &account.account_id)
         .await?;
     if !roles.contains(&role) {
-        let status = role_not_found(&account_name, &role, &roles, false);
+        let status = role_not_found(&account_name, &role, &roles, eval);
         return Ok(status);
     }
 
     if options.browser {
-        identity::open_console(&client.get_account_url(
-            &account.account_id,
-            &session.start_url,
-            &role,
-        ));
+        let url = client.get_account_url(&account.account_id, &session.start_url, &role);
+        identity::open_console(&url, eval);
         return Ok(0);
     }
     let region = options
@@ -130,7 +134,8 @@ pub async fn direct(
             platform::display(&account_name),
             platform::display(&account.account_id)
         ));
-        platform::info(&format!("Role: {}\n", platform::display(&activation.role)));
+        platform::info(&format!("Role: {}", platform::display(&activation.role)));
+        println!();
         platform::info("Usage: aws sts get-caller-identity");
     }
     Ok(0)
@@ -177,10 +182,10 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
                     .cmp(&(Some(&right.name) != last.as_ref()))
                     .then_with(|| platform::display_collation().compare(&left.name, &right.name))
             });
-            let selected = platform::choose(
+            let selected = select(
                 "SSO session",
                 &sessions,
-                |session| format!("{} ({})", session.name, session.start_url),
+                |session| (&session.name, Some(&session.start_url)),
                 quiet,
             )?;
             let Some(session) = selected else {
@@ -190,7 +195,11 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
         }
     };
     context.storage.set_last_session(&session.name)?;
-    let token = context.login(&session, false, true, quiet).await?;
+    let Some(token) =
+        crate::authenticate(&context.workflow, &context.storage, &session, quiet).await?
+    else {
+        return Ok(0);
+    };
     let client = AwsClient::new(&session.sso_region)?;
     let mut accounts = client.list_accounts(&token.token).await?;
     if accounts.is_empty() {
@@ -208,11 +217,15 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
         account
     } else {
         let last = context.storage.last_account(&session.name)?;
-        accounts.sort_by_key(|account| Some(&account.account_id) != last.as_ref());
-        let selected = platform::choose(
+        accounts.sort_by(|left, right| {
+            (Some(&left.account_id) != last.as_ref())
+                .cmp(&(Some(&right.account_id) != last.as_ref()))
+                .then_with(|| platform::display_collation().compare(&left.name, &right.name))
+        });
+        let selected = select(
             "account",
             &accounts,
-            |account| format!("{} ({})", account.name, account.account_id),
+            |account| (&account.name, Some(&account.account_id)),
             quiet,
         )?;
         let Some(account) = selected else {
@@ -265,7 +278,7 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
                     .cmp(&(Some(right) != preferred.as_ref()))
                     .then_with(|| platform::display_collation().compare(left, right))
             });
-            let Some(role) = platform::choose("role", &roles, String::clone, quiet)? else {
+            let Some(role) = select("role", &roles, |role| (role, None), quiet)? else {
                 return Ok(0);
             };
             role.clone()
@@ -278,10 +291,15 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
     if request.options.browser {
         let url = client.get_account_url(&account.account_id, &session.start_url, &role);
         if platform::open_browser(&url) {
-            platform::success("Opened AWS console in browser");
+            platform::guided_message("32", "◆", "Opened AWS console in browser", quiet);
         } else {
-            platform::info("Could not open a browser — open this URL manually:");
-            println!("  {}", platform::display(&url));
+            platform::guided_message(
+                "34",
+                "●",
+                "Could not open a browser — open this URL manually:",
+                quiet,
+            );
+            hint(&format!("  {}", platform::display(&url)), quiet);
         }
         return Ok(0);
     }
@@ -297,10 +315,16 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
         region,
         profile: request.options.profile,
     };
-    if !quiet {
-        platform::info("Getting credentials...");
-    }
-    let (result, credentials) = activation.write(context, &client, &token).await?;
+    let Some((result, credentials)) = progress::run(
+        quiet,
+        "Getting credentials",
+        "Credentials set",
+        activation.write(context, &client, &token),
+    )
+    .await?
+    else {
+        return Ok(0);
+    };
     if request.eval {
         activation.print_eval(&result, &credentials)?;
     } else if request.json {
@@ -316,7 +340,6 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
                 .to_rfc3339_opts(SecondsFormat::Millis, true),
         })?;
     } else {
-        platform::success("Credentials set");
         platform::key_value("Profile", &platform::display(&result.profile_name), 2);
         platform::key_value("Region", &platform::display(&activation.region), 2);
         platform::key_value(
@@ -443,25 +466,16 @@ impl Activation<'_> {
         result: &SetCredentialResult,
         credentials: &RoleCredentials,
     ) -> Result<()> {
-        let expiration = result
-            .expiration
-            .to_rfc3339_opts(SecondsFormat::Millis, true);
-        let variables = [
-            ("AWS_PROFILE", result.profile_name.as_str()),
-            ("AWSESH_ACCOUNT_ID", &self.account.account_id),
-            ("AWSESH_ACCOUNT_NAME", &self.account.name),
-            ("AWSESH_ROLE_NAME", &self.role),
-            ("AWSESH_SESSION_NAME", &self.session.name),
-            ("AWS_REGION", &self.region),
-            ("AWS_ACCESS_KEY_ID", &credentials.access_key_id),
-            ("AWS_SECRET_ACCESS_KEY", &credentials.secret_access_key),
-            ("AWS_SESSION_TOKEN", &credentials.session_token),
-            ("AWS_SESSION_EXPIRATION", &expiration),
-        ];
-        let mut output = io::stdout().lock();
-        for (key, value) in variables {
-            writeln!(output, "export {key}='{}'", value.replace('\'', "'\"'\"'"))?;
+        RoleEnvironment {
+            profile_name: &result.profile_name,
+            account_id: &self.account.account_id,
+            account_name: &self.account.name,
+            role_name: &self.role,
+            session_name: &self.session.name,
+            region: &self.region,
+            credentials,
         }
+        .write(io::stdout().lock())?;
         Ok(())
     }
 }

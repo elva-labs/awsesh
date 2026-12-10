@@ -1,9 +1,10 @@
+use super::keybindings::Control;
 use super::{Picker, RoleIntent, Screen, actions, chrome, dialog};
 use crate::snapshot::display;
 use chrono::{DateTime, Utc};
 use icu_normalizer::DecomposingNormalizerBorrowed;
 use opentui::{
-    input::{KeyCode, KeyEvent, KeyEventKind, Modifiers},
+    input::{KeyEventKind, Modifiers},
     prelude::*,
 };
 use sesh_command_service::display_collation;
@@ -537,7 +538,7 @@ pub(super) fn render_roles(picker: &mut Picker, app: &App, preferred: Option<&st
         return;
     };
     let title = match intent {
-        RoleIntent::Prefer | RoleIntent::Activate => "Select Role",
+        RoleIntent::Prefer => "Select Role",
         RoleIntent::Console => "Select Role for AWS Console",
     };
     let query = picker.dialog.input.value();
@@ -573,14 +574,12 @@ pub(super) fn render_roles(picker: &mut Picker, app: &App, preferred: Option<&st
         .list_roles(app, title, &picker.keybindings.hint("back"), &rows);
 }
 
-pub(super) fn role_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
+pub(super) fn role_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Control<'_>) -> bool {
     let mut picker = state.borrow_mut();
     let back = picker.keybindings.matches("back", key);
     let select = picker.keybindings.matches("select", key);
     let shortcuts = Modifiers::CTRL | Modifiers::ALT | Modifiers::META;
-    let typing = picker.dialog.editing()
-        && matches!(key.code, KeyCode::Char(_))
-        && key.modifiers.bits() & shortcuts.bits() == 0;
+    let typing = picker.dialog.editing() && key.is_typing(shortcuts);
     if typing && !select && !back {
         return false;
     }
@@ -605,13 +604,14 @@ pub(super) fn role_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEv
             .selected()
             .saturating_add_signed(delta)
             .min(last);
+        picker.dialog.follow_selection();
         picker.dialog.select(next);
         let selected = picker.dialog.selected_id().map(str::to_owned);
         render_roles(&mut picker, cx.app(), selected.as_deref());
         return true;
     }
     if picker.keybindings.matches("filter", key) {
-        if key.kind == KeyEventKind::Press {
+        if key.kind() == KeyEventKind::Press {
             picker.dialog.focus_field(&picker.dialog.input);
         }
         return true;
@@ -619,7 +619,7 @@ pub(super) fn role_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEv
     if !back && !select {
         return false;
     }
-    if key.kind == KeyEventKind::Press {
+    if key.kind() == KeyEventKind::Press {
         let Screen::Roles { account_id, intent } = &picker.screen else {
             return false;
         };

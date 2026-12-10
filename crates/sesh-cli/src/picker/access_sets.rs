@@ -1,3 +1,4 @@
+use super::keybindings::Control;
 use super::{
     Keybindings, Operation, Picker, Screen, actions,
     chrome::{self, Page, Row, Tone},
@@ -6,7 +7,7 @@ use super::{
 };
 use crate::{shell::open_browser, snapshot::display};
 use opentui::{
-    input::{KeyCode, KeyEvent, KeyEventKind, Modifiers},
+    input::{KeyEventKind, Modifiers},
     prelude::*,
 };
 use sesh_core::snapshot::Account;
@@ -379,14 +380,19 @@ fn render_dialog(picker: &mut Picker, app: &App, preferred: Option<&str>) {
             let body = opentui::prelude::View::new(app)
                 .padding_x(2)
                 .gap(1)
-                .child(&Dialog::header(app, title, &back, theme.error))
+                .child(&picker.dialog.header(app, title, &back, theme.error))
                 .child(
                     &Text::new(app, description)
                         .fg(theme.foreground)
                         .wrap(WrapMode::Word)
                         .margin_edge(Edge::Bottom, 1),
                 )
-                .child(&Dialog::footer(app, "", action, theme.error).justify(Justify::Start));
+                .child(
+                    &picker
+                        .dialog
+                        .footer(app, "", action, theme.error)
+                        .justify(Justify::Start),
+                );
             picker.dialog.show(app, &body);
             return;
         }
@@ -404,7 +410,7 @@ fn render_dialog(picker: &mut Picker, app: &App, preferred: Option<&str>) {
     let mut body = opentui::prelude::View::new(app)
         .padding_x(2)
         .gap(1)
-        .child(&Dialog::header(app, title, &back, theme.foreground))
+        .child(&picker.dialog.header(app, title, &back, theme.foreground))
         .child(
             &Text::new(app, description)
                 .fg(theme.muted)
@@ -415,11 +421,11 @@ fn render_dialog(picker: &mut Picker, app: &App, preferred: Option<&str>) {
         Dialog::edit_colors(input, theme, false);
         body = body.child(&input.clone().margin_y(0).placeholder(placeholder));
     }
-    body = body.child(&Dialog::footer(app, "", "Submit", theme.highlight_bg));
+    body = body.child(&picker.dialog.footer(app, "", "Submit", theme.highlight_bg));
     picker.dialog.show(app, &body);
 }
 
-pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
+pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Control<'_>) -> bool {
     let mut picker = state.borrow_mut();
     let Screen::AccessSets(view) = &picker.screen else {
         return false;
@@ -431,7 +437,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
         if !(select || go_back) {
             return false;
         }
-        if key.kind == KeyEventKind::Press {
+        if key.kind() == KeyEventKind::Press {
             if go_back && !picker.input.value().is_empty() {
                 picker.input.set_value("");
                 picker.render(None);
@@ -445,14 +451,13 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
         return false;
     }
     let command_modifiers = Modifiers::CTRL | Modifiers::ALT | Modifiers::META;
-    let typing = matches!(key.code, KeyCode::Char(_))
-        && key.modifiers.bits() & command_modifiers.bits() == 0;
+    let typing = key.is_typing(command_modifiers);
     let search_dialog = view.search_dialog();
     if !view.text_entry()
         && !(search_dialog && typing)
         && let Some((action, delta)) = navigation(&picker.keybindings, key)
     {
-        if key.kind != KeyEventKind::Release {
+        if key.kind() != KeyEventKind::Release {
             if search_dialog {
                 let count = picker.dialog.row_count();
                 picker.dialog.move_selection(count, delta);
@@ -463,7 +468,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
         }
         return true;
     }
-    if key.kind != KeyEventKind::Press {
+    if key.kind() != KeyEventKind::Press {
         return select || go_back;
     }
     if go_back {
@@ -556,7 +561,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
                         || matches!(byte, b'-' | b'_')
                 })
             {
-                picker.dialog.status("Access set names may use lowercase letters, digits, hyphens and underscores (up to 128 characters).");
+                picker.error("Access set names may use lowercase letters, digits, hyphens and underscores (up to 128 characters).");
             } else {
                 drop(picker);
                 choose_session(state, cx.app(), Edit::Create(name));
@@ -630,7 +635,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
                 alias
             };
             if let Err(error) = binding.validate() {
-                picker.dialog.status(&error.to_string());
+                picker.error(&error.to_string());
             } else {
                 let edit = edit.clone();
                 drop(picker);
@@ -672,7 +677,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
     true
 }
 
-fn navigation(keybindings: &Keybindings, key: &KeyEvent) -> Option<(SelectAction, isize)> {
+fn navigation(keybindings: &Keybindings, key: Control<'_>) -> Option<(SelectAction, isize)> {
     if keybindings.matches("nav_up", key) {
         Some((SelectAction::MoveUp, -1))
     } else if keybindings.matches("nav_down", key) {
@@ -787,7 +792,9 @@ fn load(
             };
             let query = picker.input.value();
             show_with_query(&mut picker, cx, view, preferred.as_deref(), &query);
-            picker.message(message);
+            if !message.is_empty() {
+                picker.success(message);
+            }
         },
     );
 }
@@ -798,7 +805,7 @@ fn choose_session(state: &Rc<RefCell<Picker>>, app: &App, edit: Edit) {
         state,
         app,
         Operation::Browse,
-        "Loading SSO sessions…",
+        actions::Progress::ToastErrors("Loading SSO sessions…"),
         async move {
             if let Edit::Create(name) = &edit {
                 anyhow::ensure!(
@@ -831,7 +838,7 @@ fn load_accounts(state: &Rc<RefCell<Picker>>, app: &App, edit: Edit, name: Strin
         state,
         app,
         Operation::Browse,
-        "Loading AWS accounts…",
+        actions::Progress::ToastErrors("Loading AWS accounts…"),
         async move {
             let mut snapshot = workflow.snapshot(Some(&name), false)?;
             let authenticated = snapshot
@@ -868,7 +875,7 @@ fn sign_in(state: &Rc<RefCell<Picker>>, app: &App, edit: Edit, name: String) {
         state,
         app,
         Operation::SignIn(name.clone()),
-        "Starting SSO sign-in…",
+        actions::Progress::ToastErrors("Starting SSO sign-in…"),
         async move { login.start_login(&login_name).await },
         move |state, cx, prompt| {
             let message = format!(
@@ -881,7 +888,7 @@ fn sign_in(state: &Rc<RefCell<Picker>>, app: &App, edit: Edit, name: String) {
                 state,
                 cx.app(),
                 Operation::SignIn(name.clone()),
-                &message,
+                actions::Progress::ToastErrors(&message),
                 async move {
                     tokio::task::spawn_blocking(move || {
                         let _ = open_browser(&prompt.url);
@@ -930,7 +937,7 @@ fn load_roles(
         state,
         cx.app(),
         Operation::Browse,
-        "Loading IAM roles…",
+        actions::Progress::ToastErrors("Loading IAM roles…"),
         async move {
             let snapshot = workflow
                 .load_roles(&session, &account.account_id, refresh)
@@ -960,8 +967,10 @@ fn confirm_member_removal(
     member: AccessProfile,
 ) {
     if set.profiles.len() == 1 {
-        picker.message(
-            "An access set needs at least one profile. Delete the set to remove its only profile.",
+        picker.toast(
+            super::Variant::Error,
+            "An access set needs at least one profile.",
+            5,
         );
     } else {
         show(picker, cx, View::ConfirmRemoval(set, Some(member)), None);
@@ -978,10 +987,11 @@ fn save_member(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, edit: Edit, binding
             None,
             vec![binding],
             alias,
-            "Access set created.",
+            "Access set created".to_owned(),
         ),
         Edit::Add(set) => {
             let mut profiles = set.profiles.iter().map(profile_binding).collect::<Vec<_>>();
+            let message = format!("Added {}", binding.alias);
             profiles.push(binding);
             persist(
                 state,
@@ -990,7 +1000,7 @@ fn save_member(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, edit: Edit, binding
                 Some(set),
                 profiles,
                 alias,
-                "Profile added.",
+                message,
             );
         }
         Edit::Replace(set, member) => {
@@ -1021,7 +1031,7 @@ fn save_member(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, edit: Edit, binding
                 Some(set),
                 profiles,
                 alias,
-                "Profile updated.",
+                "Profile updated".to_owned(),
             );
         }
     }
@@ -1034,14 +1044,14 @@ fn persist(
     original: Option<AccessSet>,
     profiles: Vec<ProfileBinding>,
     preferred: Option<String>,
-    message: &'static str,
+    message: String,
 ) {
     let workflow = state.borrow().workflow.clone();
     actions::run(
         state,
         app,
         Operation::Write,
-        "Saving access set…",
+        actions::Progress::ToastErrors("Saving access set…"),
         async move {
             let original = original.map(|set| {
                 let profiles = set.profiles.iter().map(profile_binding).collect::<Vec<_>>();
@@ -1055,7 +1065,7 @@ fn persist(
         move |state, cx, set| {
             let mut picker = state.borrow_mut();
             show(&mut picker, cx, View::Detail(set), preferred.as_deref());
-            picker.message(message);
+            picker.success(&message);
         },
     );
 }
@@ -1075,7 +1085,7 @@ fn remove(state: &Rc<RefCell<Picker>>, app: &App, set: AccessSet, member: Option
             Some(set),
             profiles,
             None,
-            "Profile removed.",
+            "Profile removed".to_owned(),
         );
         return;
     }
@@ -1084,14 +1094,14 @@ fn remove(state: &Rc<RefCell<Picker>>, app: &App, set: AccessSet, member: Option
         state,
         app,
         Operation::Write,
-        "Deleting access set…",
+        actions::Progress::ToastErrors("Deleting access set…"),
         async move {
             let original = set.profiles.iter().map(profile_binding).collect::<Vec<_>>();
             workflow.remove_access_set(&set.name, &original).await
         },
         |state, cx, ()| {
             show(&mut state.borrow_mut(), cx, View::List(Vec::new()), None);
-            load(state, cx.app(), None, None, "Access set deleted.");
+            load(state, cx.app(), None, None, "Access set deleted");
         },
     );
 }
@@ -1101,18 +1111,22 @@ fn assume(state: &Rc<RefCell<Picker>>, app: &App, set: AccessSet) {
     if set.profiles.is_empty() {
         state
             .borrow()
-            .message("Add a profile before assuming this access set.");
+            .warning("Add a profile before assuming this access set.");
         return;
     }
-    let message = format!("Assumed access set {}.", display(&set.name));
+    let message = format!("Assumed access set \"{}\"", display(&set.name));
     let progress = format!("Assuming {}…", display(&set.name));
     actions::run(
         state,
         app,
         Operation::Write,
-        &progress,
+        progress.as_str(),
         async move { workflow.assume_access_set(&set.name).await },
-        move |state, _, _| state.borrow().message(&message),
+        move |state, _, _| {
+            let picker = state.borrow();
+            picker.message("");
+            picker.success(&message);
+        },
     );
 }
 

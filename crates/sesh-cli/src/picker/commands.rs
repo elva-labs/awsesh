@@ -1,7 +1,8 @@
 use super::{
     Operation, Picker, RoleIntent, Screen, actions, configuration, credentials,
     dialog::{Dialog, Row},
-    keybindings, matches_query, palette, preferences, sessions,
+    keybindings::{self, Control},
+    matches_query, palette, preferences, sessions,
 };
 use crate::snapshot::display;
 use opentui::{
@@ -10,11 +11,7 @@ use opentui::{
 };
 use serde_json::{Value, json};
 use sesh_appearance::ThemeCatalog;
-use std::{
-    borrow::Cow,
-    cell::RefCell,
-    rc::{Rc, Weak},
-};
+use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 #[path = "keybind_editor.rs"]
 mod keybind_editor;
@@ -29,7 +26,7 @@ enum Mode {
     Commands(Vec<Action>),
     Settings(Value),
     Keybinds(Value),
-    KeybindEditor(Editor, Weak<RefCell<Picker>>),
+    KeybindEditor(Editor),
     Themes(ThemeSelection),
     Region,
 }
@@ -39,7 +36,7 @@ struct ThemeSelection {
     names: Vec<String>,
     current: String,
     mode: String,
-    original: (Theme, Color),
+    original: palette::Appearance,
 }
 
 impl ThemeSelection {
@@ -63,11 +60,11 @@ impl ThemeSelection {
             mode: configuration::DialogSettings::from_config(config)
                 .mode
                 .to_owned(),
-            original: (picker.app.theme(), picker.secondary),
+            original: picker.appearance(),
         })
     }
 
-    fn colors(&self, app: &App, name: &str) -> (Theme, Color) {
+    fn colors(&self, app: &App, name: &str) -> palette::Appearance {
         if name == self.current {
             return self.original;
         }
@@ -103,6 +100,7 @@ enum Action {
     RemoveGroup(String),
     SetGroupCollapsed(String, bool),
     Profile,
+    ClearProfile,
     Region,
     Activate,
     Roles,
@@ -141,6 +139,7 @@ impl Action {
                 return format!("{action} group: {}", display(group)).into();
             }
             Self::Profile => "Set CLI Profile",
+            Self::ClearProfile => "Clear CLI Profile",
             Self::Region => "Set Region",
             Self::Activate => "Activate credentials for selected account",
             Self::Roles => "View Roles",
@@ -169,6 +168,7 @@ impl Action {
             | Self::Favorite(_)
             | Self::MoveToGroup
             | Self::Profile
+            | Self::ClearProfile
             | Self::Region => "Account",
             Self::RenameGroup(_) | Self::RemoveGroup(_) | Self::SetGroupCollapsed(..) => "Groups",
             _ => "Other",
@@ -192,6 +192,7 @@ impl Action {
             Self::Favorite(_) => "account_favorite",
             Self::MoveToGroup => "account_group",
             Self::Profile => "profile_set",
+            Self::ClearProfile => "profile_clear",
             Self::Region => "region_set",
             Self::SelectSession | Self::Activate => "select",
             Self::BackToSessions => "back",
@@ -225,8 +226,13 @@ impl Action {
                     actions.extend([Self::Favorite(account.pinned), Self::MoveToGroup]);
                 }
                 actions.push(Self::Refresh);
-                if account.is_some() {
+                if let Some(account) = account {
                     actions.extend([Self::Console, Self::Roles, Self::Profile, Self::Region]);
+                    let role = Picker::preferred_role(account)
+                        .or_else(|| account.roles.first().map(String::as_str));
+                    if role.is_some_and(|role| account.profiles.contains_key(role)) {
+                        actions.push(Self::ClearProfile);
+                    }
                 }
                 for group in preferences::groups(&picker.snapshot) {
                     let collapse = !picker
@@ -312,27 +318,23 @@ impl Action {
                         super::credentials::open(state, cx);
                     }
                     Self::KillSession | Self::CleanupSession | Self::Cleanup => {
-                        let change = {
-                            let picker = state.borrow();
-                            if matches!(self, Self::Cleanup) {
-                                Some(credentials::Change::ClearAll)
-                            } else if matches!(picker.screen, Screen::Sessions) {
-                                picker
-                                    .highlighted()
-                                    .map(|name| credentials::Change::SignOut(name.to_owned()))
-                            } else {
+                        let mut picker = state.borrow_mut();
+                        let change = match self {
+                            Self::KillSession => picker
+                                .highlighted()
+                                .map(|name| credentials::Change::KillSession(name.to_owned())),
+                            Self::CleanupSession => {
+                                actions::remember_account_view(&mut picker);
                                 picker
                                     .snapshot
                                     .session
                                     .clone()
-                                    .map(credentials::Change::SignOut)
+                                    .map(credentials::Change::CleanupSession)
                             }
+                            _ => Some(credentials::Change::CleanupAll),
                         };
                         if let Some(change) = change {
-                            credentials::open(state, cx);
-                            let mut picker = state.borrow_mut();
-                            picker.screen = Screen::Credentials(credentials::View::Confirm(change));
-                            picker.render(None);
+                            credentials::confirm(&mut picker, cx.app(), change);
                         }
                     }
                     Self::Roles => actions::open_roles(state, cx.app(), RoleIntent::Prefer),
@@ -348,6 +350,7 @@ impl Action {
                         cx,
                         preferences::View::Roles(preferences::RoleAction::Profile),
                     ),
+                    Self::ClearProfile => preferences::clear_profile(state, cx.app()),
                     Self::Region => preferences::open_view(state, cx, preferences::View::Region),
                     Self::RenameGroup(group) => {
                         preferences::open_view(state, cx, preferences::View::RenameGroup(group));
@@ -394,29 +397,22 @@ pub(super) fn toggle(picker: &mut Picker, cx: &mut Cx<'_>) {
     render(picker, cx.app(), None);
 }
 
+pub(super) fn credential_command(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, cleanup: bool) {
+    let action = if matches!(state.borrow().screen, Screen::Accounts) {
+        Action::CleanupSession
+    } else if cleanup {
+        Action::Cleanup
+    } else {
+        Action::KillSession
+    };
+    action.run(state, cx);
+}
+
 pub(super) fn dismiss(picker: &mut Picker, cx: &mut Cx<'_>) {
     if let Some(Mode::Themes(themes)) = picker.overlay.as_ref().map(|overlay| &overlay.mode) {
         picker.apply_appearance(cx.app(), themes.original);
     }
     close(picker, cx);
-}
-
-pub(super) fn choosing_theme(picker: &Picker) -> bool {
-    matches!(
-        picker.overlay.as_ref().map(|overlay| &overlay.mode),
-        Some(Mode::Themes(_))
-    )
-}
-
-pub(super) fn highlight_theme(picker: &mut Picker, app: &App, id: &str) {
-    if picker.dialog.selected_id() != Some(id) {
-        render(picker, app, Some(id));
-    }
-}
-
-pub(super) fn accept_theme(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, id: &str) {
-    highlight_theme(&mut state.borrow_mut(), cx.app(), id);
-    submit(state, cx);
 }
 
 fn close(picker: &mut Picker, cx: &mut Cx<'_>) {
@@ -464,7 +460,7 @@ fn show_settings(picker: &mut Picker, cx: &mut Cx<'_>, preferred: Option<&str>) 
     };
     set_mode(picker, cx, Mode::Settings(config), &query, preferred);
     if let Some(error) = failure {
-        picker.message(&format!("{error:#}"));
+        picker.error(&format!("{error:#}"));
     }
 }
 
@@ -532,8 +528,9 @@ pub(super) fn render(picker: &mut Picker, app: &App, preferred: Option<&str>) {
                 .collect();
             ("Keybinds", Some("Search keybinds..."))
         }
-        Mode::KeybindEditor(editor, state) => {
-            picker.dialog.show(app, &editor.body(app, &back, state));
+        Mode::KeybindEditor(editor) => {
+            let body = editor.body(app, &back, &picker.dialog);
+            picker.dialog.show(app, &body);
             return;
         }
         Mode::Themes(themes) => {
@@ -550,12 +547,11 @@ pub(super) fn render(picker: &mut Picker, app: &App, preferred: Option<&str>) {
             let body = View::new(app)
                 .padding_x(2)
                 .gap(1)
-                .child(&Dialog::header(
-                    app,
-                    "Default AWS region",
-                    &back,
-                    theme.foreground,
-                ))
+                .child(
+                    &picker
+                        .dialog
+                        .header(app, "Default AWS region", &back, theme.foreground),
+                )
                 .child(
                     &picker
                         .dialog
@@ -563,7 +559,7 @@ pub(super) fn render(picker: &mut Picker, app: &App, preferred: Option<&str>) {
                         .margin_y(0)
                         .placeholder("e.g. us-east-1"),
                 )
-                .child(&Dialog::footer(app, "", "Save", theme.highlight_bg));
+                .child(&picker.dialog.footer(app, "", "Save", theme.highlight_bg));
             let focused = picker.dialog.input.is_focused();
             picker.dialog.show(app, &body);
             if focused {
@@ -603,7 +599,7 @@ pub(super) fn render(picker: &mut Picker, app: &App, preferred: Option<&str>) {
         && let Some(row) = rows.get(selected)
     {
         let colors = themes.colors(app, &row.id);
-        if colors != (app.theme(), picker.secondary) {
+        if colors != picker.appearance() {
             picker.apply_appearance(app, colors);
         }
     }
@@ -669,7 +665,7 @@ fn settings_rows(config: &Value) -> Vec<Row> {
     rows
 }
 
-pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
+pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Control<'_>) -> bool {
     let mut picker = state.borrow_mut();
     let Some(overlay) = &picker.overlay else {
         return false;
@@ -677,7 +673,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
     let back = picker.keybindings.matches("back", key);
     let select = picker.keybindings.matches("select", key);
     if back || select {
-        if key.kind != KeyEventKind::Press {
+        if key.kind() != KeyEventKind::Press {
             return true;
         }
         if back {
@@ -695,8 +691,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
     }
     if !matches!(overlay.mode, Mode::Region) {
         let modifiers = Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER | Modifiers::META;
-        let typing =
-            matches!(key.code, KeyCode::Char(_)) && key.modifiers.bits() & modifiers.bits() == 0;
+        let typing = key.is_typing(modifiers);
         let configured = !picker.dialog.editing() || !typing;
         let bindings = &picker.keybindings;
         let fixed_arrows = picker.dialog.editing();
@@ -716,7 +711,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
             None
         };
         if let Some(delta) = delta {
-            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            if matches!(key.kind(), KeyEventKind::Press | KeyEventKind::Repeat) {
                 let keep_highlight_at_top = matches!(&overlay.mode, Mode::Themes(themes)
                     if picker.dialog.selected_id() == Some(themes.current.as_str())
                         && picker.dialog.selected_starts_scrolled_list());
@@ -740,7 +735,7 @@ pub(super) fn handle_key_editor(
 ) -> bool {
     let mut picker = state.borrow_mut();
     let busy = picker.pending.is_some();
-    let Some(Mode::KeybindEditor(editor, _)) =
+    let Some(Mode::KeybindEditor(editor)) =
         picker.overlay.as_mut().map(|overlay| &mut overlay.mode)
     else {
         return false;
@@ -774,18 +769,46 @@ pub(super) fn handle_key_editor(
     true
 }
 
+pub(super) fn handle_editor_control(
+    state: &Rc<RefCell<Picker>>,
+    cx: &mut Cx<'_>,
+    action: &str,
+) -> bool {
+    let editor_open = matches!(
+        state.borrow().overlay.as_ref().map(|overlay| &overlay.mode),
+        Some(Mode::KeybindEditor(_))
+    );
+    if !editor_open {
+        return false;
+    }
+    if action == "back" {
+        open_keybinds(&mut state.borrow_mut(), cx);
+        return true;
+    }
+    let action = match action {
+        "keybind_add" => EditorAction::Add,
+        "keybind_add_leader" => EditorAction::AddLeader,
+        "keybind_remove" => EditorAction::Remove,
+        "keybind_clear" => EditorAction::Clear,
+        "keybind_reset" => EditorAction::Reset,
+        "keybind_save" => EditorAction::Save,
+        _ => return false,
+    };
+    apply_editor_action(state, cx, action);
+    true
+}
+
 fn apply_editor_action(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, action: EditorAction) {
     let mut picker = state.borrow_mut();
     if picker.pending.is_some() {
         return;
     }
-    let Some(Mode::KeybindEditor(editor, _)) =
+    let Some(Mode::KeybindEditor(editor)) =
         picker.overlay.as_mut().map(|overlay| &mut overlay.mode)
     else {
         return;
     };
     match action {
-        EditorAction::Dismiss => close(&mut picker, cx),
         EditorAction::Save => {
             let action = editor.action;
             let bindings = editor.bindings.clone();
@@ -815,7 +838,7 @@ fn apply_editor_action(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, action: Edi
 fn open_keybinds(picker: &mut Picker, cx: &mut Cx<'_>) {
     match configuration::load() {
         Ok(config) => set_mode(picker, cx, Mode::Keybinds(config), "", None),
-        Err(error) => picker.message(&format!("{error:#}")),
+        Err(error) => picker.error(&format!("{error:#}")),
     }
 }
 
@@ -827,7 +850,7 @@ fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>) {
     if matches!(overlay.mode, Mode::Region) {
         let region = picker.dialog.input.value().trim().to_owned();
         if !configuration::valid_region(&region) {
-            picker.message("Enter an AWS region such as us-east-1.");
+            picker.error("Enter an AWS region such as us-east-1.");
             return;
         }
         drop(picker);
@@ -854,7 +877,7 @@ fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>) {
                     let current = themes.current.clone();
                     set_mode(&mut picker, cx, Mode::Themes(themes), "", Some(&current));
                 }
-                Err(error) => picker.message(&format!("{error:#}")),
+                Err(error) => picker.error(&format!("{error:#}")),
             },
             "theme_mode" => {
                 let current = configuration::DialogSettings::from_config(config).mode;
@@ -900,13 +923,7 @@ fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>) {
         }
         Mode::Keybinds(config) => {
             if let Some(editor) = Editor::new(&value, config) {
-                set_mode(
-                    &mut picker,
-                    cx,
-                    Mode::KeybindEditor(editor, Rc::downgrade(state)),
-                    "",
-                    None,
-                );
+                set_mode(&mut picker, cx, Mode::KeybindEditor(editor), "", None);
             }
         }
         Mode::Region | Mode::KeybindEditor(..) => {}
@@ -944,7 +961,7 @@ fn edit_config(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>) {
                 show_settings(&mut picker, cx, Some("editor"));
                 picker.message("Configuration reloaded.");
             }
-            Err(error) => picker.message(&format!("{error:#}")),
+            Err(error) => picker.error(&format!("{error:#}")),
         }
     });
 }

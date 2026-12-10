@@ -1,9 +1,7 @@
+use super::keybindings::Control;
 use super::{Operation, Picker, Screen, actions, configuration, dialog::Dialog};
 use crate::snapshot::display;
-use opentui::{
-    input::{KeyEvent, KeyEventKind},
-    prelude::*,
-};
+use opentui::{input::KeyEventKind, prelude::*};
 use sesh_workflow::Session;
 use std::{cell::RefCell, rc::Rc};
 
@@ -17,7 +15,6 @@ const FIELDS: [(&str, &str); 4] = [
 pub(super) struct Form {
     original_name: Option<String>,
     is_china: Option<bool>,
-    field: usize,
     inputs: [Input; FIELDS.len()],
     errors: [Text; FIELDS.len()],
     fields: View,
@@ -25,7 +22,7 @@ pub(super) struct Form {
 
 impl Form {
     pub(super) fn editing(&self) -> bool {
-        self.inputs[self.field].is_focused()
+        self.inputs.iter().any(Input::is_focused)
     }
 }
 
@@ -70,7 +67,7 @@ pub(super) fn begin_form(picker: &mut Picker, app: &App, editing: bool) {
     let errors = FIELDS.map(|_| Text::new(app, "").fg(theme.error).visible(false));
     let inputs = std::array::from_fn(|index| {
         let (label, placeholder) = FIELDS[index];
-        let input = Input::new(app)
+        let input = Dialog::pointer_input(Input::new(app))
             .placeholder(placeholder)
             .set_value(&values[index]);
         Dialog::edit_colors(&input, theme, false);
@@ -105,25 +102,23 @@ pub(super) fn begin_form(picker: &mut Picker, app: &App, editing: bool) {
     let body = View::new(app)
         .padding_x(2)
         .gap(1)
-        .child(&Dialog::header(
+        .child(&picker.dialog.header(
             app,
             title,
             &picker.keybindings.hint("back"),
             theme.foreground,
         ))
         .child(&fields)
-        .child(&Dialog::footer(
-            app,
-            "tab to navigate fields",
-            "Save",
-            theme.highlight_bg,
-        ));
+        .child(
+            &picker
+                .dialog
+                .footer(app, "tab to navigate fields", "Save", theme.highlight_bg),
+        );
     picker.dialog.show(app, &body);
     picker.dialog.focus_field(&inputs[0]);
     let form = Form {
         original_name,
         is_china,
-        field: 0,
         inputs,
         errors,
         fields,
@@ -163,7 +158,7 @@ fn organization_hint(organization: &str) -> String {
     }
 }
 
-pub(super) fn form_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
+pub(super) fn form_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Control<'_>) -> bool {
     let mut picker = state.borrow_mut();
     let advance = picker.keybindings.matches("select", key);
     let next = picker.keybindings.direct("tab", key);
@@ -172,7 +167,7 @@ pub(super) fn form_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEv
     if !(advance || next || previous || cancel) {
         return false;
     }
-    if key.kind != KeyEventKind::Press {
+    if key.kind() != KeyEventKind::Press {
         return true;
     }
     if cancel {
@@ -188,8 +183,12 @@ pub(super) fn form_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEv
     if previous || next {
         let count = form.inputs.len();
         let direction = if previous { count - 1 } else { 1 };
-        form.field = (form.field + direction) % count;
-        dialog.focus_field(&form.inputs[form.field]);
+        let field = form
+            .inputs
+            .iter()
+            .position(Input::is_focused)
+            .unwrap_or_default();
+        dialog.focus_field(&form.inputs[(field + direction) % count]);
         return true;
     }
     let values = form.inputs.each_ref().map(Input::value);
@@ -240,7 +239,7 @@ fn save(state: &Rc<RefCell<Picker>>, app: &App, session: Session, original_name:
         state,
         app,
         Operation::Write,
-        "Saving SSO session…",
+        actions::Progress::ToastErrors("Saving SSO session…"),
         async move { workflow.save_session(&session, creating, original_name.as_deref()) },
         move |state, cx, snapshot| {
             cx.app().blur();
@@ -250,10 +249,10 @@ fn save(state: &Rc<RefCell<Picker>>, app: &App, session: Session, original_name:
                 picker.replace_snapshot(snapshot);
                 picker.show_sessions();
                 picker.render(Some(&name));
-                picker.message(if creating {
-                    "SSO session created."
+                picker.success(if creating {
+                    "SSO Session created"
                 } else {
-                    "SSO session updated."
+                    "SSO Session updated"
                 });
             }
             if creating {
@@ -271,7 +270,7 @@ pub(super) fn confirm_delete(picker: &mut Picker, app: &App) {
     let body = View::new(app)
         .padding_x(2)
         .gap(1)
-        .child(&Dialog::header(
+        .child(&picker.dialog.header(
             app,
             "Delete SSO Session?",
             &picker.keybindings.hint("back"),
@@ -286,7 +285,7 @@ pub(super) fn confirm_delete(picker: &mut Picker, app: &App) {
             .wrap(WrapMode::Word)
             .margin_edge(Edge::Bottom, 1),
         )
-        .child(&Dialog::footer(
+        .child(&picker.dialog.footer(
             app,
             "This action cannot be undone.".fg(theme.warning),
             "Delete",
@@ -297,9 +296,9 @@ pub(super) fn confirm_delete(picker: &mut Picker, app: &App) {
     picker.screen = Screen::ConfirmDelete(name);
 }
 
-pub(super) fn delete_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
+pub(super) fn delete_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Control<'_>) -> bool {
     let mut picker = state.borrow_mut();
-    if key.kind == KeyEventKind::Press {
+    if key.kind() == KeyEventKind::Press {
         if picker.keybindings.matches("back", key) {
             picker.dialog.close();
             picker.screen = Screen::Sessions;
@@ -316,19 +315,19 @@ pub(super) fn delete_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
 
 pub(super) fn delete(state: &Rc<RefCell<Picker>>, app: &App, name: String) {
     let workflow = state.borrow().workflow.clone();
-    let message = format!("Deleted SSO session {}.", display(&name));
+    let message = format!("SSO Session \"{}\" deleted", display(&name));
     actions::run(
         state,
         app,
         Operation::Write,
-        "Deleting SSO session…",
+        actions::Progress::ToastErrors("Deleting SSO session…"),
         async move { workflow.remove_session(&name) },
         move |state, _cx, snapshot| {
             let mut picker = state.borrow_mut();
             picker.dialog.close();
             picker.replace_snapshot(snapshot);
             picker.show_sessions();
-            picker.message(&message);
+            picker.success(&message);
         },
     );
 }

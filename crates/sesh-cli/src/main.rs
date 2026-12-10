@@ -125,12 +125,12 @@ impl Context {
         })
     }
 
-    fn picker(&self, session: Option<&str>, eval: bool) -> Result<Option<picker::Selection>> {
+    fn picker(&self, session: Option<&str>) -> Result<Option<picker::Selection>> {
         ensure!(
             io::stdin().is_terminal() && io::stdout().is_terminal(),
             "the account picker needs an interactive terminal; use 'sesh accounts --json' for scripts"
         );
-        picker::pick(self.workflow(), session, eval)
+        picker::pick(self.workflow(), session)
     }
 }
 
@@ -161,13 +161,27 @@ async fn run(cli: Cli) -> Result<i32> {
         Some(Command::TuiEval { capture, session }) => {
             run_eval_picker(&context, session.as_deref(), &capture)?;
         }
-        Some(Command::Sessions { json }) => sessions::list(&context, json)?,
+        Some(Command::Sessions { json }) => {
+            if let Err(error) = sessions::list(&context, json) {
+                return Ok(sesh_command_service::failure(&snapshot::display(&format!(
+                    "{error:#}"
+                ))));
+            }
+        }
         Some(Command::Accounts {
             session,
             json,
             cached,
         }) => {
-            sessions::accounts(&context, session.as_deref(), json, cached).await?;
+            return Ok(
+                match sessions::accounts(&context, session.as_deref(), json, cached, cli.eval).await
+                {
+                    Ok(status) => status,
+                    Err(error) => {
+                        sesh_command_service::failure(&snapshot::display(&format!("{error:#}")))
+                    }
+                },
+            );
         }
         Some(Command::AccessSet(command)) => {
             return access_sets::run(&context, command, cli.eval).await;
@@ -204,7 +218,9 @@ fn run_picker(context: &Context, session: Option<&str>, eval: bool) -> Result<i3
     if eval {
         return sesh_command_service::run_picker_eval(session);
     }
-    context.picker(session, false)?;
+    if let Some(selection) = context.picker(session)? {
+        selection.print_summary();
+    }
     Ok(0)
 }
 
@@ -214,9 +230,9 @@ fn run_eval_picker(context: &Context, session: Option<&str>, capture: &Path) -> 
         metadata.is_file() && metadata.len() == 0,
         "invalid picker capture file"
     );
-    let mut output = fs::OpenOptions::new().write(true).open(capture)?;
-    if let Some(selection) = context.picker(session, true)? {
-        writeln!(output, "{}", selection.shell_environment()?)?;
+    let output = fs::OpenOptions::new().write(true).open(capture)?;
+    if let Some(selection) = context.picker(session)? {
+        selection.write_shell_environment(output)?;
     }
     Ok(())
 }
@@ -245,11 +261,14 @@ async fn run_cli() -> Result<i32> {
             .iter()
             .take_while(|arg| *arg != "--")
             .any(|arg| arg == "--licenses")
-        && let Some(status) = sesh_command_service::run_with_terminal_width(&args, columns)
-            .await
-            .map_err(anyhow::Error::msg)?
     {
-        return Ok(status);
+        match sesh_command_service::run_with_terminal_width(&args, columns).await {
+            Ok(Some(status)) => return Ok(status),
+            Ok(None) => {}
+            Err(error) => {
+                return Ok(sesh_command_service::failure(&snapshot::display(&error)));
+            }
+        }
     }
     let cli = Cli::try_parse().unwrap_or_else(|error| {
         if error.kind() == ErrorKind::DisplayHelp {

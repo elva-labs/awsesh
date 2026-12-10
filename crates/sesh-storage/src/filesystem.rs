@@ -59,26 +59,32 @@ impl Storage {
     }
 
     pub(super) fn json_files(&self, directory: &Path) -> Result<Vec<PathBuf>> {
-        let mut directories = vec![directory.to_owned()];
         let mut paths = Vec::new();
-        while let Some(directory) = directories.pop() {
-            self.check_directories(&directory)?;
-            let Some(entries) = optional(&directory, fs::read_dir(&directory))? else {
-                continue;
-            };
-            for entry in entries {
-                let entry = at(&directory, entry)?;
-                let path = entry.path();
-                let kind = at(&path, entry.file_type())?;
-                if kind.is_dir() {
-                    directories.push(path);
-                } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(".json") {
-                    paths.push(path);
-                }
-            }
-        }
+        self.collect_json_files(directory, &mut paths)?;
         paths.sort();
         Ok(paths)
+    }
+
+    pub(super) fn collect_json_files(
+        &self,
+        directory: &Path,
+        paths: &mut Vec<PathBuf>,
+    ) -> Result<()> {
+        self.check_directories(directory)?;
+        let Some(entries) = optional(directory, fs::read_dir(directory))? else {
+            return Ok(());
+        };
+        for entry in entries {
+            let entry = at(directory, entry)?;
+            let path = entry.path();
+            let kind = at(&path, entry.file_type())?;
+            if kind.is_dir() {
+                self.collect_json_files(&path, paths)?;
+            } else if kind.is_file() && entry.file_name().to_string_lossy().ends_with(".json") {
+                paths.push(path);
+            }
+        }
+        Ok(())
     }
 
     fn contents(&self, path: &Path) -> Result<Option<Vec<u8>>> {

@@ -307,7 +307,7 @@ jobs:
               send(b"e")
               expect_screen("Edit SSO Session")
               send(b" renamed\x07")
-              expect_screen("SSO session updated.")
+              expect_screen("SSO Session updated")
               send(b"\x1b")
 
           picker(["tui"], edit_sessions)
@@ -366,7 +366,7 @@ jobs:
               send(b"over")
               expect_screen("over")
               send(b"\x07")
-              expect_screen("Preferred role set to")
+              expect_screen("Default role set to")
               send(b"\x03")
 
           picker(["tui", name], grouped_accounts)
@@ -379,9 +379,9 @@ jobs:
           (config / "sessions/aland.json").write_text(json.dumps({**session, "name": "Åland"}))
 
           def command_prompt(expect_screen, send, _resize):
-              expect_screen("Select SSO session", "> 1. Lantmännen")
+              expect_screen("Select SSO session", "● Lantmännen")
               send(b"\x1b[B")
-              expect_screen("> 2. Åland")
+              expect_screen("● Åland")
               send(b"\x1b")
 
           picker(["set", "--json"], command_prompt, capture=True)

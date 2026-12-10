@@ -12,61 +12,68 @@ mod palette;
 mod pointer;
 mod preferences;
 mod sessions;
+mod startup;
+mod toasts;
 
-use crate::{shell::Script, snapshot::display};
+use crate::snapshot::display;
 use anyhow::{Result, bail};
-use chrono::{DateTime, SecondsFormat, Utc};
-use keybindings::{Keybindings, Settings, TimeFormat};
-use opentui::{
-    app::TaskHandle,
-    input::{KeyEvent, KeyEventKind},
-    prelude::*,
-};
+use chrono::{DateTime, Utc};
+use keybindings::{Control, Keybindings, Settings, TimeFormat};
+use opentui::{app::TaskHandle, input::KeyEventKind, prelude::*};
+use palette::Appearance;
+use sesh_command_service::RoleEnvironment;
 use sesh_core::snapshot::Account;
 use sesh_workflow::{ShellRoleActivation, Snapshot, Workflow};
-use std::{cell::RefCell, collections::BTreeMap, rc::Rc};
+use std::{cell::RefCell, collections::BTreeMap, rc::Rc, time::Duration};
+use toasts::{Toasts, Variant};
 
 pub struct Selection(ShellRoleActivation);
 
 impl Selection {
-    pub fn shell_environment(&self) -> Result<String> {
+    pub fn print_summary(&self) {
         let activation = &self.0;
-        let credentials = &activation.credentials;
-        let mut script = Script::new();
-        script.unset("AWS_SECURITY_TOKEN");
-        script.unset("AWS_DEFAULT_PROFILE");
-        script.export("AWS_PROFILE", &activation.profile_name);
-        script.export("AWSESH_ACCOUNT_ID", &activation.account_id);
-        script.export("AWSESH_ACCOUNT_NAME", &activation.account_name);
-        script.export("AWSESH_ROLE_NAME", &activation.role_name);
-        script.export("AWSESH_SESSION_NAME", &activation.session_name);
-        script.export("AWS_REGION", &activation.region);
-        script.export("AWS_DEFAULT_REGION", &activation.region);
-        script.export("AWS_ACCESS_KEY_ID", &credentials.access_key_id);
-        script.export("AWS_SECRET_ACCESS_KEY", &credentials.secret_access_key);
-        script.export("AWS_SESSION_TOKEN", &credentials.session_token);
-        script.export(
-            "AWS_SESSION_EXPIRATION",
-            &credentials
-                .expiration
-                .to_rfc3339_opts(SecondsFormat::Millis, true),
+        let label = |text| sesh_command_service::paint("38;2;107;114;128", text);
+        let account_id = sesh_command_service::paint("2", &display(&activation.account_id));
+        println!();
+        println!(
+            "{}  {}",
+            label("Session"),
+            display(&activation.session_name)
         );
-        Ok(script.finish())
+        println!(
+            "{}  {} {account_id}",
+            label("Account"),
+            display(&activation.account_name)
+        );
+        println!("{}     {}", label("Role"), display(&activation.role_name));
+        println!("{}   {}", label("Region"), display(&activation.region));
+        if activation.profile_name != "default" && !activation.profile_name.is_empty() {
+            println!(
+                "{}  {}",
+                label("Profile"),
+                display(&activation.profile_name)
+            );
+        }
+        println!();
     }
-}
 
-struct ActivationTarget {
-    session_name: String,
-    account_id: String,
-    account_name: String,
-    role_name: String,
-    profile_name: String,
-    region: String,
+    pub fn write_shell_environment(&self, output: impl std::io::Write) -> std::io::Result<()> {
+        let activation = &self.0;
+        RoleEnvironment {
+            profile_name: &activation.profile_name,
+            account_id: &activation.account_id,
+            account_name: &activation.account_name,
+            role_name: &activation.role_name,
+            session_name: &activation.session_name,
+            region: &activation.region,
+            credentials: &activation.credentials,
+        }
+        .write(output)
+    }
 }
 
 #[derive(Clone, Copy)]
 enum RoleIntent {
-    Activate,
     Prefer,
     Console,
 }
@@ -75,12 +82,12 @@ enum Screen {
     Sessions,
     SessionForm(sessions::Form),
     ConfirmDelete(String),
+    Startup(startup::Prompt),
     Accounts,
     Roles {
         account_id: String,
         intent: RoleIntent,
     },
-    Confirm(ActivationTarget),
     AccessSets(access_sets::View),
     Credentials(credentials::View),
     Preferences(preferences::View),
@@ -107,7 +114,6 @@ struct Picker {
     account_order: Vec<usize>,
     screen: Screen,
     overlay: Option<commands::Overlay>,
-    eval: bool,
     pending: Option<(Operation, TaskHandle)>,
     authentication: Option<authentication::View>,
     filtering: bool,
@@ -118,10 +124,12 @@ struct Picker {
     keybindings: Keybindings,
     default_region: String,
     secondary: Color,
+    info: Color,
     time_format: TimeFormat,
     session_expirations: BTreeMap<String, DateTime<Utc>>,
     chrome: chrome::Chrome,
     dialog: dialog::Dialog,
+    toasts: Rc<RefCell<Toasts>>,
     title: Text,
     input: Input,
     list: Select,
@@ -189,7 +197,10 @@ impl Picker {
             Screen::AccessSets(_) => {
                 return access_sets::render(self, &self.app.clone(), preferred);
             }
-            Screen::SessionForm(_) | Screen::ConfirmDelete(_) | Screen::Preferences(_) => return,
+            Screen::SessionForm(_)
+            | Screen::ConfirmDelete(_)
+            | Screen::Startup(_)
+            | Screen::Preferences(_) => return,
             Screen::Credentials(_) => {
                 return credentials::render(self, &self.app.clone(), preferred);
             }
@@ -197,40 +208,7 @@ impl Picker {
                 chrome::use_plain_layout(self);
                 return self.render_help();
             }
-            Screen::Confirm(_) => chrome::use_plain_layout(self),
         }
-        let Screen::Confirm(selection) = &self.screen else {
-            return;
-        };
-        self.title.set_text(format!(
-            "{}?\nAccount: {} ({})\nRole: {}\nSession: {}  ·  Region: {}",
-            if self.eval {
-                "Activate for current shell"
-            } else {
-                "Activate credentials"
-            },
-            display(&selection.account_id),
-            display(&selection.account_name),
-            display(&selection.role_name),
-            display(&selection.session_name),
-            display(&selection.region),
-        ));
-        self.help.set_text(self.keybindings.help(&[
-            ("nav_up", "Up"),
-            ("nav_down", "Down"),
-            ("select", "Confirm selection"),
-            ("back", "Cancel"),
-            ("command_list", "Commands"),
-            ("help", "Shortcuts"),
-            ("quit", "Quit"),
-        ]));
-        self.input.visible(false);
-        self.visible = vec!["cancel".into(), "activate".into()];
-        let index = preferred.and_then(|value| self.visible.iter().position(|row| row == value));
-        self.list
-            .visible(true)
-            .options(["Cancel", "Activate credentials"])
-            .select(index.unwrap_or(0));
     }
 
     fn render_help(&mut self) {
@@ -246,11 +224,12 @@ impl Picker {
             ("quit", "Quit"),
             ("filter", "Filter"),
             ("refresh", "Refresh"),
-            ("settings", "Account preferences"),
+            ("settings", "Settings"),
             ("session_add", "Add SSO session"),
             ("session_edit", "Edit SSO session"),
             ("session_delete", "Delete SSO session"),
             ("role_list", "Select a role"),
+            ("profile_set", "Set CLI Profile"),
             ("browser_open", "Open AWS Console"),
             ("credentials", "View credentials"),
             ("access_sets", "View access sets"),
@@ -299,11 +278,50 @@ impl Picker {
     }
 
     fn message(&self, message: &str) {
+        self.notify(message, self.app.theme().muted);
+    }
+
+    fn success(&self, message: &str) {
+        self.toast(Variant::Success, message, 3);
+    }
+
+    fn toast(&self, variant: Variant, message: &str, seconds: u64) {
+        Toasts::show(
+            &self.toasts,
+            &self.app,
+            variant,
+            message,
+            Duration::from_secs(seconds),
+        );
+    }
+
+    fn toast_error(&self, error: &anyhow::Error) {
+        self.toast(Variant::Error, &format!("{error:#}"), 5);
+    }
+
+    fn credentials_set(&self, account: &str, role: &str, profile: Option<&str>) {
+        Toasts::credentials(&self.toasts, &self.app, account, role, profile);
+    }
+
+    fn warning(&self, message: &str) {
+        self.notify(message, self.app.theme().warning);
+    }
+
+    fn error(&self, message: &str) {
+        self.notify(message, self.app.theme().error);
+    }
+
+    fn notify(&self, message: &str, color: Color) {
+        let message = message
+            .split('\n')
+            .map(display)
+            .collect::<Vec<_>>()
+            .join("\n");
         if self.dialog.active() {
-            self.dialog.status(&display(message));
+            self.dialog.colored_status(&message, color);
             return;
         }
-        self.status.set_text(display(message));
+        self.status.set_text(&message).fg(color);
         if self.chrome.is_visible() {
             self.status.visible(!message.is_empty());
         }
@@ -350,11 +368,11 @@ impl Picker {
         self.input.focus();
     }
 
-    fn edit_filter(&mut self, cx: &mut Cx<'_>, key: &KeyEvent, back: bool, select: bool) -> bool {
+    fn edit_filter(&mut self, cx: &mut Cx<'_>, key: Control<'_>, back: bool, select: bool) -> bool {
         if !back && !select {
             return false;
         }
-        if key.kind == KeyEventKind::Press {
+        if key.kind() == KeyEventKind::Press {
             if back && !self.input.value().is_empty() {
                 self.input.set_value("");
                 self.render(None);
@@ -365,7 +383,7 @@ impl Picker {
         true
     }
 
-    fn navigation_action(&self, key: &KeyEvent) -> Option<SelectAction> {
+    fn navigation_action(&self, key: Control<'_>) -> Option<SelectAction> {
         if self.keybindings.matches("nav_up", key) {
             Some(SelectAction::MoveUp)
         } else if self.keybindings.matches("nav_down", key) {
@@ -384,6 +402,7 @@ impl Picker {
     }
 
     fn navigate(&mut self, action: SelectAction) {
+        self.chrome.follow_selection(&self.app);
         let group_selected = self
             .highlighted()
             .is_some_and(|id| id.starts_with("group:"));
@@ -412,7 +431,7 @@ impl Picker {
         }
     }
 
-    fn handle_key(state: &Rc<RefCell<Self>>, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
+    fn handle_key(state: &Rc<RefCell<Self>>, cx: &mut Cx<'_>, key: Control<'_>) -> bool {
         let mut picker = state.borrow_mut();
         if picker.authentication.is_some() {
             return authentication::handle_key(&mut picker, cx, key);
@@ -429,12 +448,12 @@ impl Picker {
                     picker.navigate(action);
                     return true;
                 }
-                if key.kind == KeyEventKind::Press && picker.keybindings.matches("filter", key) {
+                if key.kind() == KeyEventKind::Press && picker.keybindings.matches("filter", key) {
                     picker.start_filter();
                     return true;
                 }
             }
-            if matches!(operation, Operation::Write) || key.kind != KeyEventKind::Press {
+            if matches!(operation, Operation::Write) || key.kind() != KeyEventKind::Press {
                 return true;
             }
             if back || quit {
@@ -454,7 +473,7 @@ impl Picker {
         if (picker.overlay.is_some() || !picker.dialog.active())
             && picker.keybindings.matches("command_list", key)
         {
-            if key.kind == KeyEventKind::Press {
+            if key.kind() == KeyEventKind::Press {
                 commands::toggle(&mut picker, cx);
             }
             return true;
@@ -463,7 +482,7 @@ impl Picker {
             drop(picker);
             return commands::handle_key(state, cx, key);
         }
-        if key.kind == KeyEventKind::Press
+        if key.kind() == KeyEventKind::Press
             && (matches!(picker.screen, Screen::Help(_)) && back
                 || !picker.dialog.active()
                     && !picker.input.is_focused()
@@ -472,10 +491,11 @@ impl Picker {
             picker.toggle_help();
             return true;
         }
-        let screen_handler: Option<fn(&Rc<RefCell<Self>>, &mut Cx<'_>, &KeyEvent) -> bool> =
+        let screen_handler: Option<fn(&Rc<RefCell<Self>>, &mut Cx<'_>, Control<'_>) -> bool> =
             match picker.screen {
                 Screen::SessionForm(_) => Some(sessions::form_key),
                 Screen::ConfirmDelete(_) => Some(sessions::delete_key),
+                Screen::Startup(_) => Some(startup::handle_key),
                 Screen::Roles { .. } => Some(account_view::role_key),
                 Screen::AccessSets(_) => Some(access_sets::handle_key),
                 Screen::Credentials(_) => Some(credentials::handle_key),
@@ -493,7 +513,7 @@ impl Picker {
             picker.navigate(action);
             return true;
         }
-        if key.kind != KeyEventKind::Press {
+        if key.kind() != KeyEventKind::Press {
             return false;
         }
         if picker.keybindings.matches("filter", key)
@@ -505,7 +525,7 @@ impl Picker {
             picker.start_filter();
         } else if back {
             match picker.screen {
-                Screen::Confirm(_) | Screen::Roles { .. } => {
+                Screen::Roles { .. } => {
                     picker.show_accounts();
                     picker.message("");
                 }
@@ -517,6 +537,7 @@ impl Picker {
                 Screen::Accounts => picker.show_sessions(),
                 Screen::Sessions => cx.quit(),
                 Screen::SessionForm(_)
+                | Screen::Startup(_)
                 | Screen::AccessSets(_)
                 | Screen::Credentials(_)
                 | Screen::Preferences(_)
@@ -532,6 +553,12 @@ impl Picker {
                 sessions::begin_form(&mut picker, cx.app(), true);
             } else if picker.keybindings.matches("session_delete", key) {
                 sessions::confirm_delete(&mut picker, cx.app());
+            } else if picker.keybindings.matches("session_kill", key) {
+                drop(picker);
+                commands::credential_command(state, cx, false);
+            } else if picker.keybindings.matches("credentials_cleanup", key) {
+                drop(picker);
+                commands::credential_command(state, cx, true);
             } else if picker.keybindings.matches("settings", key) {
                 commands::open_settings(&mut picker, cx);
             } else if picker.keybindings.matches("access_sets", key) {
@@ -560,6 +587,25 @@ impl Picker {
             } else if picker.keybindings.matches("role_list", key) {
                 drop(picker);
                 actions::open_roles(state, cx.app(), RoleIntent::Prefer);
+            } else if picker.keybindings.matches("profile_set", key) {
+                drop(picker);
+                preferences::open_view(
+                    state,
+                    cx,
+                    preferences::View::Roles(preferences::RoleAction::Profile),
+                );
+            } else if picker.keybindings.matches("profile_clear", key) {
+                drop(picker);
+                preferences::clear_profile(state, cx.app());
+            } else if picker.keybindings.matches("region_set", key) {
+                if picker
+                    .highlighted()
+                    .and_then(|id| picker.account(id))
+                    .is_some()
+                {
+                    drop(picker);
+                    preferences::open_view(state, cx, preferences::View::Region);
+                }
             } else if picker.keybindings.matches("account_favorite", key) {
                 drop(picker);
                 actions::toggle_favorite(state, cx.app());
@@ -575,13 +621,15 @@ impl Picker {
             } else if picker.keybindings.matches("browser_open", key) {
                 drop(picker);
                 actions::open_roles(state, cx.app(), RoleIntent::Console);
+            } else if picker.keybindings.matches("credentials_cleanup", key) {
+                drop(picker);
+                commands::credential_command(state, cx, true);
             } else if picker.keybindings.matches("credentials", key) {
                 actions::remember_account_view(&mut picker);
                 drop(picker);
                 credentials::open(state, cx);
             } else if picker.keybindings.matches("settings", key) {
-                drop(picker);
-                preferences::open(state, cx);
+                commands::open_settings(&mut picker, cx);
             } else if picker.keybindings.direct("L", key) || picker.keybindings.direct("l", key) {
                 drop(picker);
                 actions::sign_in(state, cx.app());
@@ -612,9 +660,27 @@ impl Picker {
         self.apply_appearance(app, appearance);
     }
 
-    fn apply_appearance(&mut self, app: &App, (theme, secondary): (Theme, Color)) {
+    fn appearance(&self) -> Appearance {
+        Appearance {
+            theme: self.app.theme(),
+            secondary: self.secondary,
+            info: self.info,
+        }
+    }
+
+    fn apply_appearance(
+        &mut self,
+        app: &App,
+        Appearance {
+            theme,
+            secondary,
+            info,
+        }: Appearance,
+    ) {
         app.set_theme(theme);
         self.secondary = secondary;
+        self.info = info;
+        self.toasts.borrow_mut().set_info(app, info);
         self.chrome.set_theme(theme, app.size().0);
         self.title.fg(theme.accent);
         self.status.fg(theme.muted);
@@ -647,7 +713,7 @@ fn matches_query(text: &str, query: &str) -> bool {
     })
 }
 
-pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Option<Selection>> {
+pub fn pick(workflow: Workflow, session: Option<&str>) -> Result<Option<Selection>> {
     let settings = Settings::load();
     let snapshot = workflow.snapshot(None, false)?;
     if let Some(name) = session
@@ -658,7 +724,7 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
 
     let mut options = settings.apply_appearance(AppOptions {
         tab_focus: false,
-        focus_on_click: false,
+        focus_on_click: true,
         copy_on_select: false,
         exit_on_ctrl_c: false,
         capture_stderr: true,
@@ -666,7 +732,11 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
     });
     options.host.terminal.mouse = opentui::native::MouseTracking::Motion;
     let app = App::new(options)?;
-    let (theme, secondary) = settings.appearance(&app);
+    let Appearance {
+        theme,
+        secondary,
+        info,
+    } = settings.appearance(&app);
     app.set_theme(theme);
     let time_format = settings.time_format();
     let title = Text::new(&app, "").bold().fg(theme.accent);
@@ -682,6 +752,7 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
     let chrome = chrome::Chrome::new(&app, theme, &list);
     chrome.mount(&app, &title, &input, &list, &status, &help);
     let dialog = dialog::Dialog::new(&app);
+    let toasts = Toasts::mount(&app, info);
 
     let picker = Rc::new(RefCell::new(Picker {
         app: app.clone(),
@@ -690,7 +761,6 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
         snapshot,
         screen: Screen::Sessions,
         overlay: None,
-        eval,
         pending: None,
         authentication: None,
         filtering: false,
@@ -701,10 +771,12 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
         keybindings: settings.keybindings,
         default_region: settings.default_region,
         secondary,
+        info,
         time_format,
         session_expirations: BTreeMap::new(),
         chrome,
         dialog,
+        toasts,
         title,
         input: input.clone(),
         list,
@@ -714,6 +786,19 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
     }));
     dialog::Dialog::bind(&picker, &app);
     pointer::bind(&picker, &app);
+    app.on_selection({
+        let picker = Rc::downgrade(&picker);
+        move |cx, text| {
+            if let Some(picker) = picker.upgrade()
+                && cx.app().copy_to_clipboard(text)
+            {
+                picker
+                    .borrow()
+                    .toast(Variant::Info, "Copied to clipboard", 3);
+                cx.app().clear_selection();
+            }
+        }
+    });
     picker.borrow_mut().show_sessions();
     input.on_change({
         let picker = Rc::downgrade(&picker);
@@ -747,7 +832,7 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
                     || matches!(&picker.screen, Screen::SessionForm(form) if form.editing());
                 picker.keybindings.begin(key, editing)
             };
-            let handled = prefix || Picker::handle_key(&picker, cx, key);
+            let handled = prefix || Picker::handle_key(&picker, cx, key.into());
             let leader = picker.borrow_mut().keybindings.end();
             if handled || leader {
                 cx.stop_propagation();
@@ -757,6 +842,8 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
     });
     if let Some(name) = session {
         actions::select_session(&picker, &app, name.to_owned());
+    } else {
+        startup::check(&picker, &app);
     }
     let result = app.run();
     let mut picker = picker.borrow_mut();

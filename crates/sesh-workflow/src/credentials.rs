@@ -24,7 +24,7 @@ pub struct ShellRoleActivation {
 
 impl Workflow {
     pub async fn assume_role(&self, name: &str, account_id: &str, role: &str) -> Result<Snapshot> {
-        self.activate_role(name, account_id, role).await?;
+        self.activate_role(name, account_id, role, None).await?;
         self.snapshot(Some(name), false)
     }
 
@@ -35,7 +35,20 @@ impl Workflow {
         account_id: &str,
         role: &str,
     ) -> Result<ShellRoleActivation> {
-        self.activate_role(name, account_id, role).await
+        self.activate_role(name, account_id, role, None).await
+    }
+
+    pub async fn assume_role_for_profile(
+        &self,
+        name: &str,
+        account_id: &str,
+        role: &str,
+        profile: &str,
+    ) -> Result<ShellRoleActivation> {
+        ensure!(!profile.is_empty(), "A profile name is required");
+        validation::profile(profile)?;
+        self.activate_role(name, account_id, role, Some(profile))
+            .await
     }
 
     async fn activate_role(
@@ -43,12 +56,14 @@ impl Workflow {
         name: &str,
         account_id: &str,
         role: &str,
+        profile: Option<&str>,
     ) -> Result<ShellRoleActivation> {
         let prepared = self.prepare_role(name, account_id, role, false).await?;
         let credentials = self
             .role_credentials(&prepared.session, &prepared.token, account_id, role)
             .await?;
         let _mutation = self.mutation();
+        let remember_account = profile.is_none();
         let options = SetCredentialOptions {
             credentials: credentials.clone(),
             session_name: name.to_owned(),
@@ -56,19 +71,20 @@ impl Workflow {
             account_name: prepared.account_name.clone(),
             role_name: role.to_owned(),
             region: Some(prepared.region.clone()),
-            profile_name: None,
+            profile_name: profile.map(str::to_owned),
         };
         let committed = if self.data_backend.is_some() {
             self.data(
                 "setCredential",
-                (&options, name, &prepared.scope),
+                (&options, name, &prepared.scope, remember_account),
                 || unreachable!(),
             )?
         } else {
-            self.credentials.set_credential(options, true, || {
-                self.verify_sign_in(&prepared.session, &prepared.scope, "role assumption")
-                    .map_err(activation_conflict)
-            })?
+            self.credentials
+                .set_credential(options, remember_account, || {
+                    self.verify_sign_in(&prepared.session, &prepared.scope, "role assumption")
+                        .map_err(activation_conflict)
+                })?
         };
         Ok(ShellRoleActivation {
             profile_name: committed.profile_name,
@@ -88,16 +104,36 @@ impl Workflow {
         role: &str,
         profile: &str,
     ) -> Result<Snapshot> {
-        let session = self.session(name)?;
-        let token = self.authorization(&session)?;
-        let scope = token.role_scope(&session);
         if self.data_backend.is_some() {
+            let session = self.session(name)?;
+            let token = self.authorization(&session)?;
+            let scope = token.role_scope(&session);
             self.data("renewTrackedCredential", (
                 json!({ "profileName": profile, "sessionName": name, "accountId": account_id, "roleName": role }),
                 &session, &token.token, &scope,
             ), || Ok(()))?;
-            return self.snapshot(Some(name), false);
+        } else {
+            self.renew_credential_for_shell(name, account_id, role, profile)
+                .await?;
         }
+        self.snapshot(Some(name), false)
+    }
+
+    /// Renew tracked credentials in place and return the committed credentials for terminal export.
+    pub async fn renew_credential_for_shell(
+        &self,
+        name: &str,
+        account_id: &str,
+        role: &str,
+        profile: &str,
+    ) -> Result<ShellRoleActivation> {
+        ensure!(
+            self.data_backend.is_none(),
+            "Terminal credential capture requires a local credential store"
+        );
+        let session = self.session(name)?;
+        let token = self.authorization(&session)?;
+        let scope = token.role_scope(&session);
         let renewal = self.credentials.prepare_renewal(CredentialIdentity {
             profile_name: profile,
             session_name: name,
@@ -107,6 +143,7 @@ impl Workflow {
         let credentials = self
             .role_credentials(&session, &token, account_id, role)
             .await?;
+        let record = renewal.credential().clone();
         {
             let _mutation = self.mutation();
             self.credentials
@@ -115,7 +152,15 @@ impl Workflow {
                         .map_err(activation_conflict)
                 })?;
         }
-        self.snapshot(Some(name), false)
+        Ok(ShellRoleActivation {
+            profile_name: record.profile_name,
+            session_name: record.session_name,
+            account_id: record.account_id,
+            account_name: record.account_name,
+            role_name: record.role_name,
+            region: record.region.unwrap_or(session.default_region),
+            credentials,
+        })
     }
 
     /// Activate all named profiles in the saved set as a single credential update.
@@ -251,6 +296,15 @@ impl Workflow {
             })?;
         }
         self.snapshot(name, false)
+    }
+
+    pub fn untrack_role_credentials(&self, account_id: &str, role: &str) -> Result<()> {
+        let _mutation = self.mutation();
+        self.data(
+            "clearCredential",
+            (account_id, role, Option::<&str>::None),
+            || Ok(self.credentials.clear_credential(account_id, role, None)?),
+        )
     }
 
     pub fn sign_out(&self, name: &str) -> Result<Snapshot> {

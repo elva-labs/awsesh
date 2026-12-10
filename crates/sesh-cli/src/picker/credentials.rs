@@ -1,5 +1,6 @@
+use super::keybindings::Control;
 use super::{
-    Operation, Picker, Screen, actions,
+    Operation, Picker, Screen, Selection, actions,
     chrome::{self, Page, Row, Tone},
     dialog::Row as DialogRow,
     matches_query,
@@ -7,10 +8,7 @@ use super::{
 use crate::snapshot::display;
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
-use opentui::{
-    input::{KeyEvent, KeyEventKind},
-    prelude::*,
-};
+use opentui::{input::KeyEventKind, prelude::*};
 use sesh_core::snapshot::Credential;
 use sesh_workflow::Workflow;
 use std::{cell::RefCell, rc::Rc};
@@ -23,12 +21,16 @@ pub(super) enum View {
 }
 
 const SIGN_OUT: &str = "sign-out";
-const CATEGORY: &str = "\0category";
+pub(super) const CATEGORY: &str = "\0category";
 
+#[derive(Clone)]
 pub(super) enum Change {
     Renew(Credential),
     Remove(Credential),
     ClearAll,
+    CleanupAll,
+    CleanupSession(String),
+    KillSession(String),
     SignOut(String),
 }
 
@@ -58,6 +60,27 @@ impl Change {
                 "This will remove all CLI credentials.",
                 "Confirm",
             ),
+            Self::CleanupAll => (
+                "Cleanup Credentials".into(),
+                "Are you sure you want to flush all active credentials?".into(),
+                "",
+                "Cleanup",
+            ),
+            Self::CleanupSession(session) => (
+                "Cleanup Session Credentials".into(),
+                format!(
+                    "Are you sure you want to flush all credentials for \"{}\"?",
+                    display(session)
+                ),
+                "",
+                "Cleanup",
+            ),
+            Self::KillSession(session) => (
+                "Kill Session Credentials".into(),
+                format!("Remove all CLI credentials for \"{}\"?", display(session)),
+                "",
+                "Kill",
+            ),
             Self::SignOut(session) => (
                 format!("Sign out of {}?", display(session)),
                 "This will remove all CLI credentials for this SSO session.".into(),
@@ -71,7 +94,8 @@ impl Change {
         match self {
             Self::Renew(_) => "Renew credential",
             Self::Remove(_) => "Remove credential",
-            Self::ClearAll => "Clear all credentials",
+            Self::ClearAll | Self::CleanupAll => "Clear all credentials",
+            Self::CleanupSession(_) | Self::KillSession(_) => "Clear session credentials",
             Self::SignOut(_) => "Sign out",
         }
     }
@@ -80,7 +104,8 @@ impl Change {
         match self {
             Self::Renew(_) => "Renewing credential…",
             Self::Remove(_) => "Removing credential…",
-            Self::ClearAll => "Clearing credentials and signing out…",
+            Self::ClearAll | Self::CleanupAll => "Clearing credentials and signing out…",
+            Self::CleanupSession(_) | Self::KillSession(_) => "Clearing session credentials…",
             Self::SignOut(_) => "Signing out…",
         }
     }
@@ -88,25 +113,40 @@ impl Change {
     fn credential_id(&self) -> Option<String> {
         match self {
             Self::Renew(credential) | Self::Remove(credential) => Some(credential_id(credential)),
-            Self::ClearAll | Self::SignOut(_) => None,
+            _ => None,
         }
     }
 
-    async fn apply(self, workflow: &Workflow) -> Result<String> {
+    fn restore_picker(&self, picker: &mut Picker, app: &App, preferred: Option<&str>) {
         match self {
+            Self::CleanupAll | Self::KillSession(_) => {
+                picker.dialog.close();
+                picker.show_sessions();
+            }
+            Self::CleanupSession(_) => {
+                picker.dialog.close();
+                picker.show_accounts();
+                picker.message("");
+            }
+            _ => show_list(picker, app, preferred),
+        }
+    }
+
+    async fn apply(self, workflow: &Workflow) -> Result<(String, Option<Selection>)> {
+        let message = match self {
             Self::Renew(credential) => {
-                workflow
-                    .renew_credential(
+                let activation = workflow
+                    .renew_credential_for_shell(
                         &credential.session_name,
                         &credential.account_id,
                         &credential.role_name,
                         &credential.profile_name,
                     )
                     .await?;
-                Ok(format!(
-                    "Refreshed credential \"{}\".",
-                    credential.profile_name
-                ))
+                return Ok((
+                    format!("Refreshed credential \"{}\"", credential.profile_name),
+                    Some(Selection(activation)),
+                ));
             }
             Self::Remove(credential) => {
                 workflow.clear_credential(
@@ -115,12 +155,9 @@ impl Change {
                     &credential.profile_name,
                     None,
                 )?;
-                Ok(format!(
-                    "Removed credential \"{}\".",
-                    credential.profile_name
-                ))
+                format!("Removed credential \"{}\"", credential.profile_name)
             }
-            Self::ClearAll => {
+            Self::ClearAll | Self::CleanupAll => {
                 let sessions = workflow.snapshot(None, false)?.sessions;
                 workflow.clear_all_credentials(None)?;
                 let failures: Vec<_> = sessions
@@ -138,15 +175,22 @@ impl Change {
                     "All credentials removed; {}",
                     failures.join("; ")
                 );
-                Ok("All credentials removed.".into())
+                "All credentials removed".into()
+            }
+            Self::CleanupSession(session) => {
+                workflow.sign_out(&session)?;
+                format!("Credentials for \"{session}\" removed")
+            }
+            Self::KillSession(session) => {
+                workflow.sign_out(&session)?;
+                format!("Killed credentials for \"{session}\"")
             }
             Self::SignOut(session) => {
                 workflow.sign_out(&session)?;
-                Ok(format!(
-                    "Signed out of \"{session}\" and removed its CLI credentials."
-                ))
+                format!("Signed out of \"{session}\" and removed its CLI credentials.")
             }
-        }
+        };
+        Ok((message, None))
     }
 }
 
@@ -370,7 +414,18 @@ fn render_dialog(picker: &mut Picker, app: &App, preferred: Option<&str>) {
                         .row()
                         .justify(Justify::SpaceBetween)
                         .child(&Text::new(app, &title).bold().fg(color).wrap(WrapMode::Word))
-                        .child(&Text::new(app, &back).fg(theme.muted).shrink(0.0)),
+                        .child(
+                            &picker
+                                .dialog
+                                .control_label(
+                                    app,
+                                    if back.is_empty() { "esc" } else { &back },
+                                    "back",
+                                    theme.muted,
+                                    Color::TRANSPARENT,
+                                )
+                                .shrink(0.0),
+                        ),
                 )
                 .child(
                     &Text::new(app, message)
@@ -378,16 +433,7 @@ fn render_dialog(picker: &mut Picker, app: &App, preferred: Option<&str>) {
                         .wrap(WrapMode::Word)
                         .margin_edge(Edge::Bottom, 1),
                 );
-            let buttons = opentui::prelude::View::new(app)
-                .row()
-                .gap(1)
-                .shrink(0.0)
-                .child(&Text::new(app, " Cancel ").fg(theme.muted))
-                .child(
-                    &Text::new(app, format!(" {action} "))
-                        .fg(theme.background)
-                        .bg(color),
-                );
+            let buttons = picker.dialog.footer_buttons(app, action, color);
             let footer = opentui::prelude::View::new(app)
                 .gap(1)
                 .padding_edge(Edge::Bottom, 1);
@@ -416,13 +462,13 @@ fn render_dialog(picker: &mut Picker, app: &App, preferred: Option<&str>) {
     picker.dialog.list(app, &title, &back, None, &rows);
 }
 
-pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
+pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Control<'_>) -> bool {
     let mut picker = state.borrow_mut();
     let select = picker.keybindings.matches("select", key);
     let back = picker.keybindings.matches("back", key);
     if picker.filtering {
         if select || back {
-            if key.kind == KeyEventKind::Press {
+            if key.kind() == KeyEventKind::Press {
                 if back && !picker.input.value().is_empty() {
                     picker.input.set_value("");
                     render(&mut picker, cx.app(), None);
@@ -446,7 +492,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
         None
     };
     if let Some((action, delta)) = movement {
-        if key.kind != KeyEventKind::Release {
+        if key.kind() != KeyEventKind::Release {
             if matches!(picker.screen, Screen::Credentials(View::List)) {
                 let previous = picker.list.selected();
                 picker.navigate(action);
@@ -471,7 +517,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
         }
         return true;
     }
-    if key.kind != KeyEventKind::Press {
+    if key.kind() != KeyEventKind::Press {
         return false;
     }
 
@@ -612,19 +658,32 @@ fn cancel_confirmation(picker: &mut Picker, app: &App) {
         show_logout_sessions(picker, app, Some(&session));
     } else {
         let id = change.credential_id();
-        show_list(picker, app, id.as_deref());
+        change.clone().restore_picker(picker, app, id.as_deref());
     }
 }
 
 fn run_change(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, change: Change) {
     let preferred = change.credential_id();
+    let renew = matches!(change, Change::Renew(_));
+    let legacy_success = !matches!(change, Change::SignOut(_));
     let progress = change.progress();
     let label = change.label();
     let (workflow, session) = {
         let mut picker = state.borrow_mut();
-        show_list(&mut picker, cx.app(), preferred.as_deref());
+        change.restore_picker(&mut picker, cx.app(), preferred.as_deref());
+        if let Change::Renew(credential) = &change
+            && !picker
+                .snapshot
+                .sessions
+                .iter()
+                .any(|session| session.name == credential.session_name)
+        {
+            picker.toast(super::Variant::Error, "Session not found", 3);
+            return;
+        }
         (picker.workflow.clone(), picker.snapshot.session.clone())
     };
+    let completed = change.clone();
     actions::run(
         state,
         cx.app(),
@@ -644,14 +703,32 @@ fn run_change(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, change: Change) {
                 }
                 Err(error) => Some(format!("Could not refresh credentials: {error:#}")),
             };
-            show_list(&mut picker, cx.app(), preferred.as_deref());
-            let message = match outcome {
-                Ok(message) => message,
-                Err(error) => format!("{label} failed: {error:#}"),
-            };
-            match refresh_error {
-                Some(error) => picker.message(&format!("{message} {error}")),
-                None => picker.message(&message),
+            completed.restore_picker(&mut picker, cx.app(), preferred.as_deref());
+            match outcome {
+                Ok((message, selection)) => {
+                    if let Some(selection) = selection {
+                        picker.selection = Some(selection);
+                    }
+                    if legacy_success {
+                        picker.success(&message);
+                    } else {
+                        picker.message(&message);
+                    }
+                    if let Some(error) = refresh_error {
+                        picker.warning(&error);
+                    }
+                }
+                Err(error) if renew => {
+                    picker.toast_error(&error);
+                    picker.error(&format!("Failed to get credentials: {error:#}"));
+                }
+                Err(error) => {
+                    let mut message = format!("{label} failed: {error:#}");
+                    if let Some(refresh) = refresh_error {
+                        message.push_str(&format!(". {refresh}"));
+                    }
+                    picker.error(&message);
+                }
             }
         },
     );

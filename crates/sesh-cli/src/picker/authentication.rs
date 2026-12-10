@@ -1,13 +1,9 @@
-use super::{Operation, Picker, dialog::Dialog};
+use super::keybindings::Control;
+use super::{Operation, Picker, Screen, Variant, dialog::Dialog};
 use crate::snapshot::display;
 use anyhow::{Context, Result};
 use chrono::{DateTime, Utc};
-use opentui::{
-    app::TaskHandle,
-    input::{KeyEvent, KeyEventKind},
-    prelude::*,
-    widget::View as Panel,
-};
+use opentui::{app::TaskHandle, input::KeyEventKind, prelude::*, widget::View as Panel};
 use sesh_command_service::{copy_to_clipboard, open_browser};
 use sesh_workflow::{LoginPrompt, Snapshot, Workflow};
 use std::{cell::RefCell, rc::Rc, time::Duration};
@@ -28,7 +24,7 @@ pub(super) struct View {
 impl View {
     fn new(picker: &Picker, app: &App) -> Self {
         let theme = app.theme();
-        let header = Dialog::header(
+        let header = picker.dialog.header(
             app,
             "Authenticate with AWS SSO",
             &picker.keybindings.hint("back"),
@@ -39,14 +35,27 @@ impl View {
             .gap(1)
             .justify(Justify::SpaceBetween)
             .padding_edge(Edge::Bottom, 1)
-            .child(&Panel::new(app).padding_x(1).child(&Text::new(
-                app,
-                ["c".fg(theme.foreground), " Copy code".fg(theme.muted)],
-            )))
             .child(
                 &Panel::new(app)
                     .padding_x(1)
-                    .child(&Text::new(app, "Cancel").fg(theme.muted)),
+                    .child(&picker.dialog.control_label(
+                        app,
+                        ["c".fg(theme.foreground), " Copy code".fg(theme.muted)],
+                        "authentication_copy",
+                        theme.foreground,
+                        Color::TRANSPARENT,
+                    )),
+            )
+            .child(
+                &Panel::new(app)
+                    .padding_x(1)
+                    .child(&picker.dialog.control_label(
+                        app,
+                        "Cancel",
+                        "back",
+                        theme.muted,
+                        Color::TRANSPARENT,
+                    )),
             );
         let spinner = Text::new(app, SPINNER_FRAMES[0])
             .fg(theme.highlight_bg)
@@ -90,6 +99,7 @@ impl View {
         &mut self,
         app: &App,
         state: &Rc<RefCell<Picker>>,
+        dialog: &Dialog,
         authorization: Authorization,
     ) {
         let Authorization {
@@ -116,11 +126,15 @@ impl View {
         );
         self.details.insert(
             1,
-            &Text::new(app, display(&verification_uri))
-                .fg(primary)
-                .underline()
-                .align(Alignment::Center)
-                .wrap(WrapMode::Char),
+            &dialog.control(
+                Text::new(app, display(&verification_uri))
+                    .fg(primary)
+                    .underline()
+                    .align(Alignment::Center)
+                    .wrap(WrapMode::Char)
+                    .selectable(false),
+                "select",
+            ),
         );
         self.details.insert(
             2,
@@ -150,7 +164,11 @@ impl View {
                 let mut picker = state.borrow_mut();
                 picker.cancel_pending();
                 close(&mut picker, cx.app());
-                picker.message("Authentication timed out");
+                if matches!(picker.screen, Screen::Sessions) {
+                    picker.toast(Variant::Error, "Authentication timed out", 5);
+                } else {
+                    picker.error("Authentication timed out");
+                }
             } else {
                 countdown.set_text(remaining(expires_at));
             }
@@ -219,10 +237,15 @@ pub(super) fn start(
                         return;
                     }
                 };
-                let Some(view) = &mut picker.authentication else {
+                let Picker {
+                    authentication,
+                    dialog,
+                    ..
+                } = &mut *picker;
+                let Some(view) = authentication else {
                     return;
                 };
-                view.show_prompt(cx.app(), &completion_state, authorization);
+                view.show_prompt(cx.app(), &completion_state, dialog, authorization);
             }
             let poll_name = name.clone();
             let pending_name = name.clone();
@@ -269,7 +292,11 @@ fn fail(picker: &mut Picker, app: &App, name: &str, error: anyhow::Error) {
     picker.pending = None;
     picker.workflow.cancel_login(name);
     close(picker, app);
-    picker.message(&format!("{error:#}"));
+    if matches!(picker.screen, Screen::Sessions) {
+        picker.toast_error(&error);
+    } else {
+        picker.error(&format!("{error:#}"));
+    }
 }
 
 fn close(picker: &mut Picker, app: &App) {
@@ -285,8 +312,8 @@ fn close(picker: &mut Picker, app: &App) {
     picker.dialog.close();
 }
 
-pub(super) fn handle_key(picker: &mut Picker, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
-    if key.kind != KeyEventKind::Press {
+pub(super) fn handle_key(picker: &mut Picker, cx: &mut Cx<'_>, key: Control<'_>) -> bool {
+    if key.kind() != KeyEventKind::Press {
         return true;
     }
     let quit = picker.keybindings.matches("quit", key);
@@ -299,7 +326,9 @@ pub(super) fn handle_key(picker: &mut Picker, cx: &mut Cx<'_>, key: &KeyEvent) -
     } else if let Some(view) = &mut picker.authentication
         && let Some(prompt) = &view.prompt
     {
-        if picker.keybindings.direct("c", key) {
+        if picker.keybindings.direct("c", key)
+            || picker.keybindings.matches("authentication_copy", key)
+        {
             if let Some(task) = view.copy_task.take() {
                 task.abort();
             }

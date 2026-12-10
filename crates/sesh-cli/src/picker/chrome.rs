@@ -477,6 +477,39 @@ impl Chrome {
         (offset >= start).then_some(index)
     }
 
+    pub(super) fn scroll(&self, x: u16, y: u16, delta: i32, selected: usize) -> bool {
+        let body = self.body.rect();
+        if !self.body.is_shown() || !body.contains(f64::from(x), f64::from(y)) {
+            return false;
+        }
+        let presentation = self.presentation.borrow();
+        let Some(presentation) = presentation.as_ref() else {
+            return false;
+        };
+        let maximum = presentation
+            .row_offsets
+            .last()
+            .copied()
+            .unwrap_or_default()
+            .saturating_sub(body.height as u32);
+        let top = self
+            .scroll_top
+            .get()
+            .saturating_add_signed(delta)
+            .min(maximum);
+        self.scroll_top.set(top);
+        presentation.retained_selection.set(Some(selected));
+        true
+    }
+
+    pub(super) fn follow_selection(&self, app: &App) {
+        if let Some(presentation) = self.presentation.borrow().as_ref()
+            && presentation.retained_selection.take().is_some()
+        {
+            app.request_redraw();
+        }
+    }
+
     pub(super) fn footer_action_at(&self, x: u16, y: u16) -> Option<&'static str> {
         self.footer.action_at(f64::from(x), f64::from(y))
     }

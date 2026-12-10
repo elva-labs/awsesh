@@ -135,7 +135,7 @@ function workflowBackend(awsesh: Awsesh, state: CallbackState, signal?: AbortSig
       case "setCredential": {
         const { credentials } = args[0]
         return awsesh.setCredential({ ...args[0], credentials: { ...credentials, expiration: new Date(credentials.expiration) } }, {
-          validate: () => verify(args[1], args[2], "role assumption"), rememberAccount: true,
+          validate: () => verify(args[1], args[2], "role assumption"), rememberAccount: args[3] ?? true,
         })
       }
       case "renewTrackedCredential": return awsesh.renewTrackedCredential(args[0],
