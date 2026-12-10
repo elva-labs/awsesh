@@ -142,11 +142,17 @@ pub fn run(args: &[String]) -> Result<(), String> {
     }
 
     let Some(plan) = Plan::load()? else {
-        println!("No old config found. Nothing to migrate.");
+        println!(
+            "{}",
+            sesh_command_service::paint("32", "No old config found. Nothing to migrate.")
+        );
         return Ok(());
     };
     if !force && !plan.paths.workflow_snapshot(None)?.sessions.is_empty() {
-        println!("You already have sessions in the new format. Use --force to migrate anyway.");
+        println!(
+            "{} Use --force to migrate anyway.",
+            sesh_command_service::paint("33", "You already have sessions in the new format.")
+        );
         return Ok(());
     }
     let sessions = &plan.sessions;
@@ -155,7 +161,10 @@ pub fn run(args: &[String]) -> Result<(), String> {
         println!("  - {}", super::snapshot::display(&session.name));
     }
     if preview {
-        println!("Dry run complete. No changes made.");
+        println!(
+            "{}",
+            sesh_command_service::paint("32", "Dry run complete. No changes made.")
+        );
         return Ok(());
     }
     if sessions.is_empty() {
@@ -163,7 +172,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Ok(());
     }
     println!(
-        "Back up the old config, migrate sessions and remove the old profiles, tokens and accounts?"
+        "{}",
+        sesh_command_service::paint(
+            "33",
+            "Back up the old config, migrate sessions and remove the old profiles, tokens and accounts?"
+        )
     );
     println!("Press Enter to continue, Ctrl+C to cancel.");
     io::stdout().flush().map_err(|error| error.to_string())?;
@@ -177,7 +190,11 @@ pub fn run(args: &[String]) -> Result<(), String> {
         return Err("Migration cancelled".into());
     }
     let outcome = plan.apply(false)?;
-    println!("Migration complete. Backup: {}", outcome.backup.display());
+    println!(
+        "{} Backup: {}",
+        sesh_command_service::paint("32", "Migration complete."),
+        super::snapshot::display(&outcome.backup.to_string_lossy())
+    );
     Ok(())
 }
 
