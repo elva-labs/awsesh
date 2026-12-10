@@ -348,7 +348,7 @@ impl Picker {
     }
 
     fn navigate(&mut self, action: SelectAction) {
-        self.chrome.follow_selection();
+        self.chrome.follow_selection(&self.app);
         let group_selected = self
             .highlighted()
             .is_some_and(|id| id.starts_with("group:"));

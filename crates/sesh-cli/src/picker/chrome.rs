@@ -502,9 +502,11 @@ impl Chrome {
         true
     }
 
-    pub(super) fn follow_selection(&self) {
-        if let Some(presentation) = self.presentation.borrow().as_ref() {
-            presentation.retained_selection.set(None);
+    pub(super) fn follow_selection(&self, app: &App) {
+        if let Some(presentation) = self.presentation.borrow().as_ref()
+            && presentation.retained_selection.take().is_some()
+        {
+            app.request_redraw();
         }
     }
 

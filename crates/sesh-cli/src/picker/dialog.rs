@@ -458,8 +458,11 @@ impl Dialog {
         }
         let body = View::new(app).gap(1).child(&header);
         let list = View::new(app).margin_x(2);
+        let height = usize::from(app.size().1);
+        // Padding, title, search field and its margins precede the first list row.
+        let search_capacity = height.saturating_sub(6).max(1);
         if let Some(minimum_rows) = minimum_rows {
-            list.min_height(minimum_rows);
+            list.min_height(usize::from(minimum_rows).min(search_capacity) as u16);
         }
         body.add(&list);
 
@@ -482,11 +485,11 @@ impl Dialog {
         if rows.is_empty() {
             lines.push(Line::Empty);
         }
-        let height = usize::from(app.size().1);
         let limit = if search {
             (height * 3 / 5)
                 .saturating_sub(6)
                 .max(usize::from(SEARCH_LIST_MINIMUM_ROWS))
+                .min(search_capacity)
         } else {
             (height / 2).saturating_sub(4).max(1)
         };
