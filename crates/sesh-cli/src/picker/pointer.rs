@@ -65,6 +65,21 @@ pub(super) fn bind(state: &Rc<RefCell<Picker>>, app: &App) {
                         highlight(&mut picker, index);
                     }
                 }
+                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
+                    if !picker.dialog.active() =>
+                {
+                    let delta = if event.kind == MouseEventKind::ScrollUp {
+                        -3
+                    } else {
+                        3
+                    };
+                    if picker
+                        .chrome
+                        .scroll(event.x, event.y, delta, picker.list.selected())
+                    {
+                        cx.app().request_redraw();
+                    }
+                }
                 MouseEventKind::Down(MouseButton::Left) => {
                     press.set(hit(&picker, event));
                 }
@@ -134,6 +149,7 @@ fn highlight(picker: &mut Picker, index: usize) {
             .highlighted()
             .is_some_and(|id| id.starts_with("group:"))
             != row.starts_with("group:");
+    picker.chrome.follow_selection();
     picker.list.select(index);
     if group_changed {
         let highlight = picker.highlighted().map(str::to_owned);
