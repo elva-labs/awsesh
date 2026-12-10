@@ -132,6 +132,12 @@ jobs:
           rustup toolchain install 1.99.0 --profile minimal --component rustfmt
           rustup default 1.99.0
 
+      - name: Cache macOS Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/desktop
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
       - name: Install dependencies
         run: bun install --frozen-lockfile
 
