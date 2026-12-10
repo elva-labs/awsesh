@@ -122,55 +122,95 @@ fn menu(
     columns: u16,
     rows: u16,
 ) -> Vec<String> {
-    let width = usize::from(columns.saturating_sub(6));
-    let visible = usize::from(rows.saturating_sub(5)).max(3);
+    let rail = platform::paint("36", "│");
+    // Clack reserves the rail's two SGR sequences when wrapping option text.
+    let rail_padding = if rail == "│" { 3 } else { 13 };
+    let width = usize::from(columns).saturating_sub(rail_padding).max(2);
+    let (label, hint) = &choices[selected];
+    let hint = hint
+        .as_ref()
+        .map(|hint| format!(" ({hint})"))
+        .unwrap_or_default();
+    let active = wrap_option(width, &[("32", "●"), ("", " "), ("", label), ("2", &hint)]);
+    let footer = instructions(columns, &rail);
+    let available = usize::from(rows).saturating_sub(4 + footer.len()).max(1);
+    let visible = available
+        .saturating_sub(active.len().saturating_sub(1))
+        .max(1);
     let start = selected
         .saturating_sub(visible.saturating_sub(3).max(1))
+        .max(selected.saturating_sub(visible - 1))
         .min(choices.len().saturating_sub(visible));
     let end = (start + visible).min(choices.len());
-    let rail = platform::paint("36", "│");
     let mut lines = vec![
         platform::paint("90", "│"),
         heading("36", "◆", subject, columns),
     ];
-    for (index, (label, hint)) in choices.iter().enumerate().take(end).skip(start) {
+    for (index, (label, _)) in choices.iter().enumerate().take(end).skip(start) {
+        if index == selected {
+            lines.extend(
+                active
+                    .iter()
+                    .take(available)
+                    .map(|line| format!("{rail}  {line}")),
+            );
+            continue;
+        }
         let line = if (index == start && start > 0) || (index + 1 == end && end < choices.len()) {
             platform::paint("2", "...")
-        } else if index == selected {
-            let label = clipped(label, width);
-            let remaining = width.saturating_sub(label.width() + 1);
-            let hint = hint
-                .as_ref()
-                .filter(|_| remaining > 0)
-                .map(|hint| {
-                    format!(
-                        " {}",
-                        platform::paint("2", clipped(&format!("({hint})"), remaining))
-                    )
-                })
-                .unwrap_or_default();
-            format!("{} {label}{hint}", platform::paint("32", "●"))
         } else {
             format!(
                 "{} {}",
                 platform::paint("2", "○"),
-                platform::paint("2", clipped(label, width))
+                platform::paint("2", clipped(label, width - 2))
             )
         };
         lines.push(format!("{rail}  {line}"));
     }
-    let instructions = "↑/↓ to navigate • Enter: confirm";
-    let instructions = if instructions.width() + 3 < usize::from(columns) {
-        format!(
-            "{} to navigate • {} confirm",
-            platform::paint("2", "↑/↓"),
-            platform::paint("2", "Enter:")
-        )
-    } else {
-        clipped(instructions, usize::from(columns.saturating_sub(4))).to_owned()
-    };
-    lines.push(format!("{rail}  {instructions}"));
+    lines.extend(footer);
     lines.push(platform::paint("36", "└"));
+    lines
+}
+
+fn instructions(columns: u16, rail: &str) -> Vec<String> {
+    let prefix = format!("{rail}  ");
+    let instruction = format!(
+        "{} to navigate • {} ",
+        platform::paint("2", "↑/↓"),
+        platform::paint("2", "Enter:")
+    );
+    let width = usize::from(columns.saturating_sub(3));
+    if "↑/↓ to navigate • Enter: confirm".width() < width {
+        vec![format!("{prefix}{instruction}confirm")]
+    } else if "↑/↓ to navigate • Enter: ".width() < width {
+        vec![format!("{prefix}{instruction}"), format!("{prefix}confirm")]
+    } else {
+        Vec::new()
+    }
+}
+
+fn wrap_option(width: usize, parts: &[(&str, &str)]) -> Vec<String> {
+    let mut lines = Vec::new();
+    let mut line = String::new();
+    let mut remaining = width;
+    for &(style, mut text) in parts {
+        while !text.is_empty() {
+            let chunk = clipped(text, remaining);
+            if chunk.is_empty() {
+                lines.push(std::mem::take(&mut line));
+                remaining = width;
+                continue;
+            }
+            if style.is_empty() {
+                line.push_str(chunk);
+            } else {
+                line.push_str(&platform::paint(style, chunk));
+            }
+            remaining = remaining.saturating_sub(chunk.width());
+            text = &text[chunk.len()..];
+        }
+    }
+    lines.push(line);
     lines
 }
 
