@@ -91,6 +91,7 @@ jobs:
     steps:
       - uses: actions/checkout@v6
         with:
+          filter: blob:none
           ref: ${{ inputs.commit }}
           persist-credentials: false
 
