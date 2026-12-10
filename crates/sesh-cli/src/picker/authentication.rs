@@ -164,7 +164,7 @@ impl View {
                 let mut picker = state.borrow_mut();
                 picker.cancel_pending();
                 close(&mut picker, cx.app());
-                picker.message("Authentication timed out");
+                picker.error("Authentication timed out");
             } else {
                 countdown.set_text(remaining(expires_at));
             }
@@ -288,7 +288,7 @@ fn fail(picker: &mut Picker, app: &App, name: &str, error: anyhow::Error) {
     picker.pending = None;
     picker.workflow.cancel_login(name);
     close(picker, app);
-    picker.message(&format!("{error:#}"));
+    picker.error(&format!("{error:#}"));
 }
 
 fn close(picker: &mut Picker, app: &App) {

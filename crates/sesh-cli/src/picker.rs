@@ -188,7 +188,7 @@ impl Picker {
             ("quit", "Quit"),
             ("filter", "Filter"),
             ("refresh", "Refresh"),
-            ("settings", "Account preferences"),
+            ("settings", "Settings"),
             ("session_add", "Add SSO session"),
             ("session_edit", "Edit SSO session"),
             ("session_delete", "Delete SSO session"),
@@ -570,8 +570,7 @@ impl Picker {
                 drop(picker);
                 credentials::open(state, cx);
             } else if picker.keybindings.matches("settings", key) {
-                drop(picker);
-                preferences::open(state, cx);
+                commands::open_settings(&mut picker, cx);
             } else if picker.keybindings.direct("L", key) || picker.keybindings.direct("l", key) {
                 drop(picker);
                 actions::sign_in(state, cx.app());

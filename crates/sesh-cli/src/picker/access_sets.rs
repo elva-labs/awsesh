@@ -561,7 +561,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Cont
                         || matches!(byte, b'-' | b'_')
                 })
             {
-                picker.dialog.status("Access set names may use lowercase letters, digits, hyphens and underscores (up to 128 characters).");
+                picker.error("Access set names may use lowercase letters, digits, hyphens and underscores (up to 128 characters).");
             } else {
                 drop(picker);
                 choose_session(state, cx.app(), Edit::Create(name));
@@ -635,7 +635,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Cont
                 alias
             };
             if let Err(error) = binding.validate() {
-                picker.dialog.status(&error.to_string());
+                picker.error(&error.to_string());
             } else {
                 let edit = edit.clone();
                 drop(picker);
@@ -1106,7 +1106,7 @@ fn assume(state: &Rc<RefCell<Picker>>, app: &App, set: AccessSet) {
     if set.profiles.is_empty() {
         state
             .borrow()
-            .message("Add a profile before assuming this access set.");
+            .warning("Add a profile before assuming this access set.");
         return;
     }
     let message = format!("Assumed access set {}.", display(&set.name));
