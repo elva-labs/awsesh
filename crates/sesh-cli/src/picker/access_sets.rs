@@ -1,3 +1,4 @@
+use super::keybindings::Control;
 use super::{
     Keybindings, Operation, Picker, Screen, actions,
     chrome::{self, Page, Row, Tone},
@@ -6,7 +7,7 @@ use super::{
 };
 use crate::{shell::open_browser, snapshot::display};
 use opentui::{
-    input::{KeyCode, KeyEvent, KeyEventKind, Modifiers},
+    input::{KeyEventKind, Modifiers},
     prelude::*,
 };
 use sesh_core::snapshot::Account;
@@ -379,14 +380,19 @@ fn render_dialog(picker: &mut Picker, app: &App, preferred: Option<&str>) {
             let body = opentui::prelude::View::new(app)
                 .padding_x(2)
                 .gap(1)
-                .child(&Dialog::header(app, title, &back, theme.error))
+                .child(&picker.dialog.header(app, title, &back, theme.error))
                 .child(
                     &Text::new(app, description)
                         .fg(theme.foreground)
                         .wrap(WrapMode::Word)
                         .margin_edge(Edge::Bottom, 1),
                 )
-                .child(&Dialog::footer(app, "", action, theme.error).justify(Justify::Start));
+                .child(
+                    &picker
+                        .dialog
+                        .footer(app, "", action, theme.error)
+                        .justify(Justify::Start),
+                );
             picker.dialog.show(app, &body);
             return;
         }
@@ -404,7 +410,7 @@ fn render_dialog(picker: &mut Picker, app: &App, preferred: Option<&str>) {
     let mut body = opentui::prelude::View::new(app)
         .padding_x(2)
         .gap(1)
-        .child(&Dialog::header(app, title, &back, theme.foreground))
+        .child(&picker.dialog.header(app, title, &back, theme.foreground))
         .child(
             &Text::new(app, description)
                 .fg(theme.muted)
@@ -415,11 +421,11 @@ fn render_dialog(picker: &mut Picker, app: &App, preferred: Option<&str>) {
         Dialog::edit_colors(input, theme, false);
         body = body.child(&input.clone().margin_y(0).placeholder(placeholder));
     }
-    body = body.child(&Dialog::footer(app, "", "Submit", theme.highlight_bg));
+    body = body.child(&picker.dialog.footer(app, "", "Submit", theme.highlight_bg));
     picker.dialog.show(app, &body);
 }
 
-pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
+pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Control<'_>) -> bool {
     let mut picker = state.borrow_mut();
     let Screen::AccessSets(view) = &picker.screen else {
         return false;
@@ -431,7 +437,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
         if !(select || go_back) {
             return false;
         }
-        if key.kind == KeyEventKind::Press {
+        if key.kind() == KeyEventKind::Press {
             if go_back && !picker.input.value().is_empty() {
                 picker.input.set_value("");
                 picker.render(None);
@@ -445,14 +451,13 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
         return false;
     }
     let command_modifiers = Modifiers::CTRL | Modifiers::ALT | Modifiers::META;
-    let typing = matches!(key.code, KeyCode::Char(_))
-        && key.modifiers.bits() & command_modifiers.bits() == 0;
+    let typing = key.is_typing(command_modifiers);
     let search_dialog = view.search_dialog();
     if !view.text_entry()
         && !(search_dialog && typing)
         && let Some((action, delta)) = navigation(&picker.keybindings, key)
     {
-        if key.kind != KeyEventKind::Release {
+        if key.kind() != KeyEventKind::Release {
             if search_dialog {
                 let count = picker.dialog.row_count();
                 picker.dialog.move_selection(count, delta);
@@ -463,7 +468,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
         }
         return true;
     }
-    if key.kind != KeyEventKind::Press {
+    if key.kind() != KeyEventKind::Press {
         return select || go_back;
     }
     if go_back {
@@ -672,7 +677,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
     true
 }
 
-fn navigation(keybindings: &Keybindings, key: &KeyEvent) -> Option<(SelectAction, isize)> {
+fn navigation(keybindings: &Keybindings, key: Control<'_>) -> Option<(SelectAction, isize)> {
     if keybindings.matches("nav_up", key) {
         Some((SelectAction::MoveUp, -1))
     } else if keybindings.matches("nav_down", key) {

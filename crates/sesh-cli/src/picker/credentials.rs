@@ -1,3 +1,4 @@
+use super::keybindings::Control;
 use super::{
     Operation, Picker, Screen, actions,
     chrome::{self, Page, Row, Tone},
@@ -7,10 +8,7 @@ use super::{
 use crate::snapshot::display;
 use anyhow::{Context as _, Result};
 use chrono::{DateTime, Utc};
-use opentui::{
-    input::{KeyEvent, KeyEventKind},
-    prelude::*,
-};
+use opentui::{input::KeyEventKind, prelude::*};
 use sesh_core::snapshot::Credential;
 use sesh_workflow::Workflow;
 use std::{cell::RefCell, rc::Rc};
@@ -23,7 +21,7 @@ pub(super) enum View {
 }
 
 const SIGN_OUT: &str = "sign-out";
-const CATEGORY: &str = "\0category";
+pub(super) const CATEGORY: &str = "\0category";
 
 pub(super) enum Change {
     Renew(Credential),
@@ -370,7 +368,18 @@ fn render_dialog(picker: &mut Picker, app: &App, preferred: Option<&str>) {
                         .row()
                         .justify(Justify::SpaceBetween)
                         .child(&Text::new(app, &title).bold().fg(color).wrap(WrapMode::Word))
-                        .child(&Text::new(app, &back).fg(theme.muted).shrink(0.0)),
+                        .child(
+                            &picker
+                                .dialog
+                                .control_label(
+                                    app,
+                                    if back.is_empty() { "esc" } else { &back },
+                                    "back",
+                                    theme.muted,
+                                    Color::TRANSPARENT,
+                                )
+                                .shrink(0.0),
+                        ),
                 )
                 .child(
                     &Text::new(app, message)
@@ -378,16 +387,7 @@ fn render_dialog(picker: &mut Picker, app: &App, preferred: Option<&str>) {
                         .wrap(WrapMode::Word)
                         .margin_edge(Edge::Bottom, 1),
                 );
-            let buttons = opentui::prelude::View::new(app)
-                .row()
-                .gap(1)
-                .shrink(0.0)
-                .child(&Text::new(app, " Cancel ").fg(theme.muted))
-                .child(
-                    &Text::new(app, format!(" {action} "))
-                        .fg(theme.background)
-                        .bg(color),
-                );
+            let buttons = picker.dialog.footer_buttons(app, action, color);
             let footer = opentui::prelude::View::new(app)
                 .gap(1)
                 .padding_edge(Edge::Bottom, 1);
@@ -416,13 +416,13 @@ fn render_dialog(picker: &mut Picker, app: &App, preferred: Option<&str>) {
     picker.dialog.list(app, &title, &back, None, &rows);
 }
 
-pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
+pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Control<'_>) -> bool {
     let mut picker = state.borrow_mut();
     let select = picker.keybindings.matches("select", key);
     let back = picker.keybindings.matches("back", key);
     if picker.filtering {
         if select || back {
-            if key.kind == KeyEventKind::Press {
+            if key.kind() == KeyEventKind::Press {
                 if back && !picker.input.value().is_empty() {
                     picker.input.set_value("");
                     render(&mut picker, cx.app(), None);
@@ -446,7 +446,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
         None
     };
     if let Some((action, delta)) = movement {
-        if key.kind != KeyEventKind::Release {
+        if key.kind() != KeyEventKind::Release {
             if matches!(picker.screen, Screen::Credentials(View::List)) {
                 let previous = picker.list.selected();
                 picker.navigate(action);
@@ -471,7 +471,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
         }
         return true;
     }
-    if key.kind != KeyEventKind::Press {
+    if key.kind() != KeyEventKind::Press {
         return false;
     }
 

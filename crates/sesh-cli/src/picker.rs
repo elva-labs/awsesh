@@ -16,12 +16,8 @@ mod sessions;
 use crate::snapshot::display;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use keybindings::{Keybindings, Settings, TimeFormat};
-use opentui::{
-    app::TaskHandle,
-    input::{KeyEvent, KeyEventKind},
-    prelude::*,
-};
+use keybindings::{Control, Keybindings, Settings, TimeFormat};
+use opentui::{app::TaskHandle, input::KeyEventKind, prelude::*};
 use sesh_command_service::RoleEnvironment;
 use sesh_core::snapshot::Account;
 use sesh_workflow::{ShellRoleActivation, Snapshot, Workflow};
@@ -340,11 +336,11 @@ impl Picker {
         self.input.focus();
     }
 
-    fn edit_filter(&mut self, cx: &mut Cx<'_>, key: &KeyEvent, back: bool, select: bool) -> bool {
+    fn edit_filter(&mut self, cx: &mut Cx<'_>, key: Control<'_>, back: bool, select: bool) -> bool {
         if !back && !select {
             return false;
         }
-        if key.kind == KeyEventKind::Press {
+        if key.kind() == KeyEventKind::Press {
             if back && !self.input.value().is_empty() {
                 self.input.set_value("");
                 self.render(None);
@@ -355,7 +351,7 @@ impl Picker {
         true
     }
 
-    fn navigation_action(&self, key: &KeyEvent) -> Option<SelectAction> {
+    fn navigation_action(&self, key: Control<'_>) -> Option<SelectAction> {
         if self.keybindings.matches("nav_up", key) {
             Some(SelectAction::MoveUp)
         } else if self.keybindings.matches("nav_down", key) {
@@ -374,6 +370,7 @@ impl Picker {
     }
 
     fn navigate(&mut self, action: SelectAction) {
+        self.chrome.follow_selection();
         let group_selected = self
             .highlighted()
             .is_some_and(|id| id.starts_with("group:"));
@@ -402,7 +399,7 @@ impl Picker {
         }
     }
 
-    fn handle_key(state: &Rc<RefCell<Self>>, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
+    fn handle_key(state: &Rc<RefCell<Self>>, cx: &mut Cx<'_>, key: Control<'_>) -> bool {
         let mut picker = state.borrow_mut();
         if picker.authentication.is_some() {
             return authentication::handle_key(&mut picker, cx, key);
@@ -419,12 +416,12 @@ impl Picker {
                     picker.navigate(action);
                     return true;
                 }
-                if key.kind == KeyEventKind::Press && picker.keybindings.matches("filter", key) {
+                if key.kind() == KeyEventKind::Press && picker.keybindings.matches("filter", key) {
                     picker.start_filter();
                     return true;
                 }
             }
-            if matches!(operation, Operation::Write) || key.kind != KeyEventKind::Press {
+            if matches!(operation, Operation::Write) || key.kind() != KeyEventKind::Press {
                 return true;
             }
             if back || quit {
@@ -444,7 +441,7 @@ impl Picker {
         if (picker.overlay.is_some() || !picker.dialog.active())
             && picker.keybindings.matches("command_list", key)
         {
-            if key.kind == KeyEventKind::Press {
+            if key.kind() == KeyEventKind::Press {
                 commands::toggle(&mut picker, cx);
             }
             return true;
@@ -453,7 +450,7 @@ impl Picker {
             drop(picker);
             return commands::handle_key(state, cx, key);
         }
-        if key.kind == KeyEventKind::Press
+        if key.kind() == KeyEventKind::Press
             && (matches!(picker.screen, Screen::Help(_)) && back
                 || !picker.dialog.active()
                     && !picker.input.is_focused()
@@ -462,7 +459,7 @@ impl Picker {
             picker.toggle_help();
             return true;
         }
-        let screen_handler: Option<fn(&Rc<RefCell<Self>>, &mut Cx<'_>, &KeyEvent) -> bool> =
+        let screen_handler: Option<fn(&Rc<RefCell<Self>>, &mut Cx<'_>, Control<'_>) -> bool> =
             match picker.screen {
                 Screen::SessionForm(_) => Some(sessions::form_key),
                 Screen::ConfirmDelete(_) => Some(sessions::delete_key),
@@ -483,7 +480,7 @@ impl Picker {
             picker.navigate(action);
             return true;
         }
-        if key.kind != KeyEventKind::Press {
+        if key.kind() != KeyEventKind::Press {
             return false;
         }
         if picker.keybindings.matches("filter", key)
@@ -648,7 +645,7 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
 
     let mut options = settings.apply_appearance(AppOptions {
         tab_focus: false,
-        focus_on_click: false,
+        focus_on_click: true,
         copy_on_select: false,
         exit_on_ctrl_c: false,
         capture_stderr: true,
@@ -737,7 +734,7 @@ pub fn pick(workflow: Workflow, session: Option<&str>, eval: bool) -> Result<Opt
                     || matches!(&picker.screen, Screen::SessionForm(form) if form.editing());
                 picker.keybindings.begin(key, editing)
             };
-            let handled = prefix || Picker::handle_key(&picker, cx, key);
+            let handled = prefix || Picker::handle_key(&picker, cx, key.into());
             let leader = picker.borrow_mut().keybindings.end();
             if handled || leader {
                 cx.stop_propagation();

@@ -232,6 +232,32 @@ fn configured_bindings<'a>(config: &'a Value, action: &str) -> Option<Vec<(&'a s
     (values.is_empty() || !bindings.is_empty()).then_some(bindings)
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum Control<'a> {
+    Key(&'a KeyEvent),
+    Action(&'static str),
+}
+
+impl Control<'_> {
+    pub(super) fn kind(self) -> KeyEventKind {
+        match self {
+            Self::Key(key) => key.kind,
+            Self::Action(_) => KeyEventKind::Press,
+        }
+    }
+
+    pub(super) fn is_typing(self, command_modifiers: Modifiers) -> bool {
+        matches!(self, Self::Key(key) if matches!(key.code, KeyCode::Char(_))
+            && key.modifiers.bits() & command_modifiers.bits() == 0)
+    }
+}
+
+impl<'a> From<&'a KeyEvent> for Control<'a> {
+    fn from(key: &'a KeyEvent) -> Self {
+        Self::Key(key)
+    }
+}
+
 pub(super) struct Keybindings {
     actions: BTreeMap<&'static str, Vec<Binding>>,
     leader_until: Option<Instant>,
@@ -265,7 +291,11 @@ impl Keybindings {
         self.actions.get(action).map_or(&[], Vec::as_slice)
     }
 
-    pub(super) fn matches(&self, action: &str, key: &KeyEvent) -> bool {
+    pub(super) fn matches<'a>(&self, action: &str, control: impl Into<Control<'a>>) -> bool {
+        let key = match control.into() {
+            Control::Action(command) => return command == action,
+            Control::Key(key) => key,
+        };
         self.bindings(action).iter().any(|binding| {
             binding.leader == self.dispatching_leader
                 && (binding.shortcut.matches(key)
@@ -275,8 +305,9 @@ impl Keybindings {
         })
     }
 
-    pub(super) fn direct(&self, shortcut: &str, key: &KeyEvent) -> bool {
-        !self.dispatching_leader && key.matches(shortcut)
+    pub(super) fn direct<'a>(&self, shortcut: &str, control: impl Into<Control<'a>>) -> bool {
+        !self.dispatching_leader
+            && matches!(control.into(), Control::Key(key) if key.matches(shortcut))
     }
 
     pub(super) fn hint(&self, action: &str) -> String {
@@ -346,6 +377,10 @@ impl Keybindings {
             return true;
         }
         false
+    }
+
+    pub(super) fn cancel_sequence(&mut self) {
+        self.leader_until = None;
     }
 
     pub(super) fn end(&mut self) -> bool {

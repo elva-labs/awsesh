@@ -1,7 +1,8 @@
 use super::{
     Operation, Picker, RoleIntent, Screen, actions, configuration, credentials,
     dialog::{Dialog, Row},
-    keybindings, matches_query, palette, preferences, sessions,
+    keybindings::{self, Control},
+    matches_query, palette, preferences, sessions,
 };
 use crate::snapshot::display;
 use opentui::{
@@ -10,11 +11,7 @@ use opentui::{
 };
 use serde_json::{Value, json};
 use sesh_appearance::ThemeCatalog;
-use std::{
-    borrow::Cow,
-    cell::RefCell,
-    rc::{Rc, Weak},
-};
+use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 #[path = "keybind_editor.rs"]
 mod keybind_editor;
@@ -29,7 +26,7 @@ enum Mode {
     Commands(Vec<Action>),
     Settings(Value),
     Keybinds(Value),
-    KeybindEditor(Editor, Weak<RefCell<Picker>>),
+    KeybindEditor(Editor),
     Themes(ThemeSelection),
     Region,
 }
@@ -401,24 +398,6 @@ pub(super) fn dismiss(picker: &mut Picker, cx: &mut Cx<'_>) {
     close(picker, cx);
 }
 
-pub(super) fn choosing_theme(picker: &Picker) -> bool {
-    matches!(
-        picker.overlay.as_ref().map(|overlay| &overlay.mode),
-        Some(Mode::Themes(_))
-    )
-}
-
-pub(super) fn highlight_theme(picker: &mut Picker, app: &App, id: &str) {
-    if picker.dialog.selected_id() != Some(id) {
-        render(picker, app, Some(id));
-    }
-}
-
-pub(super) fn accept_theme(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, id: &str) {
-    highlight_theme(&mut state.borrow_mut(), cx.app(), id);
-    submit(state, cx);
-}
-
 fn close(picker: &mut Picker, cx: &mut Cx<'_>) {
     if let Some(overlay) = picker.overlay.take() {
         cx.app().blur();
@@ -532,8 +511,9 @@ pub(super) fn render(picker: &mut Picker, app: &App, preferred: Option<&str>) {
                 .collect();
             ("Keybinds", Some("Search keybinds..."))
         }
-        Mode::KeybindEditor(editor, state) => {
-            picker.dialog.show(app, &editor.body(app, &back, state));
+        Mode::KeybindEditor(editor) => {
+            let body = editor.body(app, &back, &picker.dialog);
+            picker.dialog.show(app, &body);
             return;
         }
         Mode::Themes(themes) => {
@@ -550,12 +530,11 @@ pub(super) fn render(picker: &mut Picker, app: &App, preferred: Option<&str>) {
             let body = View::new(app)
                 .padding_x(2)
                 .gap(1)
-                .child(&Dialog::header(
-                    app,
-                    "Default AWS region",
-                    &back,
-                    theme.foreground,
-                ))
+                .child(
+                    &picker
+                        .dialog
+                        .header(app, "Default AWS region", &back, theme.foreground),
+                )
                 .child(
                     &picker
                         .dialog
@@ -563,7 +542,7 @@ pub(super) fn render(picker: &mut Picker, app: &App, preferred: Option<&str>) {
                         .margin_y(0)
                         .placeholder("e.g. us-east-1"),
                 )
-                .child(&Dialog::footer(app, "", "Save", theme.highlight_bg));
+                .child(&picker.dialog.footer(app, "", "Save", theme.highlight_bg));
             let focused = picker.dialog.input.is_focused();
             picker.dialog.show(app, &body);
             if focused {
@@ -669,7 +648,7 @@ fn settings_rows(config: &Value) -> Vec<Row> {
     rows
 }
 
-pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
+pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Control<'_>) -> bool {
     let mut picker = state.borrow_mut();
     let Some(overlay) = &picker.overlay else {
         return false;
@@ -677,7 +656,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
     let back = picker.keybindings.matches("back", key);
     let select = picker.keybindings.matches("select", key);
     if back || select {
-        if key.kind != KeyEventKind::Press {
+        if key.kind() != KeyEventKind::Press {
             return true;
         }
         if back {
@@ -695,8 +674,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
     }
     if !matches!(overlay.mode, Mode::Region) {
         let modifiers = Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER | Modifiers::META;
-        let typing =
-            matches!(key.code, KeyCode::Char(_)) && key.modifiers.bits() & modifiers.bits() == 0;
+        let typing = key.is_typing(modifiers);
         let configured = !picker.dialog.editing() || !typing;
         let bindings = &picker.keybindings;
         let fixed_arrows = picker.dialog.editing();
@@ -716,7 +694,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
             None
         };
         if let Some(delta) = delta {
-            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            if matches!(key.kind(), KeyEventKind::Press | KeyEventKind::Repeat) {
                 let keep_highlight_at_top = matches!(&overlay.mode, Mode::Themes(themes)
                     if picker.dialog.selected_id() == Some(themes.current.as_str())
                         && picker.dialog.selected_starts_scrolled_list());
@@ -740,7 +718,7 @@ pub(super) fn handle_key_editor(
 ) -> bool {
     let mut picker = state.borrow_mut();
     let busy = picker.pending.is_some();
-    let Some(Mode::KeybindEditor(editor, _)) =
+    let Some(Mode::KeybindEditor(editor)) =
         picker.overlay.as_mut().map(|overlay| &mut overlay.mode)
     else {
         return false;
@@ -774,18 +752,46 @@ pub(super) fn handle_key_editor(
     true
 }
 
+pub(super) fn handle_editor_control(
+    state: &Rc<RefCell<Picker>>,
+    cx: &mut Cx<'_>,
+    action: &str,
+) -> bool {
+    let editor_open = matches!(
+        state.borrow().overlay.as_ref().map(|overlay| &overlay.mode),
+        Some(Mode::KeybindEditor(_))
+    );
+    if !editor_open {
+        return false;
+    }
+    if action == "back" {
+        open_keybinds(&mut state.borrow_mut(), cx);
+        return true;
+    }
+    let action = match action {
+        "keybind_add" => EditorAction::Add,
+        "keybind_add_leader" => EditorAction::AddLeader,
+        "keybind_remove" => EditorAction::Remove,
+        "keybind_clear" => EditorAction::Clear,
+        "keybind_reset" => EditorAction::Reset,
+        "keybind_save" => EditorAction::Save,
+        _ => return false,
+    };
+    apply_editor_action(state, cx, action);
+    true
+}
+
 fn apply_editor_action(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, action: EditorAction) {
     let mut picker = state.borrow_mut();
     if picker.pending.is_some() {
         return;
     }
-    let Some(Mode::KeybindEditor(editor, _)) =
+    let Some(Mode::KeybindEditor(editor)) =
         picker.overlay.as_mut().map(|overlay| &mut overlay.mode)
     else {
         return;
     };
     match action {
-        EditorAction::Dismiss => close(&mut picker, cx),
         EditorAction::Save => {
             let action = editor.action;
             let bindings = editor.bindings.clone();
@@ -900,13 +906,7 @@ fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>) {
         }
         Mode::Keybinds(config) => {
             if let Some(editor) = Editor::new(&value, config) {
-                set_mode(
-                    &mut picker,
-                    cx,
-                    Mode::KeybindEditor(editor, Rc::downgrade(state)),
-                    "",
-                    None,
-                );
+                set_mode(&mut picker, cx, Mode::KeybindEditor(editor), "", None);
             }
         }
         Mode::Region | Mode::KeybindEditor(..) => {}

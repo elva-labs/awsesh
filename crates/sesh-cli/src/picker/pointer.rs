@@ -1,5 +1,5 @@
 use super::{
-    Picker, RoleIntent, Screen, access_sets, account_view, actions, commands, preferences, sessions,
+    Picker, Screen, account_view, commands, credentials, keybindings::Control, preferences,
 };
 use opentui::{
     input::{Modifiers, MouseButton, MouseEvent, MouseEventKind},
@@ -7,14 +7,16 @@ use opentui::{
 };
 use std::{
     cell::{Cell, RefCell},
+    mem::{Discriminant, discriminant},
     rc::Rc,
 };
 
 #[derive(PartialEq, Eq)]
 enum Target {
     Row(String),
-    Theme(String),
-    ThemeBackdrop,
+    ModalRow(String),
+    ModalControl(u32, &'static str),
+    Backdrop,
     Filter,
     Footer(&'static str),
 }
@@ -23,9 +25,10 @@ enum Target {
 struct Press {
     x: u16,
     y: u16,
-    sessions: bool,
+    screen: Discriminant<Screen>,
     filtering: bool,
     refreshing_accounts: bool,
+    dialog: Option<u64>,
     target: Target,
 }
 
@@ -43,6 +46,27 @@ pub(super) fn bind(state: &Rc<RefCell<Picker>>, app: &App) {
         let press = Rc::clone(&press);
         move |_, _| press.set(None)
     });
+    state.borrow().dialog.on_panel_mouse({
+        let state = Rc::downgrade(state);
+        let press = Rc::clone(&press);
+        move |cx, event| {
+            let Some(delta) = wheel(event) else {
+                return;
+            };
+            cx.stop_propagation();
+            press.set(None);
+            let Some(state) = state.upgrade() else {
+                return;
+            };
+            let mut picker = state.borrow_mut();
+            if picker.dialog.active()
+                && picker.dialog.contains(event.x, event.y)
+                && picker.dialog.scroll(delta)
+            {
+                render_modal_selection(&mut picker, cx.app());
+            }
+        }
+    });
     app.on_mouse({
         let state = Rc::downgrade(state);
         move |cx, event| {
@@ -56,40 +80,27 @@ pub(super) fn bind(state: &Rc<RefCell<Picker>>, app: &App) {
             }
             match event.kind {
                 MouseEventKind::Moved if !cx.app().is_selecting() => {
-                    if commands::choosing_theme(&picker) {
-                        if let Some(id) = picker.dialog.row_at(event.x, event.y).map(str::to_owned)
-                        {
-                            commands::highlight_theme(&mut picker, cx.app(), &id);
-                        }
-                    } else if let Some(index) = picker.chrome.row_at(event.x, event.y) {
-                        highlight(&mut picker, index);
-                    }
-                }
-                MouseEventKind::ScrollUp | MouseEventKind::ScrollDown
-                    if !picker.dialog.active() =>
-                {
-                    let delta = if event.kind == MouseEventKind::ScrollUp {
-                        -3
-                    } else {
-                        3
-                    };
-                    if picker
-                        .chrome
-                        .scroll(event.x, event.y, delta, picker.list.selected())
-                    {
-                        cx.app().request_redraw();
-                    }
+                    hover(&mut picker, cx.app(), event.x, event.y);
                 }
                 MouseEventKind::Down(MouseButton::Left) => {
-                    press.set(hit(&picker, event));
+                    press.set(hit(&picker, cx.app(), event));
                 }
                 MouseEventKind::Up(MouseButton::Left) if cx.app().selected_text().is_none() => {
-                    let Some(release) = hit(&picker, event) else {
+                    let Some(release) = hit(&picker, cx.app(), event) else {
                         return;
                     };
                     if previous.as_ref() == Some(&release) {
                         drop(picker);
                         activate(&state, cx, release.target);
+                    }
+                }
+                _ if !picker.dialog.active() => {
+                    if let Some(delta) = wheel(event)
+                        && picker
+                            .chrome
+                            .scroll(event.x, event.y, delta, picker.list.selected())
+                    {
+                        cx.app().request_redraw();
                     }
                 }
                 _ => {}
@@ -98,27 +109,41 @@ pub(super) fn bind(state: &Rc<RefCell<Picker>>, app: &App) {
     });
 }
 
-fn available(picker: &Picker) -> bool {
-    (picker.pending.is_none() || picker.refreshing_accounts())
-        && picker.authentication.is_none()
-        && (commands::choosing_theme(picker)
-            || matches!(picker.screen, Screen::Sessions | Screen::Accounts)
-                && picker.chrome.is_visible()
-                && picker.overlay.is_none()
-                && !picker.dialog.active())
+fn wheel(event: &MouseEvent) -> Option<i32> {
+    match (event.kind, event.modifiers) {
+        (MouseEventKind::ScrollUp, Modifiers::NONE) => Some(-3),
+        (MouseEventKind::ScrollDown, Modifiers::NONE) => Some(3),
+        _ => None,
+    }
 }
 
-fn hit(picker: &Picker, event: &MouseEvent) -> Option<Press> {
+fn available(picker: &Picker) -> bool {
+    if picker.dialog.active() {
+        return picker.pending.is_none() || picker.authentication.is_some();
+    }
+    (picker.pending.is_none() || picker.refreshing_accounts()) && picker.chrome.is_visible()
+}
+
+fn visible_row(picker: &Picker, x: u16, y: u16) -> Option<usize> {
+    let index = picker.chrome.row_at(x, y)?;
+    let id = picker.visible.get(index)?;
+    (id != credentials::CATEGORY).then_some(index)
+}
+
+fn hit(picker: &Picker, app: &App, event: &MouseEvent) -> Option<Press> {
     let (x, y) = (event.x, event.y);
-    let target = if commands::choosing_theme(picker) {
-        if let Some(id) = picker.dialog.row_at(x, y) {
-            Target::Theme(id.to_owned())
-        } else if !picker.dialog.contains(x, y) {
-            Target::ThemeBackdrop
+    let modal = picker.dialog.active();
+    let target = if modal {
+        if !picker.dialog.contains(x, y) {
+            Target::Backdrop
+        } else if let Some((id, action)) = picker.dialog.control_at(app, x, y) {
+            Target::ModalControl(id, action)
+        } else if let Some(id) = picker.dialog.row_at(x, y) {
+            Target::ModalRow(id.to_owned())
         } else {
             return None;
         }
-    } else if let Some(index) = picker.chrome.row_at(x, y) {
+    } else if let Some(index) = visible_row(picker, x, y) {
         Target::Row(picker.visible.get(index)?.clone())
     } else if picker.input.is_shown() && picker.input.rect().contains(f64::from(x), f64::from(y)) {
         Target::Filter
@@ -130,11 +155,39 @@ fn hit(picker: &Picker, event: &MouseEvent) -> Option<Press> {
     Some(Press {
         x,
         y,
-        sessions: matches!(picker.screen, Screen::Sessions),
+        screen: discriminant(&picker.screen),
         filtering: picker.filtering,
         refreshing_accounts: picker.refreshing_accounts(),
+        dialog: modal.then(|| picker.dialog.revision()),
         target,
     })
+}
+
+fn hover(picker: &mut Picker, app: &App, x: u16, y: u16) {
+    if picker.dialog.active() {
+        if let Some(id) = picker.dialog.row_at(x, y).map(str::to_owned) {
+            highlight_modal(picker, app, &id);
+        }
+    } else if let Some(index) = visible_row(picker, x, y) {
+        highlight(picker, index);
+    }
+}
+
+fn highlight_modal(picker: &mut Picker, app: &App, id: &str) {
+    if picker.dialog.selected_id() == Some(id) {
+        return;
+    }
+    picker.dialog.select_id(id);
+    render_modal_selection(picker, app);
+}
+
+fn render_modal_selection(picker: &mut Picker, app: &App) {
+    if matches!(picker.screen, Screen::Preferences(_)) && picker.overlay.is_none() {
+        preferences::resize(picker, app);
+    } else {
+        let selection = picker.dialog.selected_id().map(str::to_owned);
+        picker.render(selection.as_deref());
+    }
 }
 
 fn highlight(picker: &mut Picker, index: usize) {
@@ -149,87 +202,50 @@ fn highlight(picker: &mut Picker, index: usize) {
             .highlighted()
             .is_some_and(|id| id.starts_with("group:"))
             != row.starts_with("group:");
-    picker.chrome.follow_selection();
+    let top = picker.chrome.viewport_top();
     picker.list.select(index);
     if group_changed {
         let highlight = picker.highlighted().map(str::to_owned);
         account_view::render(picker, highlight.as_deref());
     }
+    picker.chrome.retain_viewport(top, index);
 }
 
 fn activate(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, target: Target) {
     let mut picker = state.borrow_mut();
-    match target {
-        Target::Theme(id) => {
-            drop(picker);
-            commands::accept_theme(state, cx, &id);
+    let action = match target {
+        Target::ModalRow(id) => {
+            highlight_modal(&mut picker, cx.app(), &id);
+            "select"
         }
-        Target::ThemeBackdrop => commands::dismiss(&mut picker, cx),
+        Target::Backdrop => "back",
+        Target::ModalControl(_, action) => action,
         Target::Row(id) => {
             let Some(index) = picker.visible.iter().position(|row| row == &id) else {
                 return;
             };
             highlight(&mut picker, index);
-            if picker.filtering {
-                picker.finish_filter(cx);
-            }
-            if picker.refreshing_accounts() {
-                return;
-            }
-            drop(picker);
-            actions::submit(state, cx);
+            "select"
         }
         Target::Filter => {
             if !picker.filtering {
                 picker.start_filter();
             }
+            return;
         }
-        Target::Footer(action) => {
-            drop(picker);
-            dispatch_footer(state, cx, action);
-        }
-    }
-}
+        Target::Footer(action) => action,
+    };
 
-fn dispatch_footer(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, action: &str) {
-    let mut picker = state.borrow_mut();
-    match action {
-        "command_list" => commands::toggle(&mut picker, cx),
-        "select" => {
-            if picker.filtering {
-                picker.finish_filter(cx);
-            }
-            drop(picker);
-            actions::submit(state, cx);
-        }
-        "session_add" => sessions::begin_form(&mut picker, cx.app(), false),
-        "session_edit" => sessions::begin_form(&mut picker, cx.app(), true),
-        "access_sets" => {
-            drop(picker);
-            access_sets::open(state, cx);
-        }
-        "role_list" => {
-            drop(picker);
-            actions::open_roles(state, cx.app(), RoleIntent::Prefer);
-        }
-        "account_favorite" => {
-            drop(picker);
-            actions::toggle_favorite(state, cx.app());
-        }
-        "account_group"
-            if picker
-                .highlighted()
-                .and_then(|id| picker.account(id))
-                .is_some() =>
-        {
-            drop(picker);
-            preferences::open_view(state, cx, preferences::View::Assignment);
-        }
-        "browser_open" => {
-            drop(picker);
-            actions::open_roles(state, cx.app(), RoleIntent::Console);
-        }
-        "quit" => cx.quit(),
-        _ => {}
+    if !picker.dialog.active() && picker.filtering && !matches!(action, "back" | "command_list") {
+        picker.finish_filter(cx);
+    }
+    if picker.refreshing_accounts() {
+        return;
+    }
+    // A pointer command starts independently of an in-progress keyboard shortcut.
+    picker.keybindings.cancel_sequence();
+    drop(picker);
+    if !commands::handle_editor_control(state, cx, action) {
+        Picker::handle_key(state, cx, Control::Action(action));
     }
 }

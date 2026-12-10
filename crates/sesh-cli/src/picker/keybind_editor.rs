@@ -1,11 +1,10 @@
-use super::{Picker, apply_editor_action, keybindings};
+use super::{Dialog, keybindings};
 use crate::snapshot::display;
 use opentui::{
     input::{KeyCode, KeyEvent},
     prelude::*,
 };
 use serde_json::Value;
-use std::{cell::RefCell, rc::Weak};
 
 pub(super) const GROUPS: &[(&str, &[(&str, &str)])] = &[
     (
@@ -78,7 +77,6 @@ pub(super) enum Action {
     Clear,
     Reset,
     Save,
-    Dismiss,
 }
 
 pub(super) struct Editor {
@@ -150,7 +148,7 @@ impl Editor {
         .to_owned();
     }
 
-    pub(super) fn body(&self, app: &App, back: &str, state: &Weak<RefCell<Picker>>) -> View {
+    pub(super) fn body(&self, app: &App, back: &str, dialog: &Dialog) -> View {
         let theme = app.theme();
         let header = View::new(app)
             .row()
@@ -162,12 +160,17 @@ impl Editor {
                     .bold()
                     .truncate(true),
             );
-        if !back.is_empty() {
-            let back_button = View::new(app)
-                .shrink(0.0)
-                .child(&Text::new(app, back).fg(theme.muted));
-            header.add(&clickable(back_button, Action::Dismiss, state));
-        }
+        header.add(
+            &dialog
+                .control_label(
+                    app,
+                    if back.is_empty() { "esc" } else { back },
+                    "back",
+                    theme.muted,
+                    Color::TRANSPARENT,
+                )
+                .shrink(0.0),
+        );
         let current = binding_summary(self.bindings.iter().map(String::as_str));
         let bindings = View::new(app)
             .padding_edge(Edge::Bottom, 1)
@@ -205,9 +208,9 @@ impl Editor {
                 &View::new(app)
                     .row()
                     .gap(1)
-                    .child(&button(app, 'a', "Add", Action::Add, state))
-                    .child(&button(app, 'l', "Leader+", Action::AddLeader, state))
-                    .child(&button(app, 'd', "Remove", Action::Remove, state)),
+                    .child(&button(app, 'a', "Add", "keybind_add", dialog))
+                    .child(&button(app, 'l', "Leader+", "keybind_add_leader", dialog))
+                    .child(&button(app, 'd', "Remove", "keybind_remove", dialog)),
             )
             .child(
                 &View::new(app)
@@ -217,10 +220,10 @@ impl Editor {
                         &View::new(app)
                             .row()
                             .gap(1)
-                            .child(&button(app, 'c', "Clear", Action::Clear, state))
-                            .child(&button(app, 'r', "Reset", Action::Reset, state)),
+                            .child(&button(app, 'c', "Clear", "keybind_clear", dialog))
+                            .child(&button(app, 'r', "Reset", "keybind_reset", dialog)),
                     )
-                    .child(&button(app, 's', "Save", Action::Save, state)),
+                    .child(&button(app, 's', "Save", "keybind_save", dialog)),
             );
         View::new(app)
             .padding_x(2)
@@ -251,11 +254,11 @@ fn button(
     app: &App,
     key: char,
     label: &'static str,
-    action: Action,
-    state: &Weak<RefCell<Picker>>,
+    action: &'static str,
+    dialog: &Dialog,
 ) -> View {
     let theme = app.theme();
-    let primary = matches!(action, Action::Save);
+    let primary = action == "keybind_save";
     let text = Text::new(app, "").selectable(false);
     let view = View::new(app).child(&text);
     let set_text_colors = move |hovered| {
@@ -279,21 +282,8 @@ fn button(
     if primary {
         view.bg(theme.highlight_bg);
     }
-    clickable(
+    dialog.control(
         view.on_hover(move |_, hovered| set_text_colors(hovered)),
         action,
-        state,
     )
-}
-
-fn clickable(view: View, action: Action, state: &Weak<RefCell<Picker>>) -> View {
-    let state = state.clone();
-    view.on_click(move |cx, _| {
-        if cx.app().selected_text().is_none()
-            && let Some(state) = state.upgrade()
-        {
-            apply_editor_action(&state, cx, action);
-            cx.stop_propagation();
-        }
-    })
 }

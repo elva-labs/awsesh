@@ -1,3 +1,4 @@
+use super::keybindings::Control;
 use super::{
     Operation, Picker, Screen, actions,
     dialog::{Dialog, Row},
@@ -6,7 +7,7 @@ use super::{
 use crate::snapshot::display;
 use anyhow::{Context, Result};
 use opentui::{
-    input::{KeyEvent, KeyEventKind},
+    input::KeyEventKind,
     prelude::{View as ContainerView, *},
 };
 use sesh_workflow::{Snapshot, Workflow};
@@ -269,13 +270,13 @@ fn render(picker: &mut Picker, app: &App, preferred: Option<&str>) {
         let body = ContainerView::new(app)
             .padding_x(2)
             .gap(1)
-            .child(&Dialog::header(app, &title, &back, theme.foreground))
+            .child(&picker.dialog.header(app, &title, &back, theme.foreground))
             .child(
                 &ContainerView::new(app)
                     .child(&Text::new(app, field).bold().fg(theme.accent))
                     .child(&picker.dialog.input.margin_y(0).placeholder(field)),
             )
-            .child(&Dialog::footer(app, "", "Save", theme.highlight_bg));
+            .child(&picker.dialog.footer(app, "", "Save", theme.highlight_bg));
         let focused = picker.dialog.input.is_focused();
         picker.dialog.show(app, &body);
         if focused {
@@ -299,7 +300,7 @@ fn is_collapsed(snapshot: &Snapshot, group: &str) -> bool {
     snapshot.collapsed_groups.iter().any(|value| value == group)
 }
 
-pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &KeyEvent) -> bool {
+pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Control<'_>) -> bool {
     let mut picker = state.borrow_mut();
     let Screen::Preferences(view) = &picker.screen else {
         return false;
@@ -307,9 +308,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
     if view.field().is_none() {
         let command_modifiers =
             Modifiers::CTRL | Modifiers::ALT | Modifiers::SUPER | Modifiers::META;
-        let typing = picker.dialog.editing()
-            && matches!(key.code, KeyCode::Char(_))
-            && key.modifiers.bits() & command_modifiers.bits() == 0;
+        let typing = picker.dialog.editing() && key.is_typing(command_modifiers);
         let delta = if !typing && picker.keybindings.matches("nav_up", key) {
             Some(-1)
         } else if !typing && picker.keybindings.matches("nav_down", key) {
@@ -322,7 +321,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
             None
         };
         if let Some(delta) = delta {
-            if matches!(key.kind, KeyEventKind::Press | KeyEventKind::Repeat) {
+            if matches!(key.kind(), KeyEventKind::Press | KeyEventKind::Repeat) {
                 let count = picker.dialog.row_count();
                 picker.dialog.move_selection(count, delta);
                 resize(&mut picker, cx.app());
@@ -334,7 +333,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: &Key
     if !cancel && !picker.keybindings.matches("select", key) {
         return false;
     }
-    if key.kind != KeyEventKind::Press {
+    if key.kind() != KeyEventKind::Press {
         return true;
     }
     let view = view.clone();
