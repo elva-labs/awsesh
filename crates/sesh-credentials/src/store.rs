@@ -63,6 +63,12 @@ pub struct Renewal {
     previous: TrackedCredential,
 }
 
+impl Renewal {
+    pub fn credential(&self) -> &ActiveCredential {
+        &self.previous.credential
+    }
+}
+
 #[derive(Deserialize)]
 #[serde(untagged)]
 enum StoredState {
