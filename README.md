@@ -482,7 +482,9 @@ gh pr create --base main --fill
 
 Version-only PRs use a fast check when the exact `main` base passed full CI,
 including the terminal and SDK matrices and the packaged Windows/WSL check.
-Otherwise the required `ci` check waits for the full suite.
+Otherwise the required `ci` check waits for the full suite. This selection applies only
+to PR feedback. Before the version change reaches main, the merge queue runs
+the full suite against the proposed merge commit.
 
 **2. Merge after review and CI, then tag the resulting commit**
 
