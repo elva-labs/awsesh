@@ -283,6 +283,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: packages/desktop
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Install dependencies
         uses: ./.github/actions/install-dependencies
@@ -333,6 +334,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: packages/desktop
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Download Windows package
         uses: actions/download-artifact@v4
