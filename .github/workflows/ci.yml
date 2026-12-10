@@ -94,7 +94,22 @@ jobs:
         run: bun run packages/core/script/build-native.ts x86_64-unknown-linux-gnu packages/core/src/prebuilds
 
       - name: Test
-        run: bun run test
+        run: |
+          bun run test --isolate --randomize --timings "$RUNNER_TEMP/workspace-times.json" --update-timings
+          git ls-files 'packages/core/*' 'packages/desktop/script/*' |
+            grep -E '(^|/)(__tests__/.*|[^/]*[._](test|spec))\.[cm]?[jt]sx?$' |
+            LC_ALL=C sort > "$RUNNER_TEMP/expected-tests"
+          jq -r '.files | keys[]' "$RUNNER_TEMP/workspace-times.json" |
+            LC_ALL=C sort > "$RUNNER_TEMP/executed-tests"
+          diff -u "$RUNNER_TEMP/expected-tests" "$RUNNER_TEMP/executed-tests"
+
+      - name: Save workspace test times
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+        uses: actions/upload-artifact@v4
+        with:
+          name: workspace-test-times
+          path: ${{ runner.temp }}/workspace-times.json
+          if-no-files-found: error
 
       - name: Build SDK
         run: bun run build:sdk
