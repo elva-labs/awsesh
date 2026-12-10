@@ -48,7 +48,8 @@ impl<W: Write> Drop for Prompt<W> {
     }
 }
 
-pub(super) fn select<'a, T>(
+/// Select an item using the CLI's guided prompt.
+pub fn select<'a, T>(
     subject: &str,
     options: &'a [T],
     describe: impl Fn(&T) -> (&str, Option<&str>),
@@ -246,7 +247,7 @@ fn heading(color: &str, symbol: &str, subject: &str, columns: u16) -> String {
     )
 }
 
-fn clipped(text: &str, columns: usize) -> &str {
+pub(super) fn clipped(text: &str, columns: usize) -> &str {
     let mut width = 0;
     for (index, character) in text.char_indices() {
         width += character.width().unwrap_or_default();

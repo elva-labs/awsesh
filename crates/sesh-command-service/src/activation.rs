@@ -195,7 +195,11 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
         }
     };
     context.storage.set_last_session(&session.name)?;
-    let token = context.login(&session, false, true, quiet).await?;
+    let Some(token) =
+        crate::authenticate(&context.workflow, &context.storage, &session, quiet).await?
+    else {
+        return Ok(0);
+    };
     let client = AwsClient::new(&session.sso_region)?;
     let mut accounts = client.list_accounts(&token.token).await?;
     if accounts.is_empty() {

@@ -173,7 +173,15 @@ async fn run(cli: Cli) -> Result<i32> {
             json,
             cached,
         }) => {
-            sessions::accounts(&context, session.as_deref(), json, cached).await?;
+            return Ok(
+                match sessions::accounts(&context, session.as_deref(), json, cached, cli.eval).await
+                {
+                    Ok(status) => status,
+                    Err(error) => {
+                        sesh_command_service::failure(&snapshot::display(&format!("{error:#}")))
+                    }
+                },
+            );
         }
         Some(Command::AccessSet(command)) => {
             return access_sets::run(&context, command, cli.eval).await;

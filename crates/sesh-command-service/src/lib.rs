@@ -1,15 +1,18 @@
 mod activation;
 pub mod help;
 mod identity;
+mod login;
 mod platform;
 mod progress;
 mod select;
 mod shell;
 
+pub use login::authenticate;
 pub use platform::{
-    aws_directory, choose, copy_to_clipboard, display_collation, failure, key_value, local_date,
+    aws_directory, copy_to_clipboard, display_collation, failure, key_value, local_date,
     open_browser, paint, run_picker_eval,
 };
+pub use select::select;
 pub use shell::RoleEnvironment;
 
 use anyhow::{Result, anyhow};
@@ -144,103 +147,44 @@ impl Context {
         })
     }
 
-    async fn login(
-        &self,
-        session: &Session,
-        explicit: bool,
-        browser: bool,
-        quiet: bool,
-    ) -> Result<TokenCache> {
-        if !explicit && let Some(token) = self.storage.get_token(&session.start_url)? {
-            return Ok(token);
-        }
-
-        let status = |message: &str| {
-            if quiet {
-                eprintln!("{message}");
-            } else {
-                platform::info(message);
-            }
-        };
-        let instructions = |message: &str| {
-            if quiet {
-                eprintln!("{message}");
-            } else {
-                println!("{message}");
-            }
-        };
-
-        if explicit {
-            status(&format!(
-                "Authenticating with session '{}'...",
-                platform::display(&session.name)
-            ));
-            status(&format!(
-                "Start URL: {}",
-                platform::display(&session.start_url)
-            ));
-            status(&format!(
-                "SSO Region: {}\n",
-                platform::display(&session.sso_region)
-            ));
-        } else {
-            status(&format!(
-                "\nAuthenticating with '{}'...",
-                platform::display(&session.name)
-            ));
-        }
+    async fn login(&self, session: &Session, browser: bool) -> Result<TokenCache> {
+        platform::info(&format!(
+            "Authenticating with session '{}'...",
+            platform::display(&session.name)
+        ));
+        platform::info(&format!(
+            "Start URL: {}",
+            platform::display(&session.start_url)
+        ));
+        platform::info(&format!(
+            "SSO Region: {}\n",
+            platform::display(&session.sso_region)
+        ));
         let prompt = self.workflow.start_login(&session.name).await?;
-        if explicit {
-            status("Please visit the following URL and enter the code:\n");
-        } else {
-            instructions("");
-        }
-        instructions(&format!(
+        platform::info("Please visit the following URL and enter the code:\n");
+        println!(
             "  URL:  {}\n  Code: {}\n",
             platform::display(&prompt.url),
             platform::display(&prompt.code)
-        ));
+        );
         if platform::copy_to_clipboard(&prompt.code) {
-            status(if explicit {
-                "Verification code copied to clipboard!\n"
-            } else {
-                "Verification code copied to clipboard"
-            });
+            platform::info("Verification code copied to clipboard!\n");
         }
-        let opened = browser && platform::open_browser(&prompt.url);
-        if explicit {
-            status(if opened {
-                "Opening browser...\n"
-            } else {
-                "Visit the URL above to authorize.\n"
-            });
-        } else if !opened {
-            status("Could not open a browser — visit the URL above to authorize.");
-        }
-
-        status("Waiting for authorization...");
-        loop {
-            match self.workflow.poll_login(&session.name).await {
-                Ok(progress) if !progress.complete => {}
-                Ok(_) => break,
-                Err(error) if explicit => return Err(anyhow!("Authentication failed: {error}")),
-                Err(error) => return Err(error),
-            }
-        }
-        if !explicit && !quiet {
-            status("Authenticated");
-        }
-        self.storage.get_token(&session.start_url)?.ok_or_else(|| {
-            anyhow!(
-                "No valid token found for '{}'.",
-                platform::display(&session.name)
-            )
-        })
+        platform::info(if browser && platform::open_browser(&prompt.url) {
+            "Opening browser...\n"
+        } else {
+            "Visit the URL above to authorize.\n"
+        });
+        platform::info("Waiting for authorization...");
+        login::wait_for_authorization(&self.workflow, &session.name)
+            .await
+            .map_err(|error| anyhow!("Authentication failed: {error}"))?;
+        login::cached_token(&self.storage, session)
     }
 
     async fn auth(&self, args: Auth) -> Result<i32> {
         if args.list {
-            let sessions = self.storage.sessions()?;
+            let sessions = self.storage.sessions_in_directory_order()?;
             if sessions.is_empty() {
                 platform::info("No SSO sessions configured.");
                 platform::info("Run 'awsesh auth' to create a new session.");
@@ -284,7 +228,7 @@ impl Context {
             platform::info("Run 'awsesh auth --list' to see available sessions.");
             return Ok(status);
         };
-        let token = self.login(&session, true, !args.no_browser, false).await?;
+        let token = self.login(&session, !args.no_browser).await?;
         platform::success("Authentication successful!");
         platform::info(&format!(
             "Token cached and will expire at {}",
