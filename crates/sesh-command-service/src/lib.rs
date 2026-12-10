@@ -2,6 +2,7 @@ mod activation;
 pub mod help;
 mod identity;
 mod platform;
+mod progress;
 mod select;
 mod shell;
 

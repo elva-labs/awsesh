@@ -1,4 +1,4 @@
-use crate::{Context, RoleEnvironment, identity, platform, select::select};
+use crate::{Context, RoleEnvironment, identity, platform, progress, select::select};
 use anyhow::Result;
 use chrono::SecondsFormat;
 use clap::Args;
@@ -137,7 +137,8 @@ pub async fn direct(
             platform::display(&account_name),
             platform::display(&account.account_id)
         ));
-        platform::info(&format!("Role: {}\n", platform::display(&activation.role)));
+        platform::info(&format!("Role: {}", platform::display(&activation.role)));
+        println!();
         platform::info("Usage: aws sts get-caller-identity");
     }
     Ok(0)
@@ -308,10 +309,16 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
         region,
         profile: request.options.profile,
     };
-    if !quiet {
-        platform::info("Getting credentials...");
-    }
-    let (result, credentials) = activation.write(context, &client, &token).await?;
+    let Some((result, credentials)) = progress::run(
+        quiet,
+        "Getting credentials",
+        "Credentials set",
+        activation.write(context, &client, &token),
+    )
+    .await?
+    else {
+        return Ok(0);
+    };
     if request.eval {
         activation.print_eval(&result, &credentials)?;
     } else if request.json {
@@ -327,7 +334,6 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
                 .to_rfc3339_opts(SecondsFormat::Millis, true),
         })?;
     } else {
-        platform::success("Credentials set");
         platform::key_value("Profile", &platform::display(&result.profile_name), 2);
         platform::key_value("Region", &platform::display(&activation.region), 2);
         platform::key_value(
