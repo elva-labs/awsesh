@@ -16,10 +16,10 @@ mod sessions;
 use crate::snapshot::display;
 use anyhow::{Result, bail};
 use chrono::{DateTime, Utc};
-use keybindings::{Control, Keybindings, Settings, TimeFormat};
+use keybindings::{Keybindings, Settings, TimeFormat};
 use opentui::{
     app::TaskHandle,
-    input::KeyEventKind,
+    input::{KeyEvent, KeyEventKind},
     prelude::*,
 };
 use sesh_command_service::RoleEnvironment;
@@ -45,8 +45,18 @@ impl Selection {
     }
 }
 
+struct ActivationTarget {
+    session_name: String,
+    account_id: String,
+    account_name: String,
+    role_name: String,
+    profile_name: String,
+    region: String,
+}
+
 #[derive(Clone, Copy)]
 enum RoleIntent {
+    Activate,
     Prefer,
     Console,
 }
