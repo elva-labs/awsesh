@@ -497,6 +497,12 @@ impl Picker {
                 sessions::begin_form(&mut picker, cx.app(), true);
             } else if picker.keybindings.matches("session_delete", key) {
                 sessions::confirm_delete(&mut picker, cx.app());
+            } else if picker.keybindings.matches("session_kill", key) {
+                drop(picker);
+                commands::credential_command(state, cx, false);
+            } else if picker.keybindings.matches("credentials_cleanup", key) {
+                drop(picker);
+                commands::credential_command(state, cx, true);
             } else if picker.keybindings.matches("settings", key) {
                 commands::open_settings(&mut picker, cx);
             } else if picker.keybindings.matches("access_sets", key) {
@@ -556,6 +562,9 @@ impl Picker {
             } else if picker.keybindings.matches("browser_open", key) {
                 drop(picker);
                 actions::open_roles(state, cx.app(), RoleIntent::Console);
+            } else if picker.keybindings.matches("credentials_cleanup", key) {
+                drop(picker);
+                commands::credential_command(state, cx, true);
             } else if picker.keybindings.matches("credentials", key) {
                 actions::remember_account_view(&mut picker);
                 drop(picker);

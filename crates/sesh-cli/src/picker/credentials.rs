@@ -23,10 +23,14 @@ pub(super) enum View {
 const SIGN_OUT: &str = "sign-out";
 pub(super) const CATEGORY: &str = "\0category";
 
+#[derive(Clone)]
 pub(super) enum Change {
     Renew(Credential),
     Remove(Credential),
     ClearAll,
+    CleanupAll,
+    CleanupSession(String),
+    KillSession(String),
     SignOut(String),
 }
 
@@ -56,6 +60,27 @@ impl Change {
                 "This will remove all CLI credentials.",
                 "Confirm",
             ),
+            Self::CleanupAll => (
+                "Cleanup Credentials".into(),
+                "Are you sure you want to flush all active credentials?".into(),
+                "",
+                "Cleanup",
+            ),
+            Self::CleanupSession(session) => (
+                "Cleanup Session Credentials".into(),
+                format!(
+                    "Are you sure you want to flush all credentials for \"{}\"?",
+                    display(session)
+                ),
+                "",
+                "Cleanup",
+            ),
+            Self::KillSession(session) => (
+                "Kill Session Credentials".into(),
+                format!("Remove all CLI credentials for \"{}\"?", display(session)),
+                "",
+                "Kill",
+            ),
             Self::SignOut(session) => (
                 format!("Sign out of {}?", display(session)),
                 "This will remove all CLI credentials for this SSO session.".into(),
@@ -69,7 +94,8 @@ impl Change {
         match self {
             Self::Renew(_) => "Renew credential",
             Self::Remove(_) => "Remove credential",
-            Self::ClearAll => "Clear all credentials",
+            Self::ClearAll | Self::CleanupAll => "Clear all credentials",
+            Self::CleanupSession(_) | Self::KillSession(_) => "Clear session credentials",
             Self::SignOut(_) => "Sign out",
         }
     }
@@ -78,7 +104,8 @@ impl Change {
         match self {
             Self::Renew(_) => "Renewing credential…",
             Self::Remove(_) => "Removing credential…",
-            Self::ClearAll => "Clearing credentials and signing out…",
+            Self::ClearAll | Self::CleanupAll => "Clearing credentials and signing out…",
+            Self::CleanupSession(_) | Self::KillSession(_) => "Clearing session credentials…",
             Self::SignOut(_) => "Signing out…",
         }
     }
@@ -86,7 +113,22 @@ impl Change {
     fn credential_id(&self) -> Option<String> {
         match self {
             Self::Renew(credential) | Self::Remove(credential) => Some(credential_id(credential)),
-            Self::ClearAll | Self::SignOut(_) => None,
+            _ => None,
+        }
+    }
+
+    fn restore_picker(&self, picker: &mut Picker, app: &App, preferred: Option<&str>) {
+        match self {
+            Self::CleanupAll | Self::KillSession(_) => {
+                picker.dialog.close();
+                picker.show_sessions();
+            }
+            Self::CleanupSession(_) => {
+                picker.dialog.close();
+                picker.show_accounts();
+                picker.message("");
+            }
+            _ => show_list(picker, app, preferred),
         }
     }
 
@@ -118,7 +160,7 @@ impl Change {
                     credential.profile_name
                 ))
             }
-            Self::ClearAll => {
+            Self::ClearAll | Self::CleanupAll => {
                 let sessions = workflow.snapshot(None, false)?.sessions;
                 workflow.clear_all_credentials(None)?;
                 let failures: Vec<_> = sessions
@@ -137,6 +179,14 @@ impl Change {
                     failures.join("; ")
                 );
                 Ok("All credentials removed.".into())
+            }
+            Self::CleanupSession(session) => {
+                workflow.sign_out(&session)?;
+                Ok(format!("Credentials for \"{session}\" removed"))
+            }
+            Self::KillSession(session) => {
+                workflow.sign_out(&session)?;
+                Ok(format!("Killed credentials for \"{session}\""))
             }
             Self::SignOut(session) => {
                 workflow.sign_out(&session)?;
@@ -612,7 +662,7 @@ fn cancel_confirmation(picker: &mut Picker, app: &App) {
         show_logout_sessions(picker, app, Some(&session));
     } else {
         let id = change.credential_id();
-        show_list(picker, app, id.as_deref());
+        change.clone().restore_picker(picker, app, id.as_deref());
     }
 }
 
@@ -622,9 +672,10 @@ fn run_change(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, change: Change) {
     let label = change.label();
     let (workflow, session) = {
         let mut picker = state.borrow_mut();
-        show_list(&mut picker, cx.app(), preferred.as_deref());
+        change.restore_picker(&mut picker, cx.app(), preferred.as_deref());
         (picker.workflow.clone(), picker.snapshot.session.clone())
     };
+    let completed = change.clone();
     actions::run(
         state,
         cx.app(),
@@ -644,14 +695,14 @@ fn run_change(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, change: Change) {
                 }
                 Err(error) => Some(format!("Could not refresh credentials: {error:#}")),
             };
-            show_list(&mut picker, cx.app(), preferred.as_deref());
-            let message = match outcome {
-                Ok(message) => message,
-                Err(error) => format!("{label} failed: {error:#}"),
-            };
-            match refresh_error {
-                Some(error) => picker.message(&format!("{message} {error}")),
-                None => picker.message(&message),
+            completed.restore_picker(&mut picker, cx.app(), preferred.as_deref());
+            match (outcome, refresh_error) {
+                (Ok(message), None) => picker.success(&message),
+                (Ok(message), Some(error)) => picker.warning(&format!("{message} {error}")),
+                (Err(error), None) => picker.error(&format!("{label} failed: {error:#}")),
+                (Err(error), Some(refresh)) => {
+                    picker.error(&format!("{label} failed: {error:#}. {refresh}"))
+                }
             }
         },
     );

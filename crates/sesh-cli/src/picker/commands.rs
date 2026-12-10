@@ -309,27 +309,23 @@ impl Action {
                         super::credentials::open(state, cx);
                     }
                     Self::KillSession | Self::CleanupSession | Self::Cleanup => {
-                        let change = {
-                            let picker = state.borrow();
-                            if matches!(self, Self::Cleanup) {
-                                Some(credentials::Change::ClearAll)
-                            } else if matches!(picker.screen, Screen::Sessions) {
-                                picker
-                                    .highlighted()
-                                    .map(|name| credentials::Change::SignOut(name.to_owned()))
-                            } else {
+                        let mut picker = state.borrow_mut();
+                        let change = match self {
+                            Self::KillSession => picker
+                                .highlighted()
+                                .map(|name| credentials::Change::KillSession(name.to_owned())),
+                            Self::CleanupSession => {
+                                actions::remember_account_view(&mut picker);
                                 picker
                                     .snapshot
                                     .session
                                     .clone()
-                                    .map(credentials::Change::SignOut)
+                                    .map(credentials::Change::CleanupSession)
                             }
+                            _ => Some(credentials::Change::CleanupAll),
                         };
                         if let Some(change) = change {
-                            credentials::open(state, cx);
-                            let mut picker = state.borrow_mut();
-                            picker.screen = Screen::Credentials(credentials::View::Confirm(change));
-                            picker.render(None);
+                            credentials::confirm(&mut picker, cx.app(), change);
                         }
                     }
                     Self::Roles => actions::open_roles(state, cx.app(), RoleIntent::Prefer),
@@ -391,6 +387,17 @@ pub(super) fn toggle(picker: &mut Picker, cx: &mut Cx<'_>) {
     render(picker, cx.app(), None);
 }
 
+pub(super) fn credential_command(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, cleanup: bool) {
+    let action = if matches!(state.borrow().screen, Screen::Accounts) {
+        Action::CleanupSession
+    } else if cleanup {
+        Action::Cleanup
+    } else {
+        Action::KillSession
+    };
+    action.run(state, cx);
+}
+
 pub(super) fn dismiss(picker: &mut Picker, cx: &mut Cx<'_>) {
     if let Some(Mode::Themes(themes)) = picker.overlay.as_ref().map(|overlay| &overlay.mode) {
         picker.apply_appearance(cx.app(), themes.original);
@@ -443,7 +450,7 @@ fn show_settings(picker: &mut Picker, cx: &mut Cx<'_>, preferred: Option<&str>) 
     };
     set_mode(picker, cx, Mode::Settings(config), &query, preferred);
     if let Some(error) = failure {
-        picker.message(&format!("{error:#}"));
+        picker.error(&format!("{error:#}"));
     }
 }
 
@@ -821,7 +828,7 @@ fn apply_editor_action(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, action: Edi
 fn open_keybinds(picker: &mut Picker, cx: &mut Cx<'_>) {
     match configuration::load() {
         Ok(config) => set_mode(picker, cx, Mode::Keybinds(config), "", None),
-        Err(error) => picker.message(&format!("{error:#}")),
+        Err(error) => picker.error(&format!("{error:#}")),
     }
 }
 
@@ -833,7 +840,7 @@ fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>) {
     if matches!(overlay.mode, Mode::Region) {
         let region = picker.dialog.input.value().trim().to_owned();
         if !configuration::valid_region(&region) {
-            picker.message("Enter an AWS region such as us-east-1.");
+            picker.error("Enter an AWS region such as us-east-1.");
             return;
         }
         drop(picker);
@@ -860,7 +867,7 @@ fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>) {
                     let current = themes.current.clone();
                     set_mode(&mut picker, cx, Mode::Themes(themes), "", Some(&current));
                 }
-                Err(error) => picker.message(&format!("{error:#}")),
+                Err(error) => picker.error(&format!("{error:#}")),
             },
             "theme_mode" => {
                 let current = configuration::DialogSettings::from_config(config).mode;
@@ -944,7 +951,7 @@ fn edit_config(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>) {
                 show_settings(&mut picker, cx, Some("editor"));
                 picker.message("Configuration reloaded.");
             }
-            Err(error) => picker.message(&format!("{error:#}")),
+            Err(error) => picker.error(&format!("{error:#}")),
         }
     });
 }
