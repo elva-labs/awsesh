@@ -10,7 +10,7 @@
     },
     "packages/awsesh": {
       "name": "awsesh",
-      "version": "1.7.0-beta.1",
+      "version": "1.7.0-beta.2",
       "bin": {
         "awsesh": "./script/run-terminal.ts",
         "sesh": "./script/run-terminal.ts",
@@ -26,7 +26,7 @@
     },
     "packages/core": {
       "name": "@awsesh/core",
-      "version": "1.7.0-beta.1",
+      "version": "1.7.0-beta.2",
       "devDependencies": {
         "@awsesh/script": "workspace:*",
         "@types/bun": "1.4.4",
@@ -35,7 +35,7 @@
     },
     "packages/desktop": {
       "name": "@awsesh/desktop",
-      "version": "1.7.0-beta.1",
+      "version": "1.7.0-beta.2",
       "devDependencies": {
         "@types/bun": "1.4.4",
         "fflate": "^0.8.2",
@@ -44,7 +44,7 @@
     },
     "packages/script": {
       "name": "@awsesh/script",
-      "version": "1.7.0-beta.1",
+      "version": "1.7.0-beta.2",
       "devDependencies": {
         "@tsconfig/bun": "1.0.12",
         "@types/bun": "1.4.4",
