@@ -1,6 +1,5 @@
 use super::{
-    ActivationTarget, Operation, Picker, RoleIntent, Screen, Selection, account_view,
-    authentication, sessions,
+    Operation, Picker, RoleIntent, Screen, Selection, account_view, authentication, sessions,
 };
 use crate::{shell::open_browser, snapshot::display};
 use anyhow::Result;
@@ -22,7 +21,7 @@ pub(super) fn run<T: Send + 'static>(
         state.borrow_mut().pending = None;
         match result {
             Ok(value) => finish(&state, cx, value),
-            Err(error) => state.borrow().message(&format!("{error:#}")),
+            Err(error) => state.borrow().error(&format!("{error:#}")),
         }
     });
     let mut picker = state.borrow_mut();
@@ -52,15 +51,15 @@ fn update_accounts(picker: &mut Picker, snapshot: Snapshot, message: &str) {
     let signed_in = picker.snapshot.sessions.iter().any(|session| {
         picker.snapshot.session.as_deref() == Some(&session.name) && session.authenticated
     });
-    picker.message(if !message.is_empty() {
-        message
+    if !message.is_empty() {
+        picker.message(message);
     } else if !signed_in {
-        "Sign in with L to refresh accounts or use roles."
+        picker.warning("Sign in with L to refresh accounts or use roles.");
     } else if picker.snapshot.accounts.is_empty() {
-        "No accounts available. Press R to refresh."
+        picker.warning("No accounts available. Press R to refresh.");
     } else {
-        ""
-    });
+        picker.message("");
+    }
 }
 
 pub(super) fn select_session(state: &Rc<RefCell<Picker>>, app: &App, name: String) {
@@ -289,14 +288,12 @@ fn show_roles(state: &Rc<RefCell<Picker>>, app: &App, account_id: String, intent
     };
     if account.roles.is_empty() {
         picker.show_accounts();
-        picker.message("No roles are available for this account.");
+        picker.error("No roles found for this account");
         return;
     }
     let preferred = Picker::preferred_role(account).map(str::to_owned);
     if !matches!(intent, RoleIntent::Prefer)
-        && let Some(role) = preferred
-            .clone()
-            .or_else(|| (account.roles.len() == 1).then(|| account.roles[0].clone()))
+        && let Some(role) = preferred.clone().or_else(|| account.roles.first().cloned())
     {
         drop(picker);
         select_role(state, app, &account_id, role, intent);
@@ -321,38 +318,10 @@ pub(super) fn select_role(
     let Some((workflow, name)) = session(state) else {
         return;
     };
-    let mut picker = state.borrow_mut();
-    let Some(account) = picker.account(account_id) else {
-        return;
-    };
     match intent {
-        RoleIntent::Activate => {
-            let profile_name = account
-                .profiles
-                .get(&role)
-                .filter(|profile| !profile.is_empty())
-                .cloned()
-                .unwrap_or_else(|| "default".into());
-            let selection = ActivationTarget {
-                session_name: name,
-                account_id: account_id.to_owned(),
-                account_name: account.name.clone(),
-                role_name: role,
-                profile_name,
-                region: account.region.clone(),
-            };
-            picker.message(&format!(
-                "AWS profile: {}",
-                display(&selection.profile_name)
-            ));
-            picker.screen = Screen::Confirm(selection);
-            picker.input.set_value("");
-            picker.render(None);
-        }
         RoleIntent::Prefer => {
             let account_id = account_id.to_owned();
-            drop(picker);
-            let message = format!("Preferred role set to {}.", display(&role));
+            let message = format!("Default role set to {}", display(&role));
             run(
                 state,
                 app,
@@ -366,7 +335,6 @@ pub(super) fn select_role(
         }
         RoleIntent::Console => {
             let account_id = account_id.to_owned();
-            drop(picker);
             run(
                 state,
                 app,
@@ -386,18 +354,25 @@ pub(super) fn select_role(
     }
 }
 
-fn activate(state: &Rc<RefCell<Picker>>, app: &App, target: ActivationTarget) {
-    let (workflow, eval) = {
-        let picker = state.borrow();
-        (picker.workflow.clone(), picker.eval)
+fn activate(state: &Rc<RefCell<Picker>>, app: &App, account_id: String) {
+    let Some((workflow, session_name)) = session(state) else {
+        return;
     };
-    let ActivationTarget {
-        session_name,
-        account_id,
-        account_name,
-        role_name,
-        ..
-    } = target;
+    let (account_name, role_name, eval) = {
+        let mut picker = state.borrow_mut();
+        remember_account_view(&mut picker);
+        let Some(account) = picker.account(&account_id) else {
+            return;
+        };
+        let Some(role) =
+            Picker::preferred_role(account).or_else(|| account.roles.first().map(String::as_str))
+        else {
+            drop(picker);
+            choose_default_role(state, app, workflow, session_name, account_id);
+            return;
+        };
+        (account.name.clone(), role.to_owned(), picker.eval)
+    };
     if eval {
         run(
             state,
@@ -418,7 +393,7 @@ fn activate(state: &Rc<RefCell<Picker>>, app: &App, target: ActivationTarget) {
     }
 
     let message = format!(
-        "Credentials activated for {} / {}.",
+        "Credentials Set\nAccount: {}\nRole: {}",
         display(&account_name),
         display(&role_name)
     );
@@ -433,8 +408,27 @@ fn activate(state: &Rc<RefCell<Picker>>, app: &App, target: ActivationTarget) {
                 .await
         },
         move |state, _, snapshot| {
-            update_accounts(&mut state.borrow_mut(), snapshot, &message);
+            let mut picker = state.borrow_mut();
+            update_accounts(&mut picker, snapshot, "");
+            picker.success(&message);
         },
+    );
+}
+
+fn choose_default_role(
+    state: &Rc<RefCell<Picker>>,
+    app: &App,
+    workflow: Workflow,
+    session: String,
+    account_id: String,
+) {
+    run(
+        state,
+        app,
+        Operation::Write,
+        "Remembering account…",
+        async move { workflow.remember_account(&session, &account_id) },
+        |state, cx, ()| open_roles(state, cx.app(), RoleIntent::Prefer),
     );
 }
 
@@ -473,20 +467,7 @@ pub(super) fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>) {
                     collapse_group(state, cx.app(), group.to_owned(), None);
                 }
             } else {
-                open_roles(state, cx.app(), RoleIntent::Activate);
-            }
-        }
-        Screen::Confirm(_) => {
-            let Screen::Confirm(selection) =
-                std::mem::replace(&mut picker.screen, Screen::Accounts)
-            else {
-                return;
-            };
-            picker.show_accounts();
-            picker.message("");
-            drop(picker);
-            if value == "activate" {
-                activate(state, cx.app(), selection);
+                activate(state, cx.app(), value);
             }
         }
     }

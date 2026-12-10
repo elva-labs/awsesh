@@ -256,6 +256,14 @@ impl Workflow {
         self.snapshot(Some(name), false)
     }
 
+    pub fn remember_account(&self, name: &str, account_id: &str) -> Result<()> {
+        let _mutation = self.mutation();
+        self.account(&self.session(name)?, account_id)?;
+        self.data("lastAccountPerSession.save", (name, account_id), || {
+            Ok(self.storage.set_last_account(name, account_id)?)
+        })
+    }
+
     pub fn prefer_role(&self, name: &str, account_id: &str, role: &str) -> Result<Snapshot> {
         {
             let _mutation = self.mutation();

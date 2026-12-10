@@ -173,16 +173,16 @@ impl Dialog {
             .borrow_mut()
             .retain(|_, (widget, _)| widget.upgrade().is_some());
         self.content.bg(app.theme().background);
-        self.status.fg(app.theme().muted);
         self.backdrop.visible(true);
     }
 
     pub(super) fn status(&self, message: &str) {
-        self.status
-            .set_text(message)
-            .margin_x(2)
-            .margin_edge(Edge::Top, 1)
-            .visible(!message.is_empty());
+        self.status.set_text(message).visible(!message.is_empty());
+    }
+
+    pub(super) fn colored_status(&self, message: &str, color: Color) {
+        self.status(message);
+        self.status.fg(color).margin_x(2).margin_edge(Edge::Top, 1);
     }
 
     pub(super) fn header(&self, app: &App, title: &str, back: &str, color: Color) -> View {

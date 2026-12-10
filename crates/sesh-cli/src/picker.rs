@@ -41,18 +41,8 @@ impl Selection {
     }
 }
 
-struct ActivationTarget {
-    session_name: String,
-    account_id: String,
-    account_name: String,
-    role_name: String,
-    profile_name: String,
-    region: String,
-}
-
 #[derive(Clone, Copy)]
 enum RoleIntent {
-    Activate,
     Prefer,
     Console,
 }
@@ -66,7 +56,6 @@ enum Screen {
         account_id: String,
         intent: RoleIntent,
     },
-    Confirm(ActivationTarget),
     AccessSets(access_sets::View),
     Credentials(credentials::View),
     Preferences(preferences::View),
@@ -183,40 +172,7 @@ impl Picker {
                 chrome::use_plain_layout(self);
                 return self.render_help();
             }
-            Screen::Confirm(_) => chrome::use_plain_layout(self),
         }
-        let Screen::Confirm(selection) = &self.screen else {
-            return;
-        };
-        self.title.set_text(format!(
-            "{}?\nAccount: {} ({})\nRole: {}\nSession: {}  ·  Region: {}",
-            if self.eval {
-                "Activate for current shell"
-            } else {
-                "Activate credentials"
-            },
-            display(&selection.account_id),
-            display(&selection.account_name),
-            display(&selection.role_name),
-            display(&selection.session_name),
-            display(&selection.region),
-        ));
-        self.help.set_text(self.keybindings.help(&[
-            ("nav_up", "Up"),
-            ("nav_down", "Down"),
-            ("select", "Confirm selection"),
-            ("back", "Cancel"),
-            ("command_list", "Commands"),
-            ("help", "Shortcuts"),
-            ("quit", "Quit"),
-        ]));
-        self.input.visible(false);
-        self.visible = vec!["cancel".into(), "activate".into()];
-        let index = preferred.and_then(|value| self.visible.iter().position(|row| row == value));
-        self.list
-            .visible(true)
-            .options(["Cancel", "Activate credentials"])
-            .select(index.unwrap_or(0));
     }
 
     fn render_help(&mut self) {
@@ -237,6 +193,7 @@ impl Picker {
             ("session_edit", "Edit SSO session"),
             ("session_delete", "Delete SSO session"),
             ("role_list", "Select a role"),
+            ("profile_set", "Set CLI Profile"),
             ("browser_open", "Open AWS Console"),
             ("credentials", "View credentials"),
             ("access_sets", "View access sets"),
@@ -285,11 +242,32 @@ impl Picker {
     }
 
     fn message(&self, message: &str) {
+        self.notify(message, self.app.theme().muted);
+    }
+
+    fn success(&self, message: &str) {
+        self.notify(message, self.app.theme().success);
+    }
+
+    fn warning(&self, message: &str) {
+        self.notify(message, self.app.theme().warning);
+    }
+
+    fn error(&self, message: &str) {
+        self.notify(message, self.app.theme().error);
+    }
+
+    fn notify(&self, message: &str, color: Color) {
+        let message = message
+            .split('\n')
+            .map(display)
+            .collect::<Vec<_>>()
+            .join("\n");
         if self.dialog.active() {
-            self.dialog.status(&display(message));
+            self.dialog.colored_status(&message, color);
             return;
         }
-        self.status.set_text(display(message));
+        self.status.set_text(&message).fg(color);
         if self.chrome.is_visible() {
             self.status.visible(!message.is_empty());
         }
@@ -492,7 +470,7 @@ impl Picker {
             picker.start_filter();
         } else if back {
             match picker.screen {
-                Screen::Confirm(_) | Screen::Roles { .. } => {
+                Screen::Roles { .. } => {
                     picker.show_accounts();
                     picker.message("");
                 }
@@ -547,6 +525,22 @@ impl Picker {
             } else if picker.keybindings.matches("role_list", key) {
                 drop(picker);
                 actions::open_roles(state, cx.app(), RoleIntent::Prefer);
+            } else if picker.keybindings.matches("profile_set", key) {
+                drop(picker);
+                preferences::open_view(
+                    state,
+                    cx,
+                    preferences::View::Roles(preferences::RoleAction::Profile),
+                );
+            } else if picker.keybindings.matches("region_set", key) {
+                if picker
+                    .highlighted()
+                    .and_then(|id| picker.account(id))
+                    .is_some()
+                {
+                    drop(picker);
+                    preferences::open_view(state, cx, preferences::View::Region);
+                }
             } else if picker.keybindings.matches("account_favorite", key) {
                 drop(picker);
                 actions::toggle_favorite(state, cx.app());
