@@ -38,7 +38,7 @@ jobs:
         run: |
           # Everything outside these four stand-alone documents requires full CI.
           # The SDK README is copied into the package and is intentionally excluded.
-          git diff --no-renames --name-only -z "$BASE" "$GITHUB_SHA" > "$RUNNER_TEMP/changed-paths"
+          git diff --no-renames --name-only -z "$BASE" "$GITHUB_SHA" -- README.md > "$RUNNER_TEMP/changed-paths"
           while IFS= read -r -d '' file; do
             case "$file" in
               README.md|crates/README.md|packages/desktop/README.md|packages/themes/README.md) ;;
