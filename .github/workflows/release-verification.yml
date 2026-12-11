@@ -1,0 +1,158 @@
+name: Release Verification
+
+on:
+  schedule:
+    - cron: "0 4 * * *"
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  sdk-prebuilds:
+    if: github.repository == 'elva-labs/awsesh'
+    uses: ./.github/workflows/sdk-prebuilds.yml
+    with:
+      commit: ${{ github.sha }}
+
+  terminal-build:
+    if: github.repository == 'elva-labs/awsesh'
+    uses: ./.github/workflows/terminal-build.yml
+    with:
+      commit: ${{ github.sha }}
+      targets: full
+
+  wsl-helper:
+    if: github.repository == 'elva-labs/awsesh'
+    uses: ./.github/workflows/wsl-helper.yml
+    with:
+      commit: ${{ github.sha }}
+
+  desktop-macos:
+    if: github.repository == 'elva-labs/awsesh'
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          filter: blob:none
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install ARM64 Rust toolchain
+        run: |
+          [[ "$(uname -m)" == "arm64" ]]
+          rustup toolchain install 1.99.0 --profile minimal --component rustfmt
+          rustup default 1.99.0
+
+      - name: Cache macOS Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/desktop
+          save-if: false
+
+      - name: Install dependencies
+        uses: ./.github/actions/install-dependencies
+
+      - name: Build ad-hoc desktop bundle
+        run: bun run build:desktop
+
+      - name: Verify desktop bundle
+        run: |
+          app=packages/desktop/dist/Sesh.app
+          codesign --verify --deep --strict "$app"
+          codesign --force --sign - --options runtime --timestamp=none "$app"
+          codesign --verify --deep --strict "$app"
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" == "13.0" ]]
+          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$app/Contents/Info.plist")" == "AppIcon.icns" ]] || exit 1
+          cmp packages/desktop/assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
+          [[ "$(lipo -archs "$app/Contents/MacOS/sesh")" == "arm64" ]]
+          vtool -show-build "$app/Contents/MacOS/sesh" | grep -E 'minos 13\.0$'
+          bun --eval "$(cat <<'JAVASCRIPT'
+          import { $ } from "bun"
+          import assert from "node:assert/strict"
+          import { generateKeyPairSync, randomBytes } from "node:crypto"
+          import { mkdtemp, rm } from "node:fs/promises"
+          import path from "node:path"
+          import { decodeNotaryKey, keychainSearchList } from "./packages/desktop/script/release.ts"
+          import { desktopArchive, validateDesktopArchive } from "./packages/scripts/release.ts"
+          const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString()
+          const encoded = Buffer.from(key).toString("base64")
+          assert.equal(decodeNotaryKey(encoded), key.trim())
+          assert.equal(decodeNotaryKey(encoded.replace(/.{64}/g, "$&\n")), key.trim())
+          assert.throws(() => decodeNotaryKey(encoded + "!"))
+          assert.throws(() => decodeNotaryKey(Buffer.from("invalid key").toString("base64")))
+          const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString()
+          assert.throws(() => decodeNotaryKey(Buffer.from(rsa).toString("base64")))
+          const temporary = process.env.RUNNER_TEMP
+          if (!temporary) throw new Error("RUNNER_TEMP is required")
+          const directory = await mkdtemp(path.join(temporary, "awsesh-desktop-verification-"))
+          const app = path.resolve("packages/desktop/dist/Sesh.app")
+          const archive = path.join(directory, desktopArchive)
+          const search = await keychainSearchList()
+          const keychain = path.join(directory, "signing.keychain-db")
+          const password = randomBytes(32).toString("hex")
+          try {
+            await $`iconutil -c iconset ${path.join(app, "Contents/Resources/AppIcon.icns")} -o ${path.join(directory, "AppIcon.iconset")}`.quiet()
+            await $`security create-keychain -p ${password} ${keychain}`.quiet()
+            await $`security list-keychains -d user -s ${keychain} ${search}`.quiet()
+            assert.deepEqual(await keychainSearchList(), [keychain, ...search])
+            await $`ditto -c -k --sequesterRsrc --keepParent ${app} ${archive}`
+            await validateDesktopArchive(archive)
+          } finally {
+            try {
+              if (await Bun.file(keychain).exists()) await $`security delete-keychain ${keychain}`.quiet()
+              assert.deepEqual(await keychainSearchList(), search)
+            } finally {
+              await rm(directory, { recursive: true, force: true })
+            }
+          }
+          JAVASCRIPT
+          )"
+
+  desktop-windows:
+    needs: wsl-helper
+    if: ${{ !cancelled() && needs.wsl-helper.result == 'success' }}
+    runs-on: windows-2025
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          filter: blob:none
+
+      - uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: "1.4.4"
+
+      - name: Install Rust toolchain
+        run: |
+          rustup toolchain install 1.99.0 --profile minimal
+          rustup default 1.99.0
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: packages/desktop
+          save-if: false
+
+      - name: Install dependencies
+        uses: ./.github/actions/install-dependencies
+
+      - name: Download Linux WSL helper
+        uses: actions/download-artifact@v4
+        with:
+          name: awsesh-wsl-helper
+          path: dist/wsl-helper
+
+      - name: Build portable package
+        run: bun run build:desktop
+        env:
+          AWSESH_WSL_HELPER: ${{ github.workspace }}/dist/wsl-helper/awsesh-sdk
+
+      - uses: ./.github/actions/verify-wsl
+        timeout-minutes: 12

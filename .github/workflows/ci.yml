@@ -18,87 +18,145 @@ permissions:
   contents: read
 
 jobs:
-  release-version:
-    if: github.event_name == 'pull_request' && github.base_ref == 'main'
+  select:
     runs-on: ubuntu-latest
     permissions:
       contents: read
       actions: read
     outputs:
-      verified: ${{ steps.documentation.outputs.verified || steps.version.outputs.verified }}
+      workspace: ${{ steps.scope.outputs.workspace }}
+      terminal: ${{ steps.scope.outputs.terminal }}
+      terminal_targets: ${{ steps.scope.outputs.terminal_targets }}
+      desktop: ${{ steps.scope.outputs.desktop }}
     steps:
       - uses: actions/checkout@v6
+        if: github.event_name == 'pull_request'
         with:
           filter: blob:none
           fetch-depth: 2
           persist-credentials: false
-      - name: Select documentation-only feedback
-        id: documentation
-        env:
-          BASE: ${{ github.event.pull_request.base.sha }}
-        run: |
-          # Everything outside these four stand-alone documents requires full CI.
-          # The SDK README is copied into the package and is intentionally excluded.
-          git diff --no-renames --name-only -z "$BASE" "$GITHUB_SHA" > "$RUNNER_TEMP/changed-paths"
-          while IFS= read -r -d '' file; do
-            case "$file" in
-              README.md|crates/README.md|packages/desktop/README.md|packages/themes/README.md) ;;
-              *) exit 0 ;;
-            esac
-          done < "$RUNNER_TEMP/changed-paths"
 
-          # Independently validate the selection against the actual merged tree.
-          # Only ordinary file content modifications qualify, never mode or type changes.
-          git diff-tree -r --no-renames --no-commit-id --raw -z "$BASE" "$GITHUB_SHA" > "$RUNNER_TEMP/tree-changes"
-          while IFS= read -r -d '' metadata && IFS= read -r -d '' file; do
-            case "$file" in
-              README.md|crates/README.md|packages/desktop/README.md|packages/themes/README.md) ;;
-              *) echo "::error::Documentation selection omitted $file"; exit 1 ;;
-            esac
-            [[ "$metadata" =~ ^:100644\ 100644\ [0-9a-f]+\ [0-9a-f]+\ M$ ]] || exit 0
-          done < "$RUNNER_TEMP/tree-changes"
-          echo "verified=true" >> "$GITHUB_OUTPUT"
       - uses: oven-sh/setup-bun@v2
-        if: startsWith(github.head_ref, 'release/v')
+        if: github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/v')
         with:
           bun-version: "1.4.4"
-      - name: Verify version-only change and previously tested base
-        id: version
-        if: startsWith(github.head_ref, 'release/v')
+
+      - name: Select verification scope
+        id: scope
         env:
-          BASE: ${{ github.event.pull_request.base.sha || github.event.before }}
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha }}
+          BASE_REF: ${{ github.base_ref }}
           RELEASE_BRANCH: ${{ github.head_ref }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          probe=$(mktemp -d)
-          mkdir -p "$probe/scripts" "$probe/script/src"
-          if git show "$BASE:packages/scripts/check-release-version.ts" > "$probe/scripts/check-release-version.ts" &&
-             git show "$BASE:packages/script/src/version.ts" > "$probe/script/src/version.ts" &&
-             version=$(cd "$probe" && GIT_DIR="$GITHUB_WORKSPACE/.git" bun scripts/check-release-version.ts "$BASE" "$GITHUB_SHA" "$RELEASE_BRANCH") &&
-             [[ -n "$version" ]] &&
-             run=$(gh run list --workflow ci.yml --branch main --event push --commit "$BASE" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty') &&
-             [[ -n "$run" ]] &&
-             jobs=$(gh run view "$run" --json jobs) &&
-             git show "$BASE:packages/core/script/prebuilds.ts" > "$probe/prebuilds.ts" &&
-             git show "$BASE:packages/awsesh/script/targets.ts" > "$probe/terminal-targets.ts" &&
-             native_jobs=$(cd "$probe" && bun --eval '
-               import { prebuildTargets } from "./prebuilds"
-               import { allTargets, targetName } from "./terminal-targets"
-               console.log(JSON.stringify([
-                 ...Object.values(prebuildTargets).map((platform) => "sdk-prebuilds / " + platform),
-                 ...allTargets.map((target) => "terminal-build / " + targetName(target)),
-               ]))
-             ') &&
-             jq -e --argjson native_jobs "$native_jobs" '((["ci", "workspace", "desktop", "wsl-helper / build", "desktop-windows", "desktop-wsl"] + $native_jobs) - [.jobs[] | select(.conclusion == "success") | .name]) | length == 0' <<< "$jobs" >/dev/null; then
-            echo "Verified version-only change to $version on fully tested base $BASE"
-            echo "verified=true" >> "$GITHUB_OUTPUT"
-          else
-            echo "Full CI is required"
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "workspace=true" >> "$GITHUB_OUTPUT"
+            echo "terminal=true" >> "$GITHUB_OUTPUT"
+            echo "terminal_targets=core" >> "$GITHUB_OUTPUT"
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
+          if [[ "$BASE_REF" == "main" && "$RELEASE_BRANCH" == release/v* ]]; then
+            probe=$(mktemp -d)
+            mkdir -p "$probe/scripts" "$probe/script/src"
+            if git show "$BASE:packages/scripts/check-release-version.ts" > "$probe/scripts/check-release-version.ts" &&
+               git show "$BASE:packages/script/src/version.ts" > "$probe/script/src/version.ts" &&
+               version=$(cd "$probe" && GIT_DIR="$GITHUB_WORKSPACE/.git" bun scripts/check-release-version.ts "$BASE" "$GITHUB_SHA" "$RELEASE_BRANCH") &&
+               [[ -n "$version" ]] &&
+               run=$(gh run list --workflow ci.yml --branch main --event push --commit "$BASE" --status success --limit 1 --json databaseId --jq '.[0].databaseId // empty') &&
+               [[ -n "$run" ]] &&
+               jobs=$(gh run view "$run" --json jobs) &&
+               jq -e '((["ci", "workspace", "desktop-macos", "desktop-windows", "terminal-build / awsesh-linux-x64", "terminal-build / awsesh-darwin-arm64", "terminal-build / awsesh-windows-x64"]) - [.jobs[] | select(.conclusion == "success") | .name]) | length == 0' <<< "$jobs" >/dev/null; then
+              echo "Verified version-only change to $version on tested base $BASE"
+              echo "workspace=false" >> "$GITHUB_OUTPUT"
+              echo "terminal=false" >> "$GITHUB_OUTPUT"
+              echo "terminal_targets=linux" >> "$GITHUB_OUTPUT"
+              echo "desktop=false" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          fi
+
+          workspace=false
+          terminal=false
+          desktop=false
+
+          git diff-tree -r --no-renames --no-commit-id --raw -z "$BASE" "$GITHUB_SHA" > "$RUNNER_TEMP/tree-changes"
+          while IFS= read -r -d '' metadata && IFS= read -r -d '' file; do
+            case "$file" in
+              README.md|crates/README.md|packages/desktop/README.md|packages/themes/README.md)
+                if [[ ! "$metadata" =~ ^:100644\ 100644\ [0-9a-f]+\ [0-9a-f]+\ M$ ]]; then
+                  workspace=true
+                  terminal=true
+                  desktop=true
+                fi
+                ;;
+              crates/sesh-cli/*|crates/sesh-command-service/*)
+                terminal=true
+                ;;
+              crates/sesh-node/*|crates/sesh-sdk/*)
+                workspace=true
+                ;;
+              crates/sesh-workspace/*)
+                desktop=true
+                ;;
+              crates/sesh-dispatch/*)
+                workspace=true
+                desktop=true
+                ;;
+              crates/sesh-appearance/*)
+                terminal=true
+                desktop=true
+                ;;
+              crates/*)
+                workspace=true
+                terminal=true
+                desktop=true
+                ;;
+              packages/awsesh/*)
+                workspace=true
+                terminal=true
+                ;;
+              packages/core/*|packages/themes/*)
+                workspace=true
+                ;;
+              packages/script/*|packages/scripts/verify-linux-elf.py)
+                workspace=true
+                terminal=true
+                ;;
+              packages/scripts/*)
+                workspace=true
+                ;;
+              packages/desktop/script/*|packages/desktop/package.json|packages/desktop/tsconfig.json)
+                workspace=true
+                desktop=true
+                ;;
+              packages/desktop/*)
+                desktop=true
+                ;;
+              .github/workflows/terminal-build.yml)
+                terminal=true
+                ;;
+              .github/workflows/release.yml|.github/workflows/release-drafter.yml|.github/workflows/release-verification.yml|.github/workflows/sdk-prebuilds.yml|.github/workflows/wsl-helper.yml|.github/release-drafter.yml|.github/actions/verify-wsl/*)
+                ;;
+              *)
+                workspace=true
+                terminal=true
+                desktop=true
+                ;;
+            esac
+          done < "$RUNNER_TEMP/tree-changes"
+
+          echo "Selected PR scope: workspace=$workspace terminal=$terminal desktop=$desktop"
+          echo "workspace=$workspace" >> "$GITHUB_OUTPUT"
+          echo "terminal=$terminal" >> "$GITHUB_OUTPUT"
+          echo "terminal_targets=linux" >> "$GITHUB_OUTPUT"
+          echo "desktop=$desktop" >> "$GITHUB_OUTPUT"
+
   workspace:
-    needs: release-version
-    if: ${{ !cancelled() && needs.release-version.outputs.verified != 'true' }}
+    needs: select
+    if: ${{ !cancelled() && needs.select.outputs.workspace == 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v6
@@ -120,6 +178,12 @@ jobs:
         run: |
           rustup toolchain install 1.99.0 --profile minimal
           rustup default 1.99.0
+
+      - name: Cache Rust build
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/sesh-node
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Build native SDK addon for workspace tests
         run: bun run packages/core/script/build-native.ts x86_64-unknown-linux-gnu packages/core/src/prebuilds
@@ -147,23 +211,17 @@ jobs:
         env:
           AWSESH_CORE_PREBUILDS: ${{ github.workspace }}/packages/core/src/prebuilds
 
-  sdk-prebuilds:
-    needs: release-version
-    if: ${{ !cancelled() && needs.release-version.outputs.verified != 'true' }}
-    uses: ./.github/workflows/sdk-prebuilds.yml
-    with:
-      commit: ${{ github.sha }}
-
   terminal-build:
-    needs: release-version
-    if: ${{ !cancelled() && needs.release-version.outputs.verified != 'true' }}
+    needs: select
+    if: ${{ !cancelled() && needs.select.outputs.terminal == 'true' }}
     uses: ./.github/workflows/terminal-build.yml
     with:
       commit: ${{ github.sha }}
+      targets: ${{ needs.select.outputs.terminal_targets }}
 
-  desktop:
-    needs: release-version
-    if: ${{ !cancelled() && needs.release-version.outputs.verified != 'true' }}
+  desktop-macos:
+    needs: select
+    if: ${{ !cancelled() && needs.select.outputs.desktop == 'true' }}
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v6
@@ -184,7 +242,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: packages/desktop
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Install dependencies
         uses: ./.github/actions/install-dependencies
@@ -198,72 +256,9 @@ jobs:
       - name: Exercise macOS update swap and rollback
         run: bun test ./packages/desktop/script/update.test.ts
 
-      - name: Build ad-hoc desktop bundle
-        run: bun run build:desktop
-
-      - name: Verify desktop bundle
-        run: |
-          app=packages/desktop/dist/Sesh.app
-          codesign --verify --deep --strict "$app"
-          codesign --force --sign - --options runtime --timestamp=none "$app"
-          codesign --verify --deep --strict "$app"
-          [[ "$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' "$app/Contents/Info.plist")" == "13.0" ]]
-          [[ "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconFile' "$app/Contents/Info.plist")" == "AppIcon.icns" ]] || exit 1
-          cmp packages/desktop/assets/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
-          [[ "$(lipo -archs "$app/Contents/MacOS/sesh")" == "arm64" ]]
-          vtool -show-build "$app/Contents/MacOS/sesh" | grep -E 'minos 13\.0$'
-          bun --eval "$(cat <<'JAVASCRIPT'
-          import { $ } from "bun"
-          import assert from "node:assert/strict"
-          import { generateKeyPairSync, randomBytes } from "node:crypto"
-          import { mkdtemp, rm } from "node:fs/promises"
-          import path from "node:path"
-          import { decodeNotaryKey, keychainSearchList } from "./packages/desktop/script/release.ts"
-          import { desktopArchive, validateDesktopArchive } from "./packages/scripts/release.ts"
-          const key = generateKeyPairSync("ec", { namedCurve: "prime256v1" }).privateKey.export({ type: "pkcs8", format: "pem" }).toString()
-          const encoded = Buffer.from(key).toString("base64")
-          assert.equal(decodeNotaryKey(encoded), key.trim())
-          assert.equal(decodeNotaryKey(encoded.replace(/.{64}/g, "$&\n")), key.trim())
-          assert.throws(() => decodeNotaryKey(encoded + "!"))
-          assert.throws(() => decodeNotaryKey(Buffer.from("invalid key").toString("base64")))
-          const rsa = generateKeyPairSync("rsa", { modulusLength: 2048 }).privateKey.export({ type: "pkcs8", format: "pem" }).toString()
-          assert.throws(() => decodeNotaryKey(Buffer.from(rsa).toString("base64")))
-          const temporary = process.env.RUNNER_TEMP
-          if (!temporary) throw new Error("RUNNER_TEMP is required")
-          const directory = await mkdtemp(path.join(temporary, "awsesh-desktop-verification-"))
-          const app = path.resolve("packages/desktop/dist/Sesh.app")
-          const archive = path.join(directory, desktopArchive)
-          const search = await keychainSearchList()
-          const keychain = path.join(directory, "signing.keychain-db")
-          const password = randomBytes(32).toString("hex")
-          try {
-            await $`iconutil -c iconset ${path.join(app, "Contents/Resources/AppIcon.icns")} -o ${path.join(directory, "AppIcon.iconset")}`.quiet()
-            await $`security create-keychain -p ${password} ${keychain}`.quiet()
-            await $`security list-keychains -d user -s ${keychain} ${search}`.quiet()
-            assert.deepEqual(await keychainSearchList(), [keychain, ...search])
-            await $`ditto -c -k --sequesterRsrc --keepParent ${app} ${archive}`
-            await validateDesktopArchive(archive)
-          } finally {
-            try {
-              if (await Bun.file(keychain).exists()) await $`security delete-keychain ${keychain}`.quiet()
-              assert.deepEqual(await keychainSearchList(), search)
-            } finally {
-              await rm(directory, { recursive: true, force: true })
-            }
-          }
-          JAVASCRIPT
-          )"
-
-  wsl-helper:
-    needs: release-version
-    if: ${{ !cancelled() && needs.release-version.outputs.verified != 'true' }}
-    uses: ./.github/workflows/wsl-helper.yml
-    with:
-      commit: ${{ github.sha }}
-
   desktop-windows:
-    needs: [release-version, wsl-helper]
-    if: ${{ !cancelled() && needs.wsl-helper.result == 'success' }}
+    needs: select
+    if: ${{ !cancelled() && needs.select.outputs.desktop == 'true' }}
     runs-on: windows-2025
     steps:
       - uses: actions/checkout@v6
@@ -297,76 +292,21 @@ jobs:
       - name: Test Windows updater and packaging
         run: bun test ./packages/desktop/script
 
-      - name: Download Linux WSL helper
-        uses: actions/download-artifact@v4
-        with:
-          name: awsesh-wsl-helper
-          path: dist/wsl-helper
-
-      - name: Build portable package
-        run: bun run build:desktop
-        env:
-          AWSESH_WSL_HELPER: ${{ github.workspace }}/dist/wsl-helper/awsesh-sdk
-
-      - name: Upload Windows package
-        uses: actions/upload-artifact@v4
-        with:
-          name: awsesh-desktop-win32-x64
-          path: packages/desktop/dist/awsesh-desktop-win32-x64.zip
-          if-no-files-found: error
-          retention-days: 7
-
-  desktop-wsl:
-    needs: desktop-windows
-    if: ${{ !cancelled() && needs.desktop-windows.result == 'success' }}
-    runs-on: windows-2025
-    timeout-minutes: 15
-    steps:
-      - uses: actions/checkout@v6
-        with:
-          filter: blob:none
-
-      - name: Install Rust toolchain
-        run: |
-          rustup toolchain install 1.99.0 --profile minimal
-          rustup default 1.99.0
-
-      - name: Cache Rust build
-        uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: packages/desktop
-          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
-
-      - name: Download Windows package
-        uses: actions/download-artifact@v4
-        with:
-          name: awsesh-desktop-win32-x64
-          path: packages/desktop/dist
-
-      - name: Extract Windows package
-        run: Expand-Archive -Path packages/desktop/dist/awsesh-desktop-win32-x64.zip -DestinationPath packages/desktop/dist
-
-      - uses: ./.github/actions/verify-wsl
-        timeout-minutes: 12
-
-  # Branch rules require the "ci" check. Report success only after every
-  # platform gate passes, or after verifying a version-only change above.
+  # Branch rules require the "ci" check. Verify that every job selected for this
+  # event succeeded and that unselected jobs were skipped.
   ci:
-    needs: [release-version, workspace, sdk-prebuilds, terminal-build, desktop, wsl-helper, desktop-windows, desktop-wsl]
+    needs: [select, workspace, terminal-build, desktop-macos, desktop-windows]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     steps:
-      - name: Require all verification jobs
+      - name: Require selected verification jobs
         env:
           JOBS: ${{ toJSON(needs) }}
         run: |
           jq -e '
-            .["release-version"] as $version |
-            del(.["release-version"]) |
-            if $version.result == "success" and $version.outputs.verified == "true" then
-              all(.[]; .result == "skipped")
-            else
-              ($version.result == "success" or $version.result == "skipped") and
-              all(.[]; .result == "success")
-            end
+            .select as $select |
+            $select.result == "success" and
+            (if $select.outputs.workspace == "true" then .workspace.result == "success" else .workspace.result == "skipped" end) and
+            (if $select.outputs.terminal == "true" then .["terminal-build"].result == "success" else .["terminal-build"].result == "skipped" end) and
+            (if $select.outputs.desktop == "true" then (.["desktop-macos"].result == "success" and .["desktop-windows"].result == "success") else (.["desktop-macos"].result == "skipped" and .["desktop-windows"].result == "skipped") end)
           ' <<< "$JOBS"
