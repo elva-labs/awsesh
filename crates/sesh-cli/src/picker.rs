@@ -74,6 +74,7 @@ impl Selection {
 
 #[derive(Clone, Copy)]
 enum RoleIntent {
+    Activate,
     Prefer,
     Console,
 }
