@@ -538,7 +538,7 @@ pub(super) fn render_roles(picker: &mut Picker, app: &App, preferred: Option<&st
         return;
     };
     let title = match intent {
-        RoleIntent::Prefer => "Select Role",
+        RoleIntent::Activate | RoleIntent::Prefer => "Select Role",
         RoleIntent::Console => "Select Role for AWS Console",
     };
     let query = picker.dialog.input.value();
