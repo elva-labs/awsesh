@@ -1,6 +1,6 @@
-use super::{Session, SnapshotPaths, Token};
+use super::{CachedAccount, Session, SnapshotPaths, Token};
 use chrono::{DateTime, Utc};
-use serde::de::DeserializeOwned;
+use serde::{Deserialize, de::DeserializeOwned};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::{
@@ -106,6 +106,64 @@ impl<'a> Storage<'a> {
                     .filter(Value::is_object)
             })
     }
+
+    pub(super) fn read_account_cache(
+        &self,
+        name: &str,
+    ) -> Result<Option<ParsedAccountCache>, String> {
+        let primary = self.data_file(&format!("accounts/{}", session_key(name)));
+        if let Some(parsed) = read_account_cache_file(&primary)? {
+            return Ok(Some(parsed));
+        }
+        if self.legacy_session(name).ok().flatten().is_none() {
+            return Ok(None);
+        }
+        let legacy = self.data_file(&format!("accounts/{name}"));
+        read_account_cache_file(&legacy)
+    }
+}
+
+pub(super) struct ParsedAccountCache {
+    pub(super) role_scope: Option<String>,
+    pub(super) accounts: Vec<CachedAccount>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TypedAccountCache {
+    #[serde(default)]
+    role_scope: Option<String>,
+    #[serde(default)]
+    accounts: Option<Vec<CachedAccount>>,
+}
+
+fn read_account_cache_file(path: &Path) -> Result<Option<ParsedAccountCache>, String> {
+    let Ok(bytes) = fs::read(path) else {
+        return Ok(None);
+    };
+    if let Ok(typed) = serde_json::from_slice::<TypedAccountCache>(&bytes) {
+        return Ok(Some(ParsedAccountCache {
+            role_scope: typed.role_scope,
+            accounts: typed.accounts.unwrap_or_default(),
+        }));
+    }
+    let Ok(value) = serde_json::from_slice::<Value>(&bytes) else {
+        return Ok(None);
+    };
+    if !value.is_object() {
+        return Ok(None);
+    }
+    let role_scope = value["roleScope"].as_str().map(str::to_owned);
+    let accounts = match value.get("accounts") {
+        None | Some(Value::Null) => Vec::new(),
+        Some(accounts) => {
+            serde_json::from_value(accounts.clone()).map_err(|_| "Invalid cached accounts")?
+        }
+    };
+    Ok(Some(ParsedAccountCache {
+        role_scope,
+        accounts,
+    }))
 }
 
 pub(super) fn read_json<T: DeserializeOwned>(path: &Path) -> io::Result<T> {

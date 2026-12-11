@@ -341,7 +341,8 @@ impl Storage<'_> {
                     })
                     .collect(),
             );
-            match self.access_sets() {
+            let cached_views = result.account_views.as_ref();
+            match self.access_sets(cached_views) {
                 Ok(sets) => result.access_sets = Some(sets),
                 Err(error) => result.access_sets_error = Some(error),
             }
@@ -358,7 +359,7 @@ impl Storage<'_> {
         preferences: &mut AccountPreferences,
     ) -> Result<AccountView, String> {
         let name = &session.name;
-        let cache = self.account_cache(name);
+        let cache = self.read_account_cache(name)?;
         let preferred_roles: Settings<String> =
             take_session_preference(&mut preferences.preferred_roles, name);
         let regions: Settings<String> = take_session_preference(&mut preferences.regions, name);
@@ -380,23 +381,18 @@ impl Storage<'_> {
             })
             .collect();
 
-        let accounts = if let Some(cache) = cache {
+        let accounts = if let Some(mut cache) = cache {
             let scope = token.map(|token| token.role_scope(session)).transpose()?;
             let roles_current = scope
                 .as_deref()
-                .is_some_and(|scope| cache["roleScope"].as_str() == Some(scope));
-            let mut accounts: Vec<CachedAccount> = match cache.get("accounts") {
-                None | Some(Value::Null) => Vec::new(),
-                Some(accounts) => serde_json::from_value(accounts.clone())
-                    .map_err(|_| "Invalid cached accounts")?,
-            };
+                .is_some_and(|scope| cache.role_scope.as_deref() == Some(scope));
             if !roles_current {
-                for account in &mut accounts {
+                for account in &mut cache.accounts {
                     account.roles.clear();
                     account.roles_loaded = false;
                 }
             }
-            Some(accounts)
+            Some(cache.accounts)
         } else {
             None
         };
