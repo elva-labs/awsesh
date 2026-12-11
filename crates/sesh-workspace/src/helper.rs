@@ -149,7 +149,8 @@ async fn supervise(
         Ok(Ok(detail)) => detail,
         _ => {
             diagnostics.abort();
-            let _ = child.kill().await;
+            let _ = child.start_kill();
+            let _ = timeout(SHUTDOWN_GRACE, child.wait()).await;
             Vec::new()
         }
     };

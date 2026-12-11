@@ -320,6 +320,7 @@ jobs:
     needs: desktop-windows
     if: ${{ !cancelled() && needs.desktop-windows.result == 'success' }}
     runs-on: windows-2025
+    timeout-minutes: 15
     steps:
       - uses: actions/checkout@v6
         with:
@@ -346,6 +347,7 @@ jobs:
         run: Expand-Archive -Path packages/desktop/dist/awsesh-desktop-win32-x64.zip -DestinationPath packages/desktop/dist
 
       - uses: ./.github/actions/verify-wsl
+        timeout-minutes: 12
 
   # Branch rules require the "ci" check. Report success only after every
   # platform gate passes, or after verifying a version-only change above.
