@@ -14,6 +14,7 @@
     "build:rust": "bun run packages/awsesh/script/build-rust.ts",
     "dev:desktop": "bun run --cwd packages/desktop dev",
     "build:desktop": "bun run --cwd packages/desktop build",
+    "bench:desktop": "bun run --cwd packages/desktop bench",
     "typecheck": "bun run --filter '*' typecheck",
     "test": "bun test ./packages/core ./packages/desktop/script",
     "test:cli": "bun test ./packages/awsesh/test/cli-integration.test.ts",
