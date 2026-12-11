@@ -1,7 +1,7 @@
 use crate::{
     AccountDrag, Command, ContextMenu, Entry, Screen, Sesh, platform, select, shared_group, update,
 };
-use rune::{Color, Cx, El, Icon, Key, Phase, ScrollSpec, TextStyle, col, el, icon, row, text};
+use rune::{Color, Cx, El, Icon, Key, Phase, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{
     Button, ButtonVariant, Combobox, ComboboxEffect, ComboboxEvent, ComboboxOption, ControlSize,
     Kit, Menu, MenuItem, ShortcutRecorder, TextInput,
@@ -165,7 +165,9 @@ fn copy_value(key: &str, value: &str, style: TextStyle, c: &crate::theme::Colors
         .focusable(true)
         .focus_ring(2., 1., c.accent)
         .child(text(value).font(style).color(c.text).truncate())
-        .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(Command::CopyText(copied.clone()), tx))
+        .on_press(move |s: &mut Sesh, tx: &mut Tx| {
+            s.dispatch(Command::CopyText(copied.clone()), tx)
+        })
 }
 
 fn detail_row(key: &str, title: &str, value: &str, c: &crate::theme::Colors) -> El {
@@ -224,7 +226,7 @@ fn switch(key: &str, title: &str, checked: bool, command: Command, c: &crate::th
         .checked(checked)
         .focusable(true)
         .focus_ring(2., 2., c.accent)
-        .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(command.clone(), tx))
+        .on_press(move |s: &mut Sesh, tx: &mut Tx| s.dispatch(command.clone(), tx))
         .child(
             el().size(34., 20.)
                 .radius(10.)
@@ -258,14 +260,14 @@ fn external_link(key: &str, title: &str, url: &str, c: &crate::theme::Colors) ->
         .px(6.)
         .child(label(title, c.info))
         .child(icon(&EXTERNAL, 13.).color(c.info))
-        .on_press_tx(move |s: &mut Sesh, tx| s.open_url(&url, tx))
+        .on_press(move |s: &mut Sesh, tx: &mut Tx| s.open_url(&url, tx))
 }
 
 fn label(value: impl Into<String>, color: Color) -> El {
-    text(value).font(BODY).color(color).truncate()
+    text(value.into()).font(BODY).color(color).truncate()
 }
 fn small(value: impl Into<String>, color: Color) -> El {
-    text(value).font(SMALL).color(color).truncate()
+    text(value.into()).font(SMALL).color(color).truncate()
 }
 fn divider(color: Color) -> El {
     el().w_full().h(1.).fill(color)
@@ -289,7 +291,7 @@ fn button_with_icon(
 ) -> El {
     let title = title.into();
     row()
-        .key(key)
+        .key(key.into())
         .h(CONTROL_HEIGHT)
         .px(12.)
         .gap(8.)
@@ -304,7 +306,7 @@ fn button_with_icon(
         .focus_ring(2., 1., c.accent)
         .children(leading.map(|glyph| icon(glyph, 16.).color(c.muted)))
         .child(label(title, c.text))
-        .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(command.clone(), tx))
+        .on_press(move |s: &mut Sesh, tx: &mut Tx| s.dispatch(command.clone(), tx))
 }
 
 fn icon_button(
@@ -338,7 +340,7 @@ fn colored_icon_button(
         .help(title)
         .focus_ring(2., 1., c.accent)
         .child(icon(glyph, 16.).color(color))
-        .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(command.clone(), tx))
+        .on_press(move |s: &mut Sesh, tx: &mut Tx| s.dispatch(command.clone(), tx))
 }
 
 fn dropdown_trigger(
@@ -747,7 +749,7 @@ fn sidebar_item(
     c: &crate::theme::Colors,
 ) -> El {
     list_row()
-        .key(key)
+        .key(key.into())
         .fill(if selected {
             c.element
         } else {
@@ -819,7 +821,9 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
                     .grow(1.)
                     .min_w(0.),
                 )
-                .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(Command::Session(name.clone()), tx))
+                .on_press(move |s: &mut Sesh, tx: &mut Tx| {
+                    s.dispatch(Command::Session(name.clone()), tx)
+                })
                 .on_secondary_press(move |s: &mut Sesh, point, _| {
                     s.context_menu = Some(ContextMenu {
                         point,
@@ -833,7 +837,7 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
         sidebar_item("new-session", "Add SSO session", false, c)
             .child(icon(&PLUS, 17.).color(c.muted))
             .child(label("Add SSO session", c.text))
-            .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::NewSession, tx)),
+            .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::NewSession, tx)),
     );
     let update = s.updates.available.as_ref().map(|release| {
         let installing = s.updates.installing();
@@ -853,7 +857,7 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
             .focus_ring(2., 1., c.accent)
             .child(icon(&DOWNLOAD, 17.).color(c.accent))
             .child(label(title, c.accent).grow(1.).min_w(0.))
-            .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::InstallUpdate, tx))
+            .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::InstallUpdate, tx))
     });
     let credentials = sidebar_item(
         "credentials-navigation",
@@ -867,7 +871,7 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
         s.initialized
             .then(|| small(s.data.credentials.len().to_string(), c.muted)),
     )
-    .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::Credentials, tx));
+    .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::Credentials, tx));
     let access_sets = sidebar_item(
         "access-sets-navigation",
         "Access sets",
@@ -883,7 +887,7 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
             .as_ref()
             .map(|sets| small(sets.len().to_string(), c.muted)),
     )
-    .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::AccessSets, tx));
+    .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::AccessSets, tx));
     let settings = sidebar_item(
         "settings-navigation",
         "Settings",
@@ -892,7 +896,7 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
     )
     .child(icon(&SETTINGS, 17.).color(c.muted))
     .child(label("Settings", c.text))
-    .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::Settings, tx));
+    .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::Settings, tx));
     let organization_height = TOP_PADDING
         + HEADING_HEIGHT
         + (s.data.sessions.len() + 1) as f32 * (LIST_ROW_HEIGHT + SIDEBAR_ROW_GAP);
@@ -1015,12 +1019,12 @@ fn account_row(
         .focusable(true)
         .focus_ring(2., -2., c.accent)
         .opacity(if dragging { 0.3 } else { 1. })
-        .on_press_tx(move |s: &mut Sesh, tx| {
+        .on_press(move |s: &mut Sesh, tx: &mut Tx| {
             if let Some(position) = s.account_position(&selection_id) {
                 s.select_account(position, tx);
             }
         })
-        .on_double_press_tx(move |s: &mut Sesh, tx| {
+        .on_double_press(move |s: &mut Sesh, tx: &mut Tx| {
             s.dispatch(
                 Command::AccountAction(action_id.clone(), Box::new(Command::SetCredentials)),
                 tx,
@@ -1256,7 +1260,7 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
                     .label(title)
                     .expanded(!collapsed)
                     .focusable(true)
-                    .on_press_tx(move |s: &mut Sesh, tx| {
+                    .on_press(move |s: &mut Sesh, tx: &mut Tx| {
                         s.dispatch(Command::ToggleGroup(toggle.clone()), tx)
                     });
                 if !group.is_empty() {
@@ -1405,7 +1409,7 @@ fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
                     .grow(1.),
             )
             .child(credential_expiry(&credential.expiration, c))
-            .on_press_tx(move |s: &mut Sesh, tx| s.select_account(position, tx))
+            .on_press(move |s: &mut Sesh, tx: &mut Tx| s.select_account(position, tx))
             .on_secondary_press(move |s: &mut Sesh, point, _| {
                 s.context_menu = Some(ContextMenu {
                     point,
@@ -1592,10 +1596,10 @@ fn access_set_workspace(
                 &name,
                 c,
             ))
-            .on_press_tx(move |s: &mut Sesh, tx| {
+            .on_press(move |s: &mut Sesh, tx: &mut Tx| {
                 s.dispatch(Command::SelectAccessSet(name.clone()), tx)
             })
-            .on_double_press_tx(move |s: &mut Sesh, tx| s.dispatch(assume.clone(), tx))
+            .on_double_press(move |s: &mut Sesh, tx: &mut Tx| s.dispatch(assume.clone(), tx))
             .on_secondary_press(move |s: &mut Sesh, point, _| {
                 if s.access_sets.get(&menu_name).is_some() {
                     let mut items = vec![(
@@ -2208,7 +2212,7 @@ fn inspector(
                 .focusable(true)
                 .focus_ring(2., 1., c.accent)
                 .hover(c.control_hover)
-                .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(command.clone(), tx));
+                .on_press(move |s: &mut Sesh, tx: &mut Tx| s.dispatch(command.clone(), tx));
         }
         let roles = select::options(&account.roles);
         let role = Combobox::new("role", &s.roles, &roles, |s: &mut Sesh| &mut s.roles)
@@ -2597,7 +2601,7 @@ fn update_row(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
                 })
                 .variant(ButtonVariant::Contrast)
                 .disabled(!ready)
-                .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::InstallUpdate, tx))
+                .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::InstallUpdate, tx))
                 .build(k)
                 .key("install-update"),
             );
@@ -2606,7 +2610,7 @@ fn update_row(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
             Button::new("Check for updates")
                 .variant(ButtonVariant::Outline)
                 .disabled(!updates.can_check())
-                .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::CheckForUpdates, tx))
+                .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::CheckForUpdates, tx))
                 .build(k)
                 .key("check-updates"),
         );
@@ -3136,7 +3140,7 @@ fn login(s: &Sesh, k: &Kit, c: &crate::theme::Colors, dark: bool) -> Option<El> 
                                     .control_size(ControlSize::ExtraLarge)
                                     .variant(ButtonVariant::Outline)
                                     .disabled(login.url.is_empty())
-                                    .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::CopyLoginLink, tx))
+                                    .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::CopyLoginLink, tx))
                                     .build(k)
                                     .key("copy-login-link"),
                             )
@@ -3146,7 +3150,7 @@ fn login(s: &Sesh, k: &Kit, c: &crate::theme::Colors, dark: bool) -> Option<El> 
                                     .help("Open in the system default browser")
                                     .variant(ButtonVariant::Contrast)
                                     .disabled(login.url.is_empty())
-                                    .on_press_tx(|s: &mut Sesh, tx| s.dispatch(Command::OpenLogin, tx))
+                                    .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::OpenLogin, tx))
                                     .build(k)
                                     .key("open-login"),
                             ),
@@ -3185,7 +3189,7 @@ fn palette(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
                         .color(c.text)
                         .truncate(),
                 )
-                .on_press_tx(move |s: &mut Sesh, tx| s.dispatch(command.clone(), tx)),
+                .on_press(move |s: &mut Sesh, tx: &mut Tx| s.dispatch(command.clone(), tx)),
         );
     }
     let search = TextInput::new(&s.command_search)

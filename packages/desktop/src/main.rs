@@ -2831,10 +2831,7 @@ fn main() {
         drag_regions: true,
     })
     .titlebar(rune::Titlebar::new(40.))
-    .window_options(rune::WindowOptions {
-        transparent: true,
-        ..Default::default()
-    })
+    .transparent(true)
     .maximized(saved.is_some_and(|state| state.maximized))
     .standard_menus()
     .on_close(|state, _| {
