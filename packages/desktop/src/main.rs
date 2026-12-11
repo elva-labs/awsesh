@@ -1,6 +1,7 @@
 #![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
 
 mod access_sets;
+mod launch_trace;
 mod platform;
 mod sdk;
 mod select;
@@ -229,9 +230,18 @@ struct PendingPreference {
     due: f64,
 }
 
+enum StartupSessionSync {
+    Refresh {
+        name: String,
+        persist_last_session: bool,
+    },
+    Uncached(String),
+}
+
 #[derive(Clone)]
 struct ContextMenu {
     point: rune::PointerPress,
+    anchor: Option<&'static str>,
     items: Vec<(String, Command)>,
 }
 
@@ -313,8 +323,11 @@ struct Sesh {
     error: bool,
     active: Option<Request>,
     requests: VecDeque<Request>,
+    waker: Option<Waker>,
     sender: Option<Sender<Request>>,
     receiver: Option<Receiver<SdkMessage>>,
+    appearance_loaded: bool,
+    startup_session_sync: Option<StartupSessionSync>,
     account_refreshes: BTreeMap<u64, AccountRefresh>,
     sequence: u64,
     preferences: BTreeMap<&'static str, PendingPreference>,
@@ -329,6 +342,7 @@ struct Sesh {
     window: Option<rune::WindowHandle>,
     application: Option<rune::AppHandle<Sesh>>,
     geometry_due: f64,
+    initial_width: f32,
     preview: bool,
 }
 
@@ -373,8 +387,11 @@ impl Default for Sesh {
             error: false,
             active: None,
             requests: VecDeque::new(),
+            waker: None,
             sender: None,
             receiver: None,
+            appearance_loaded: false,
+            startup_session_sync: None,
             account_refreshes: BTreeMap::new(),
             sequence: 0,
             preferences: BTreeMap::new(),
@@ -398,6 +415,7 @@ impl Default for Sesh {
             window: None,
             application: None,
             geometry_due: 0.,
+            initial_width: 1200.,
             preview: false,
         }
     }
@@ -554,9 +572,176 @@ impl Sesh {
         id
     }
 
+    fn ensure_workers(&mut self) {
+        if self.preview || self.sender.is_some() {
+            return;
+        }
+        let Some(waker) = self.waker.clone() else {
+            return;
+        };
+        let (sender, requests) = mpsc::channel::<Request>();
+        let (responses, receiver) = mpsc::channel();
+        self.sender = Some(sender);
+        self.receiver = Some(receiver);
+        let reply = move |message| {
+            let sent = responses.send(message).is_ok();
+            if sent {
+                waker();
+            }
+            sent
+        };
+        let update_reply = reply.clone();
+        self.updates.sender = Some(update::start_worker(move |event| {
+            update_reply(SdkMessage::Update(event))
+        }));
+        std::thread::Builder::new()
+            .name("sesh-sdk-worker".into())
+            .spawn(move || {
+                let worker = sdk::DesktopService::new().and_then(|service| {
+                    let runtime = tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(1)
+                        .enable_all()
+                        .build()?;
+                    Ok((service, runtime))
+                });
+                while let Ok(request) = requests.recv() {
+                    let refreshing = request.operation == "revalidateAccounts";
+                    let result = match &worker {
+                        Ok((service, runtime)) if refreshing => {
+                            let workspace = runtime.block_on(service.uses_wsl_workspace());
+                            let service = service.clone();
+                            let reply = reply.clone();
+                            runtime.spawn(async move {
+                                let result = match workspace {
+                                    Ok(use_wsl) => {
+                                        service
+                                            .revalidate_accounts(request.id, request.args, use_wsl)
+                                            .await
+                                    }
+                                    Err(error) => Err(error),
+                                };
+                                reply(SdkMessage::AccountRefresh(sdk::RefreshEvent(
+                                    request.id, result,
+                                )));
+                            });
+                            continue;
+                        }
+                        Ok((service, runtime)) => runtime
+                            .block_on(service.request(request.operation, request.args.clone())),
+                        Err(error) => Err(anyhow::anyhow!("{error}")),
+                    };
+                    let message = if refreshing {
+                        SdkMessage::AccountRefresh(sdk::RefreshEvent(request.id, result))
+                    } else {
+                        SdkMessage::Response(Response {
+                            request,
+                            result: result.map_err(|error| error.to_string()),
+                        })
+                    };
+                    if !reply(message) {
+                        break;
+                    }
+                }
+                if let Ok((service, runtime)) = worker {
+                    runtime.block_on(service.close());
+                }
+            })
+            .ok();
+    }
+
+    fn apply_preloaded(&mut self, preloaded: sdk::PreloadedStartup) {
+        if let Some(Ok(mut appearance)) = preloaded.appearance {
+            match platform::validate_shortcuts(&appearance.shortcuts) {
+                Ok(shortcuts) => appearance.shortcuts = shortcuts,
+                Err(error) => {
+                    self.error = true;
+                    self.message = format!("Cannot apply shortcuts: {error}");
+                    appearance.shortcuts.clear();
+                }
+            }
+            if !appearance.warnings.is_empty() {
+                self.error = true;
+                self.message = appearance.warnings.join(" · ");
+            }
+            let shortcuts_changed = appearance.shortcuts != self.appearance.shortcuts;
+            self.appearance = appearance;
+            if shortcuts_changed {
+                self.sync_recorders();
+            }
+            self.appearance_loaded = true;
+            launch_trace::mark("sesh.appearance.ready");
+        }
+        if let Some(Ok(mut data)) = preloaded.snapshot {
+            self.account_views = std::mem::take(&mut data.account_views);
+            self.access_sets.sets = data.access_sets.take();
+            self.access_sets.load_error = data.access_sets_error.take();
+            self.data = data;
+            self.initialized = true;
+            if self.screen == Screen::Accounts
+                && let Some(name) = self.default_session()
+            {
+                let persist_last_session = self.data.last_session.as_deref() != Some(name.as_str());
+                if let Some(view) = self.account_views.remove(&name) {
+                    self.data.session = Some(name.clone());
+                    self.data.accounts = view.accounts;
+                    self.data.accounts_cached = view.cached;
+                    self.data.collapsed_groups = view.collapsed_groups;
+                    self.data.last_account = view.last_account;
+                    self.rebuild_index();
+                    self.inspect_initial_account();
+                    self.startup_session_sync = Some(StartupSessionSync::Refresh {
+                        name,
+                        persist_last_session,
+                    });
+                } else {
+                    self.rebuild_index();
+                    self.startup_session_sync = Some(StartupSessionSync::Uncached(name));
+                }
+            } else {
+                self.rebuild_index();
+            }
+            launch_trace::mark("sesh.startup.ready");
+        }
+    }
+
+    fn start_deferred_background_work(&mut self, tx: &mut Tx) -> bool {
+        if self.preview {
+            return false;
+        }
+        self.ensure_workers();
+        let Some(sync) = self.startup_session_sync.take() else {
+            return false;
+        };
+        match sync {
+            StartupSessionSync::Refresh {
+                name,
+                persist_last_session,
+            } => {
+                if self.data.session.as_deref() == Some(name.as_str()) {
+                    if persist_last_session {
+                        self.request("selectSession", json!({"name": name, "cachedOnly": true}));
+                    } else if self.authenticated() {
+                        self.refresh_accounts(name, false);
+                    }
+                }
+                false
+            }
+            StartupSessionSync::Uncached(name) => {
+                if self.screen == Screen::Accounts && self.data.session.is_none() {
+                    self.open_session(name, tx);
+                    return true;
+                }
+                false
+            }
+        }
+    }
+
     fn start_request(&mut self) {
         if self.active.is_some() {
             return;
+        }
+        if self.sender.is_none() {
+            self.ensure_workers();
         }
         let Some(sender) = &self.sender else { return };
         let request = loop {
@@ -792,6 +977,7 @@ impl Sesh {
                         if shortcuts_changed {
                             self.sync_recorders();
                         }
+                        launch_trace::mark("sesh.appearance.ready");
                     }
                     Err(error) => {
                         self.error = true;
@@ -1027,6 +1213,7 @@ impl Sesh {
         }
         if !self.initialized {
             self.initialized = true;
+            launch_trace::mark("sesh.startup.ready");
             if self.screen == Screen::Accounts
                 && let Some(name) = self.default_session()
             {
@@ -2344,74 +2531,16 @@ fn setup(state: &mut Sesh, waker: Waker) {
     if state.preview {
         return;
     }
-    let (sender, requests) = mpsc::channel::<Request>();
-    let (responses, receiver) = mpsc::channel();
-    state.sender = Some(sender);
-    state.receiver = Some(receiver);
-    let reply = move |message| {
-        let sent = responses.send(message).is_ok();
-        if sent {
-            waker();
+    state.waker = Some(waker);
+    if !state.appearance_loaded || !state.initialized {
+        state.ensure_workers();
+        if !state.appearance_loaded {
+            state.request("getAppearance", json!({}));
         }
-        sent
-    };
-    let update_reply = reply.clone();
-    state.updates.sender = Some(update::start_worker(move |event| {
-        update_reply(SdkMessage::Update(event))
-    }));
-    std::thread::spawn(move || {
-        let worker = sdk::DesktopService::new().and_then(|service| {
-            let runtime = tokio::runtime::Builder::new_multi_thread()
-                .worker_threads(1)
-                .enable_all()
-                .build()?;
-            Ok((service, runtime))
-        });
-        while let Ok(request) = requests.recv() {
-            let refreshing = request.operation == "revalidateAccounts";
-            let result = match &worker {
-                Ok((service, runtime)) if refreshing => {
-                    let workspace = runtime.block_on(service.uses_wsl_workspace());
-                    let service = service.clone();
-                    let reply = reply.clone();
-                    runtime.spawn(async move {
-                        let result = match workspace {
-                            Ok(use_wsl) => {
-                                service
-                                    .revalidate_accounts(request.id, request.args, use_wsl)
-                                    .await
-                            }
-                            Err(error) => Err(error),
-                        };
-                        reply(SdkMessage::AccountRefresh(sdk::RefreshEvent(
-                            request.id, result,
-                        )));
-                    });
-                    continue;
-                }
-                Ok((service, runtime)) => {
-                    runtime.block_on(service.request(request.operation, request.args.clone()))
-                }
-                Err(error) => Err(anyhow::anyhow!("{error}")),
-            };
-            let message = if refreshing {
-                SdkMessage::AccountRefresh(sdk::RefreshEvent(request.id, result))
-            } else {
-                SdkMessage::Response(Response {
-                    request,
-                    result: result.map_err(|error| error.to_string()),
-                })
-            };
-            if !reply(message) {
-                break;
-            }
+        if !state.initialized {
+            state.request("desktopStartup", json!({}));
         }
-        if let Ok((service, runtime)) = worker {
-            runtime.block_on(service.close());
-        }
-    });
-    state.request("getAppearance", json!({}));
-    state.request("desktopStartup", json!({}));
+    }
 }
 
 fn poll(state: &mut Sesh, clock: f64, tx: &mut Tx) -> bool {
@@ -2431,14 +2560,22 @@ fn poll(state: &mut Sesh, clock: f64, tx: &mut Tx) -> bool {
         .and_then(|receiver| receiver.try_recv().ok())
     {
         match message {
-            SdkMessage::Response(response) => state.receive(response, tx),
-            SdkMessage::AccountRefresh(event) => state.account_refresh_event(event),
-            SdkMessage::Update(update::Event::Ready) => state.updates.worker_ready(),
+            SdkMessage::Response(response) => {
+                state.receive(response, tx);
+                changed = true;
+            }
+            SdkMessage::AccountRefresh(event) => {
+                state.account_refresh_event(event);
+                changed = true;
+            }
+            SdkMessage::Update(update::Event::Ready) => {
+                state.updates.worker_ready();
+            }
             SdkMessage::Update(update::Event::Complete(id, result)) => {
-                state.update_event(id, result)
+                state.update_event(id, result);
+                changed = true;
             }
         }
-        changed = true;
     }
     let due: Vec<_> = state
         .preferences
@@ -2579,12 +2716,16 @@ fn on_key(state: &mut Sesh, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    launch_trace::init();
+    rune::prewarm_gpu();
     rune::fast_exit(window_state::finish);
+    let preview = std::env::args().any(|argument| argument == "--preview");
+    let preload = (!preview).then(sdk::start_preload);
     let saved = window_state::load();
+    launch_trace::mark("sesh.window_state.loaded");
     let size = saved
         .map(|state| (state.width.max(960.), state.height.max(620.)))
         .unwrap_or((1200., 780.));
-    let preview = std::env::args().any(|argument| argument == "--preview");
     let mut app = App::new(AppSpec {
         min_size: Some((960., 620.)),
         setup: Some(setup),
@@ -2671,9 +2812,16 @@ fn main() {
         ..AppSpec::new("Sesh", size, Sesh::default, ui::view)
     })
     .init(move || {
-        let mut state = Sesh::default();
+        let mut state = Sesh {
+            initial_width: size.0,
+            ..Default::default()
+        };
         if preview {
             ui::preview(&mut state);
+        } else if let Some(handle) = preload
+            && let Ok(preloaded) = handle.join()
+        {
+            state.apply_preloaded(preloaded);
         }
         state
     })
@@ -2701,18 +2849,42 @@ fn main() {
     if let Some(saved) = saved {
         handle.set_position((saved.x.round() as i32, saved.y.round() as i32));
     }
-    app.on_window(move |window| {
-        platform::configure_window(window);
-        window_state::restore_visible(window);
-        let native = window.clone();
-        let application = handle.clone();
-        handle.update(move |state, _| {
-            state.window = Some(native);
-            state.application = Some(application);
-            state.update_menus();
+    let ready_handle = handle.clone();
+    let drawn_handle = handle.clone();
+    app = app
+        .on_window(move |window| {
+            launch_trace::mark("sesh.on_window");
+            platform::configure_window(window);
+            window_state::restore_visible(window);
+            let native = window.clone();
+            let application = handle.clone();
+            handle.update_if(move |state, _| {
+                state.window = Some(native);
+                state.application = Some(application);
+                if !state.appearance.shortcuts.is_empty() {
+                    state.update_menus();
+                }
+                false
+            });
+        })
+        .on_ready(move |_| {
+            if launch_trace::on_ready() {
+                ready_handle.quit();
+                return;
+            }
+            ready_handle.update_if(move |state, tx| state.start_deferred_background_work(tx));
         });
-    })
-    .run();
+    if launch_trace::enabled() {
+        app = app
+            .on_frame_encoded(launch_trace::on_frame_encoded)
+            .on_frame_drawn(move |runtime| {
+                if launch_trace::on_frame_drawn(runtime) {
+                    drawn_handle.quit();
+                }
+            });
+    }
+    launch_trace::mark("sesh.app.configured");
+    app.run();
 }
 
 #[cfg(test)]

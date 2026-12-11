@@ -103,6 +103,12 @@ impl ThemeCatalog {
 
     /// List available themes, with `system` first.
     pub fn names(&self) -> Result<Vec<&str>> {
+        if self.custom.is_empty() {
+            let mut names = Vec::with_capacity(BUNDLED.len() + 1);
+            names.push("system");
+            names.extend(BUNDLED.iter().map(|(name, _)| *name));
+            return Ok(names);
+        }
         let mut names: Vec<_> = BUNDLED.iter().map(|(name, _)| *name).collect();
         names.extend(
             self.custom
