@@ -126,6 +126,7 @@ jobs:
     needs: [release-source, wsl-helper]
     if: needs.release-source.outputs.build == 'true'
     runs-on: windows-2025
+    timeout-minutes: 30
     steps:
       - uses: actions/checkout@v6
         with:
@@ -156,6 +157,7 @@ jobs:
           AWSESH_WSL_HELPER: ${{ github.workspace }}/dist/wsl-helper/awsesh-sdk
 
       - uses: ./.github/actions/verify-wsl
+        timeout-minutes: 12
 
       - name: Upload Windows package
         uses: actions/upload-artifact@v4

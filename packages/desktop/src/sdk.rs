@@ -468,6 +468,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the packaged Linux helper and an Ubuntu WSL distribution"]
     async fn packaged_wsl_workspace_switches_without_mutating_windows_state() -> Result<()> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            verify_packaged_wsl_workspace_switching(),
+        )
+        .await
+        .context("WSL workspace switching verification timed out")?
+    }
+
+    #[cfg(windows)]
+    async fn verify_packaged_wsl_workspace_switching() -> Result<()> {
         let packaged = Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/Sesh/awsesh-sdk-linux-x64");
         let directory = tempfile::Builder::new()
             .prefix("Sesh's 日本語 workspace-")
@@ -595,6 +605,16 @@ exec "$(dirname "$0")/real-sdk"
     #[tokio::test]
     #[ignore = "requires an Ubuntu WSL distribution"]
     async fn packaged_wsl_workspace_recovers_without_replaying_mutations() -> Result<()> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            verify_packaged_wsl_workspace_recovery(),
+        )
+        .await
+        .context("WSL workspace recovery verification timed out")?
+    }
+
+    #[cfg(windows)]
+    async fn verify_packaged_wsl_workspace_recovery() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let wrapper = root.join("isolated-sdk");

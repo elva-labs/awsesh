@@ -9,6 +9,7 @@ use serde_json::{Value, json};
 use std::{path::PathBuf, process::Stdio, sync::Arc, time::Duration};
 use tokio::{process::Command, sync::Mutex, time::timeout};
 
+const AVAILABILITY_TIMEOUT: Duration = Duration::from_secs(10);
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
 
 /// Desktop workspace settings and a lazily opened WSL helper. Clones share both.
@@ -53,19 +54,24 @@ impl Workspace {
         if !cfg!(windows) {
             return false;
         }
-        let result = wsl_command()
-            .args(["--list", "--quiet"])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-            .await;
-        result.is_ok_and(|output| {
-            output.status.success()
-                && !String::from_utf8_lossy(&output.stdout)
-                    .replace('\0', "")
-                    .trim()
-                    .is_empty()
-        })
+        let result = timeout(
+            AVAILABILITY_TIMEOUT,
+            wsl_command()
+                .args(["--list", "--quiet"])
+                .stdin(Stdio::null())
+                .stderr(Stdio::null())
+                .output(),
+        )
+        .await;
+        matches!(
+            result,
+            Ok(Ok(output))
+                if output.status.success()
+                    && !String::from_utf8_lossy(&output.stdout)
+                        .replace('\0', "")
+                        .trim()
+                        .is_empty()
+        )
     }
 
     /// Select WSL after validating a startup snapshot, which is returned to the caller.
