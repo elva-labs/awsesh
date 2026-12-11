@@ -11,76 +11,58 @@ on:
         description: Upload the verified terminal archives for release packaging
         type: boolean
         default: false
+      targets:
+        description: Target set to build (full, core, or linux)
+        type: string
+        default: full
 
 permissions:
   contents: read
 
 jobs:
+  select:
+    runs-on: ubuntu-latest
+    outputs:
+      matrix: ${{ steps.targets.outputs.matrix }}
+    steps:
+      - name: Select terminal targets
+        id: targets
+        env:
+          TARGETS: ${{ inputs.targets }}
+        run: |
+          matrix=$(jq -cn --arg mode "$TARGETS" '
+            [
+              {package: "awsesh-linux-arm64", runner: "ubuntu-24.04-arm", target: "aarch64-unknown-linux-gnu", archive: "tar.gz", architecture: "arm64", emulator: "qemu-aarch64", cpu: "cortex-a53"},
+              {package: "awsesh-linux-x64", runner: "ubuntu-24.04", target: "x86_64-unknown-linux-gnu", archive: "tar.gz", architecture: "x64", emulator: "", cpu: ""},
+              {package: "awsesh-linux-x64-baseline", runner: "ubuntu-24.04", target: "x86_64-unknown-linux-gnu", archive: "tar.gz", architecture: "x64", emulator: "qemu-x86_64", cpu: "Nehalem"},
+              {package: "awsesh-linux-arm64-musl", runner: "ubuntu-24.04-arm", target: "aarch64-unknown-linux-musl", archive: "tar.gz", architecture: "arm64", emulator: "qemu-aarch64", cpu: "cortex-a53"},
+              {package: "awsesh-linux-x64-musl", runner: "ubuntu-24.04", target: "x86_64-unknown-linux-musl", archive: "tar.gz", architecture: "x64", emulator: "", cpu: ""},
+              {package: "awsesh-linux-x64-baseline-musl", runner: "ubuntu-24.04", target: "x86_64-unknown-linux-musl", archive: "tar.gz", architecture: "x64", emulator: "qemu-x86_64", cpu: "Nehalem"},
+              {package: "awsesh-darwin-arm64", runner: "macos-15", target: "aarch64-apple-darwin", archive: "zip", architecture: "", emulator: "", cpu: ""},
+              {package: "awsesh-darwin-x64", runner: "macos-15-intel", target: "x86_64-apple-darwin", archive: "zip", architecture: "", emulator: "", cpu: ""},
+              {package: "awsesh-darwin-x64-baseline", runner: "macos-15-intel", target: "x86_64-apple-darwin", archive: "zip", architecture: "", emulator: "", cpu: ""},
+              {package: "awsesh-windows-x64", runner: "windows-2025", target: "x86_64-pc-windows-msvc", archive: "zip", architecture: "", emulator: "", cpu: ""},
+              {package: "awsesh-windows-x64-baseline", runner: "windows-2025", target: "x86_64-pc-windows-msvc", archive: "zip", architecture: "", emulator: "", cpu: ""}
+            ] as $all |
+            if $mode == "full" then
+              {include: $all}
+            elif $mode == "core" then
+              {include: ($all | map(select(.package == "awsesh-linux-x64" or .package == "awsesh-darwin-arm64" or .package == "awsesh-windows-x64")))}
+            elif $mode == "linux" then
+              {include: ($all | map(select(.package == "awsesh-linux-x64")))}
+            else
+              error("Unsupported terminal target set: \($mode)")
+            end
+          ')
+          echo "matrix=$matrix" >> "$GITHUB_OUTPUT"
+
   build:
+    needs: select
     name: ${{ matrix.package }}
     runs-on: ${{ matrix.runner }}
     strategy:
       fail-fast: false
-      matrix:
-        include:
-          - package: awsesh-linux-arm64
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            archive: tar.gz
-            architecture: arm64
-            emulator: qemu-aarch64
-            cpu: cortex-a53
-          - package: awsesh-linux-x64
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-            architecture: x64
-          - package: awsesh-linux-x64-baseline
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            archive: tar.gz
-            architecture: x64
-            emulator: qemu-x86_64
-            cpu: Nehalem
-          - package: awsesh-linux-arm64-musl
-            runner: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-musl
-            archive: tar.gz
-            architecture: arm64
-            emulator: qemu-aarch64
-            cpu: cortex-a53
-          - package: awsesh-linux-x64-musl
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            archive: tar.gz
-            architecture: x64
-          - package: awsesh-linux-x64-baseline-musl
-            runner: ubuntu-24.04
-            target: x86_64-unknown-linux-musl
-            archive: tar.gz
-            architecture: x64
-            emulator: qemu-x86_64
-            cpu: Nehalem
-          - package: awsesh-darwin-arm64
-            runner: macos-15
-            target: aarch64-apple-darwin
-            archive: zip
-          - package: awsesh-darwin-x64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-            archive: zip
-          - package: awsesh-darwin-x64-baseline
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-            archive: zip
-          - package: awsesh-windows-x64
-            runner: windows-2025
-            target: x86_64-pc-windows-msvc
-            archive: zip
-          - package: awsesh-windows-x64-baseline
-            runner: windows-2025
-            target: x86_64-pc-windows-msvc
-            archive: zip
+      matrix: ${{ fromJSON(needs.select.outputs.matrix) }}
     defaults:
       run:
         shell: bash
@@ -109,6 +91,14 @@ jobs:
         run: |
           rustup toolchain install 1.99.0 --profile minimal --target "$RUST_TARGET"
           rustup default 1.99.0
+
+      - name: Cache Rust build
+        if: matrix.target != 'aarch64-unknown-linux-gnu'
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: crates/sesh-cli
+          key: ${{ matrix.package }}
+          save-if: ${{ github.event_name == 'push' && github.ref == 'refs/heads/main' }}
 
       - name: Install ARM64 musl toolchain
         if: matrix.target == 'aarch64-unknown-linux-musl'
