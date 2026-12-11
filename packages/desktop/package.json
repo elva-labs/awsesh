@@ -6,6 +6,7 @@
   "scripts": {
     "dev": "cargo run --manifest-path Cargo.toml",
     "build": "bun run script/build.ts",
+    "bench": "bun run script/benchmark-launch.ts",
     "typecheck": "bun check -p tsconfig.json"
   },
   "devDependencies": {

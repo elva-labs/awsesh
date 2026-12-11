@@ -7,6 +7,7 @@ runs:
     - name: Verify native Windows window
       shell: pwsh
       run: |
+        $ErrorActionPreference = "Stop"
         $executable = (Resolve-Path packages/desktop/dist/Sesh/sesh.exe).Path
         $application = Start-Process -FilePath $executable -ArgumentList "--preview" -PassThru
         try {
@@ -32,7 +33,7 @@ runs:
           Write-Host "Packaged Windows preview opened successfully"
         } finally {
           if (-not $application.HasExited) {
-            Stop-Process -Id $application.Id -Force
+            Stop-Process -Id $application.Id -Force -ErrorAction SilentlyContinue
           }
           $application.Dispose()
         }
@@ -43,7 +44,45 @@ runs:
         distribution: Ubuntu-24.04
         wsl-version: 2
         set-as-default: "true"
+        wsl-conf: |-
+          [boot]
+          systemd=false
 
     - name: Verify packaged WSL workspace
       shell: pwsh
-      run: cargo test --manifest-path packages/desktop/Cargo.toml --locked --target x86_64-pc-windows-msvc packaged_wsl_workspace -- --ignored
+      run: |
+        $ErrorActionPreference = "Stop"
+        cargo test --manifest-path packages/desktop/Cargo.toml --locked --target x86_64-pc-windows-msvc --no-run
+        if ($LASTEXITCODE -ne 0) {
+          exit $LASTEXITCODE
+        }
+
+        $testArguments = @(
+          "test",
+          "--manifest-path", "packages/desktop/Cargo.toml",
+          "--locked",
+          "--target", "x86_64-pc-windows-msvc",
+          "packaged_wsl_workspace",
+          "--",
+          "--ignored",
+          "--test-threads=1",
+          "--nocapture"
+        )
+        $testProcess = Start-Process -FilePath "cargo" -ArgumentList $testArguments -NoNewWindow -PassThru
+        $null = $testProcess.Handle
+        try {
+          if (-not $testProcess.WaitForExit(180000)) {
+            Write-Host "::error::Packaged WSL workspace tests did not finish within 180 seconds"
+            & taskkill /PID $testProcess.Id /T /F 2>$null | Out-Null
+            $shutdownProcess = Start-Process -FilePath "wsl.exe" -ArgumentList "--shutdown" -NoNewWindow -PassThru
+            if (-not $shutdownProcess.WaitForExit(10000)) {
+              Stop-Process -Id $shutdownProcess.Id -Force -ErrorAction SilentlyContinue
+            }
+            $shutdownProcess.Dispose()
+            exit 1
+          }
+          $testProcess.WaitForExit()
+          exit $testProcess.ExitCode
+        } finally {
+          $testProcess.Dispose()
+        }

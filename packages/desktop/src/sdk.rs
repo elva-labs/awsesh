@@ -1,10 +1,11 @@
+use crate::theme;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use sesh_core::SnapshotPaths;
 use sesh_dispatch::NativeService;
 use sesh_workspace::Workspace;
-use std::env;
+use std::{env, io, path::Path};
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -91,6 +92,164 @@ pub struct AccountView {
     pub accounts: Vec<Account>,
     pub collapsed_groups: Vec<String>,
     pub last_account: Option<String>,
+}
+
+impl From<sesh_core::snapshot::AccessProfile> for AccessProfile {
+    fn from(profile: sesh_core::snapshot::AccessProfile) -> Self {
+        Self {
+            alias: profile.alias,
+            session_name: profile.session_name,
+            account_id: profile.account_id,
+            role_name: profile.role_name,
+            account_name: profile.account_name,
+        }
+    }
+}
+
+impl From<sesh_core::snapshot::AccessSet> for AccessSet {
+    fn from(set: sesh_core::snapshot::AccessSet) -> Self {
+        Self {
+            name: set.name,
+            profiles: set.profiles.into_iter().map(AccessProfile::from).collect(),
+        }
+    }
+}
+
+impl From<sesh_core::snapshot::Session> for Session {
+    fn from(session: sesh_core::snapshot::Session) -> Self {
+        Self {
+            name: session.name,
+            start_url: session.start_url,
+            sso_region: session.sso_region,
+            default_region: session.default_region,
+            authenticated: session.authenticated,
+        }
+    }
+}
+
+impl From<sesh_core::snapshot::Account> for Account {
+    fn from(account: sesh_core::snapshot::Account) -> Self {
+        Self {
+            account_id: account.account_id,
+            name: account.name,
+            roles: account.roles,
+            roles_loaded: account.roles_loaded,
+            preferred_role: account.preferred_role,
+            region: Some(account.region),
+            profiles: account.profiles.into_iter().collect(),
+            last_profile: account.last_profile,
+            pinned: account.pinned,
+            group: account.group,
+        }
+    }
+}
+
+impl From<sesh_core::snapshot::Credential> for Credential {
+    fn from(credential: sesh_core::snapshot::Credential) -> Self {
+        Self {
+            profile_name: credential.profile_name,
+            account_id: credential.account_id,
+            account_name: credential.account_name,
+            role_name: credential.role_name,
+            session_name: credential.session_name,
+            expiration: credential.expiration,
+            is_default: credential.is_default,
+            region: credential.region,
+        }
+    }
+}
+
+impl From<sesh_core::snapshot::AccountView> for AccountView {
+    fn from(view: sesh_core::snapshot::AccountView) -> Self {
+        Self {
+            cached: Some(view.cached),
+            accounts: view.accounts.into_iter().map(Account::from).collect(),
+            collapsed_groups: view.collapsed_groups,
+            last_account: view.last_account,
+        }
+    }
+}
+
+impl From<sesh_core::Snapshot> for Snapshot {
+    fn from(snapshot: sesh_core::Snapshot) -> Self {
+        Self {
+            sessions: snapshot.sessions.into_iter().map(Session::from).collect(),
+            session: snapshot.session,
+            accounts: snapshot.accounts.into_iter().map(Account::from).collect(),
+            accounts_cached: Some(snapshot.accounts_cached),
+            collapsed_groups: snapshot.collapsed_groups,
+            credentials: snapshot
+                .credentials
+                .into_iter()
+                .map(Credential::from)
+                .collect(),
+            last_account: snapshot.last_account,
+            last_session: snapshot.last_session,
+            account_views: snapshot
+                .account_views
+                .unwrap_or_default()
+                .into_iter()
+                .map(|(name, view)| (name, AccountView::from(view)))
+                .collect(),
+            access_sets: snapshot
+                .access_sets
+                .map(|sets| sets.into_iter().map(AccessSet::from).collect()),
+            access_sets_error: snapshot.access_sets_error,
+        }
+    }
+}
+
+pub struct PreloadedStartup {
+    pub appearance: Option<Result<theme::Appearance>>,
+    pub snapshot: Option<Result<Snapshot>>,
+}
+
+pub fn start_preload() -> std::thread::JoinHandle<PreloadedStartup> {
+    std::thread::Builder::new()
+        .name("sesh-preload".into())
+        .spawn(preload_startup)
+        .unwrap_or_else(|_| std::thread::spawn(preload_startup))
+}
+
+fn preload_startup() -> PreloadedStartup {
+    let Ok(paths) = SnapshotPaths::from_environment() else {
+        return PreloadedStartup {
+            appearance: None,
+            snapshot: None,
+        };
+    };
+    let appearance = sesh_appearance::configure(&paths.config_dir, &paths.data_dir, None)
+        .and_then(|value| serde_json::from_value::<theme::Appearance>(value).map_err(Into::into));
+    let snapshot = if wsl_workspace_selected(&paths.config_dir) {
+        None
+    } else {
+        Some(
+            paths
+                .desktop_startup()
+                .map(Snapshot::from)
+                .map_err(anyhow::Error::msg),
+        )
+    };
+    crate::launch_trace::mark("sesh.preload.done");
+    PreloadedStartup {
+        appearance: Some(appearance),
+        snapshot,
+    }
+}
+
+fn wsl_workspace_selected(config_dir: &Path) -> bool {
+    if !cfg!(windows) {
+        return false;
+    }
+    let bytes = match std::fs::read(config_dir.join("workspace.json")) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return false,
+        Err(_) => return true,
+    };
+    serde_json::from_slice::<Value>(&bytes)
+        .ok()
+        .and_then(|value| value.get("useWslWorkspace").and_then(Value::as_bool))
+        .unwrap_or(true)
 }
 
 pub struct RefreshEvent(pub u64, pub Result<Value>);
@@ -468,6 +627,16 @@ mod tests {
     #[tokio::test]
     #[ignore = "requires the packaged Linux helper and an Ubuntu WSL distribution"]
     async fn packaged_wsl_workspace_switches_without_mutating_windows_state() -> Result<()> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            verify_packaged_wsl_workspace_switching(),
+        )
+        .await
+        .context("WSL workspace switching verification timed out")?
+    }
+
+    #[cfg(windows)]
+    async fn verify_packaged_wsl_workspace_switching() -> Result<()> {
         let packaged = Path::new(env!("CARGO_MANIFEST_DIR")).join("dist/Sesh/awsesh-sdk-linux-x64");
         let directory = tempfile::Builder::new()
             .prefix("Sesh's 日本語 workspace-")
@@ -595,6 +764,16 @@ exec "$(dirname "$0")/real-sdk"
     #[tokio::test]
     #[ignore = "requires an Ubuntu WSL distribution"]
     async fn packaged_wsl_workspace_recovers_without_replaying_mutations() -> Result<()> {
+        tokio::time::timeout(
+            std::time::Duration::from_secs(90),
+            verify_packaged_wsl_workspace_recovery(),
+        )
+        .await
+        .context("WSL workspace recovery verification timed out")?
+    }
+
+    #[cfg(windows)]
+    async fn verify_packaged_wsl_workspace_recovery() -> Result<()> {
         let directory = tempfile::tempdir()?;
         let root = directory.path();
         let wrapper = root.join("isolated-sdk");

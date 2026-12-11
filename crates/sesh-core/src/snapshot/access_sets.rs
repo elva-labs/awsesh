@@ -1,9 +1,10 @@
 use super::{
-    Settings,
+    AccountView, Settings,
     storage::{Storage, json_files, read_json},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use std::collections::BTreeMap;
 use std::{collections::HashSet, io, path::Path};
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -24,7 +25,10 @@ pub struct AccessProfile {
 }
 
 impl Storage<'_> {
-    pub(super) fn access_sets(&self) -> Result<Vec<AccessSet>, String> {
+    pub(super) fn access_sets(
+        &self,
+        cached_views: Option<&BTreeMap<String, AccountView>>,
+    ) -> Result<Vec<AccessSet>, String> {
         let directory = self.config.join("profile-groups");
         let mut files = match json_files(&directory, false) {
             Ok(files) => files,
@@ -42,7 +46,19 @@ impl Storage<'_> {
             for profile in &mut set.profiles {
                 let accounts = names
                     .entry(profile.session_name.clone())
-                    .or_insert_with(|| self.account_names(&profile.session_name));
+                    .or_insert_with(|| {
+                        if let Some(view) =
+                            cached_views.and_then(|views| views.get(&profile.session_name))
+                        {
+                            view.accounts
+                                .iter()
+                                .filter(|account| !account.name.is_empty())
+                                .map(|account| (account.account_id.clone(), account.name.clone()))
+                                .collect()
+                        } else {
+                            self.account_names(&profile.session_name)
+                        }
+                    });
                 profile.account_name = accounts.get(&profile.account_id).cloned();
             }
             sets.push(set);

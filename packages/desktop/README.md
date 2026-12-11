@@ -112,6 +112,19 @@ interaction and motion inspection. With `rune/tooling` enabled, use
 `--window-script FILE.json` instead of `--script` to replay input in a real
 window.
 
+### Launch performance benchmarking
+
+```sh
+bun run bench:desktop
+bun run bench:desktop -- --baseline /Applications/Sesh.app/Contents/MacOS/sesh --scenarios all --rounds 7
+```
+
+`script/benchmark-launch.ts` measures real release launches across isolated
+fixtures (`empty`, `populated`, `large`, and `cold-metal`), interleaving rounds
+when `--baseline` is supplied. Pass `AWSESH_LAUNCH_TRACE=<file>` (and
+optionally `AWSESH_LAUNCH_TRACE_EXIT=1`) to record Rune and Sesh launch marks,
+frame timings, and first-frame text metrics without changing normal runs.
+
 ## Build
 
 ```sh
