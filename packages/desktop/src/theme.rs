@@ -214,8 +214,7 @@ impl Appearance {
         }
     }
 
-    pub fn kit(&self, system_dark: bool) -> Kit {
-        let c = self.colors(system_dark);
+    pub fn kit_with_colors(&self, system_dark: bool, c: Colors) -> Kit {
         let mut kit = Kit::from_palette(PaletteSeed {
             bg: c.element,
             fg: c.text,

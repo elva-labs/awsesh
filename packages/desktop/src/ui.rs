@@ -562,19 +562,11 @@ fn account_actions(s: &Sesh, id: &str) -> Vec<(String, Command)> {
 }
 
 fn toolbar_menu(
-    key: &str,
+    key: &'static str,
     title: &str,
     items: Vec<(String, Command)>,
-    cx: &Cx<Sesh>,
     c: &crate::theme::Colors,
 ) -> El {
-    let point = cx
-        .window_layout(key)
-        .map(|rect| rune::PointerPress {
-            x: rect[0],
-            y: rect[1] + rect[3] + 4.,
-        })
-        .unwrap_or(rune::PointerPress { x: 400., y: HEADER });
     row()
         .key(key)
         .size(24., 26.)
@@ -589,7 +581,8 @@ fn toolbar_menu(
         .child(icon(&MORE, 16.).color(c.muted))
         .on_press(move |s: &mut Sesh| {
             s.context_menu = Some(ContextMenu {
-                point,
+                point: rune::PointerPress { x: 400., y: HEADER },
+                anchor: Some(key),
                 items: items.clone(),
             });
         })
@@ -660,7 +653,6 @@ fn toolbar(s: &Sesh, cx: &Cx<Sesh>, pane_width: f32, c: &crate::theme::Colors) -
                 "session-menu",
                 "Organization actions",
                 session_actions(session, s.authenticated()),
-                cx,
                 c,
             ));
         }
@@ -831,6 +823,7 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
                 .on_secondary_press(move |s: &mut Sesh, point, _| {
                     s.context_menu = Some(ContextMenu {
                         point,
+                        anchor: None,
                         items: items.clone(),
                     })
                 }),
@@ -908,7 +901,7 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
         .layout_with("organizations-scroll", move |rect| {
             organization_height > rect[3]
         })
-        .unwrap_or(true)
+        .unwrap_or(false)
     {
         organization_viewport = organization_viewport.scroll(ScrollSpec {
             stick_bottom: false,
@@ -1037,6 +1030,7 @@ fn account_row(
             if s.account_position(&menu_id).is_some() {
                 s.context_menu = Some(ContextMenu {
                     point,
+                    anchor: None,
                     items: account_actions(s, &menu_id),
                 });
             }
@@ -1270,6 +1264,7 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
                     header = header.on_secondary_press(move |s: &mut Sesh, point, _| {
                         s.context_menu = Some(ContextMenu {
                             point,
+                            anchor: None,
                             items: vec![
                                 ("Rename group…".into(), Command::RenameGroup(group.clone())),
                                 ("Remove group…".into(), Command::RemoveGroup(group.clone())),
@@ -1414,6 +1409,7 @@ fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
             .on_secondary_press(move |s: &mut Sesh, point, _| {
                 s.context_menu = Some(ContextMenu {
                     point,
+                    anchor: None,
                     items: items.clone(),
                 })
             }),
@@ -1607,7 +1603,11 @@ fn access_set_workspace(
                         Command::AssumeAccessSet(menu_name.clone()),
                     )];
                     items.extend(access_set_actions(&menu_name));
-                    s.context_menu = Some(ContextMenu { point, items });
+                    s.context_menu = Some(ContextMenu {
+                        point,
+                        anchor: None,
+                        items,
+                    });
                 }
             }),
         );
@@ -1709,7 +1709,6 @@ fn access_set_details(s: &Sesh, cx: &Cx<Sesh>, k: &Kit, c: &crate::theme::Colors
                             "access-set-menu",
                             "Access set actions",
                             access_set_actions(&set.name),
-                            cx,
                             c,
                         ))
                 })),
@@ -1790,6 +1789,7 @@ fn access_set_details(s: &Sesh, cx: &Cx<Sesh>, k: &Kit, c: &crate::theme::Colors
             .on_secondary_press(move |s: &mut Sesh, point, _| {
                 s.context_menu = Some(ContextMenu {
                     point,
+                    anchor: None,
                     items: items.clone(),
                 });
             })
@@ -3257,13 +3257,22 @@ fn palette(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
     )
 }
 
-fn context_menu(s: &Sesh, k: &Kit, layers: &mut Vec<El>) {
+fn context_menu(s: &Sesh, cx: &Cx<Sesh>, k: &Kit, layers: &mut Vec<El>) {
     let Some(context) = &s.context_menu else {
         return;
     };
+    let point = context
+        .anchor
+        .and_then(|key| {
+            cx.window_layout(key).map(|rect| rune::PointerPress {
+                x: rect[0],
+                y: rect[1] + rect[3] + 4.,
+            })
+        })
+        .unwrap_or(context.point);
     let mut menu = Menu::new("context-menu")
         .trigger(el().size(0., 0.))
-        .at(context.point.x, context.point.y)
+        .at(point.x, point.y)
         .open(true)
         .on_close(|s: &mut Sesh| s.context_menu = None);
     for (title, command) in &context.items {
@@ -3335,7 +3344,7 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
     let system_dark = cx.system_dark();
     let dark = s.appearance.dark(system_dark);
     let c = s.appearance.colors(system_dark);
-    let k = s.appearance.kit(system_dark);
+    let k = s.appearance.kit_with_colors(system_dark, c);
     if let Some(window) = &s.window {
         platform::apply_window_appearance(
             window,
@@ -3354,7 +3363,9 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
     } else {
         0.
     };
-    let workspace_width = cx.layout_with("workspace", |rect| rect[2]).unwrap_or(1160.);
+    let workspace_width = cx
+        .layout_with("workspace", |rect| rect[2])
+        .unwrap_or(s.initial_width);
     let available_width = workspace_width - sidebar_width - 1.;
     let inspector_max = (available_width - 264.).clamp(INSPECTOR_MIN_WIDTH, INSPECTOR_MAX_WIDTH);
     let inspector_width = s
@@ -3478,7 +3489,7 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
         .child(divider(c.border))
         .child(status)
         .child(toolbar(s, cx, toolbar_pane_width, &c));
-    context_menu(s, &k, &mut layers);
+    context_menu(s, cx, &k, &mut layers);
     let mut form_layers = vec![];
     layers.extend(form(s, &k, &mut form_layers, &c));
     layers.extend(form_layers);
