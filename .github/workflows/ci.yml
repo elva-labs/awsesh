@@ -30,14 +30,38 @@ jobs:
       desktop: ${{ steps.scope.outputs.desktop }}
     steps:
       - uses: actions/checkout@v6
-        if: github.event_name == 'pull_request'
+        if: github.event_name == 'pull_request' || github.event_name == 'merge_group' || (github.event_name == 'push' && github.ref == 'refs/heads/main')
         with:
           filter: blob:none
           fetch-depth: 2
           persist-credentials: false
 
+      - name: Detect candidate version-only change
+        id: version_candidate
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          BASE: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+          BASE_REF: ${{ github.base_ref }}
+          REF_NAME: ${{ github.ref }}
+          RELEASE_BRANCH: ${{ github.head_ref }}
+        run: |
+          candidate=false
+          if [[ "$EVENT_NAME" == "pull_request" && "$BASE_REF" == "main" && "$RELEASE_BRANCH" == release/v* ]]; then
+            candidate=true
+          elif [[ ("$EVENT_NAME" == "merge_group" || ("$EVENT_NAME" == "push" && "$REF_NAME" == "refs/heads/main")) ]] &&
+               [[ "$BASE" =~ ^[0-9a-f]{40}$ ]] &&
+               git rev-parse --verify "$BASE^{commit}" >/dev/null 2>&1; then
+            prev_ver=$(git show "$BASE:package.json" 2>/dev/null | jq -r '.version // empty')
+            next_ver=$(git show "$GITHUB_SHA:package.json" 2>/dev/null | jq -r '.version // empty')
+            if [[ -n "$prev_ver" && -n "$next_ver" && "$prev_ver" != "$next_ver" ]]; then
+              candidate=true
+            fi
+          fi
+          echo "candidate=$candidate" >> "$GITHUB_OUTPUT"
+          echo "base=$BASE" >> "$GITHUB_OUTPUT"
+
       - uses: oven-sh/setup-bun@v2
-        if: github.event_name == 'pull_request' && github.base_ref == 'main' && startsWith(github.head_ref, 'release/v')
+        if: steps.version_candidate.outputs.candidate == 'true'
         with:
           bun-version: "1.4.4"
 
@@ -45,20 +69,12 @@ jobs:
         id: scope
         env:
           EVENT_NAME: ${{ github.event_name }}
-          BASE: ${{ github.event.pull_request.base.sha }}
-          BASE_REF: ${{ github.base_ref }}
-          RELEASE_BRANCH: ${{ github.head_ref }}
+          BASE: ${{ steps.version_candidate.outputs.base }}
+          CANDIDATE: ${{ steps.version_candidate.outputs.candidate }}
+          RELEASE_BRANCH: ${{ github.event_name == 'pull_request' && github.head_ref || '' }}
           GH_TOKEN: ${{ github.token }}
         run: |
-          if [[ "$EVENT_NAME" != "pull_request" ]]; then
-            echo "workspace=true" >> "$GITHUB_OUTPUT"
-            echo "terminal=true" >> "$GITHUB_OUTPUT"
-            echo "terminal_targets=core" >> "$GITHUB_OUTPUT"
-            echo "desktop=true" >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
-
-          if [[ "$BASE_REF" == "main" && "$RELEASE_BRANCH" == release/v* ]]; then
+          if [[ "$CANDIDATE" == "true" ]]; then
             probe=$(mktemp -d)
             mkdir -p "$probe/scripts" "$probe/script/src"
             if git show "$BASE:packages/scripts/check-release-version.ts" > "$probe/scripts/check-release-version.ts" &&
@@ -69,13 +85,21 @@ jobs:
                [[ -n "$run" ]] &&
                jobs=$(gh run view "$run" --json jobs) &&
                jq -e '((["ci", "workspace", "desktop-macos", "desktop-windows", "terminal-build / awsesh-linux-x64", "terminal-build / awsesh-darwin-arm64", "terminal-build / awsesh-windows-x64"]) - [.jobs[] | select(.conclusion == "success") | .name]) | length == 0' <<< "$jobs" >/dev/null; then
-              echo "Verified version-only change to $version on tested base $BASE"
+              echo "Verified version-only change to $version on tested base $BASE ($EVENT_NAME)"
               echo "workspace=false" >> "$GITHUB_OUTPUT"
               echo "terminal=false" >> "$GITHUB_OUTPUT"
               echo "terminal_targets=linux" >> "$GITHUB_OUTPUT"
               echo "desktop=false" >> "$GITHUB_OUTPUT"
               exit 0
             fi
+          fi
+
+          if [[ "$EVENT_NAME" != "pull_request" ]]; then
+            echo "workspace=true" >> "$GITHUB_OUTPUT"
+            echo "terminal=true" >> "$GITHUB_OUTPUT"
+            echo "terminal_targets=core" >> "$GITHUB_OUTPUT"
+            echo "desktop=true" >> "$GITHUB_OUTPUT"
+            exit 0
           fi
 
           workspace=false
