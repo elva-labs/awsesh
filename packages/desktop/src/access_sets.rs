@@ -6,6 +6,21 @@ use crate::{
 use rune::TextEdit;
 use rune_kit::ComboboxState;
 use serde_json::{Value, json};
+use std::cell::{Ref, RefCell};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+#[derive(Default)]
+struct AccessSetSearchEntry {
+    name_lower: String,
+    profiles_lower: Vec<String>,
+}
+
+#[derive(Default)]
+struct AccessSetSearchCache {
+    fingerprint: u64,
+    entries: Vec<AccessSetSearchEntry>,
+}
 
 #[derive(Default)]
 pub struct AccessSets {
@@ -15,6 +30,7 @@ pub struct AccessSets {
     pub profile_search: TextEdit,
     pub member: MemberEditor,
     pub load_error: Option<String>,
+    search_cache: RefCell<AccessSetSearchCache>,
 }
 
 #[derive(Default)]
@@ -90,32 +106,114 @@ impl AccessSets {
         self.sets.as_ref()?.iter().find(|set| set.name == name)
     }
 
-    pub fn visible(&self) -> impl Iterator<Item = &AccessSet> {
+    fn search_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        if let Some(sets) = &self.sets {
+            sets.len().hash(&mut hasher);
+            for set in sets {
+                set.name.hash(&mut hasher);
+                set.profiles.len().hash(&mut hasher);
+                for profile in &set.profiles {
+                    profile.alias.hash(&mut hasher);
+                    profile.account_id.hash(&mut hasher);
+                    profile.role_name.hash(&mut hasher);
+                    profile.account_name.hash(&mut hasher);
+                }
+            }
+        }
+        hasher.finish()
+    }
+
+    fn search_cache(&self) -> Ref<'_, AccessSetSearchCache> {
+        let fingerprint = self.search_fingerprint();
+        let stale = {
+            let cache = self.search_cache.borrow();
+            cache.fingerprint != fingerprint
+                || cache.entries.len() != self.sets.as_ref().map_or(0, Vec::len)
+        };
+        if stale {
+            let entries = self
+                .sets
+                .iter()
+                .flatten()
+                .map(|set| AccessSetSearchEntry {
+                    name_lower: set.name.to_ascii_lowercase(),
+                    profiles_lower: set
+                        .profiles
+                        .iter()
+                        .map(|profile| {
+                            format!(
+                                "{} {} {} {}",
+                                profile.account_id,
+                                profile.account_name(),
+                                profile.alias,
+                                profile.role_name,
+                            )
+                            .to_lowercase()
+                        })
+                        .collect(),
+                })
+                .collect();
+            *self.search_cache.borrow_mut() = AccessSetSearchCache {
+                fingerprint,
+                entries,
+            };
+        }
+        self.search_cache.borrow()
+    }
+
+    pub fn visible(&self) -> std::vec::IntoIter<&AccessSet> {
+        let Some(sets) = &self.sets else {
+            return Vec::new().into_iter();
+        };
         let query = self.search.text.to_ascii_lowercase();
-        self.sets
+        let parts: Vec<&str> = query.split_whitespace().collect();
+        if parts.is_empty() {
+            return sets.iter().collect::<Vec<_>>().into_iter();
+        }
+        let cache = self.search_cache();
+        cache
+            .entries
             .iter()
-            .flatten()
-            .filter(move |set| query.split_whitespace().all(|part| set.name.contains(part)))
+            .enumerate()
+            .filter(|(_, entry)| parts.iter().all(|part| entry.name_lower.contains(part)))
+            .map(|(index, _)| &sets[index])
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 
     pub fn visible_profiles<'a>(
         &'a self,
         set: &'a AccessSet,
-    ) -> impl Iterator<Item = &'a AccessProfile> {
+    ) -> std::vec::IntoIter<&'a AccessProfile> {
         let query = self.profile_search.text.to_lowercase();
-        set.profiles.iter().filter(move |profile| {
-            if query.trim().is_empty() {
-                return true;
-            }
-            let fields = [
-                profile.account_name().to_lowercase(),
-                profile.alias.to_lowercase(),
-                profile.role_name.to_lowercase(),
-            ];
-            query.split_whitespace().all(|part| {
-                profile.account_id.contains(part) || fields.iter().any(|field| field.contains(part))
+        let parts: Vec<&str> = query.split_whitespace().collect();
+        if parts.is_empty() {
+            return set.profiles.iter().collect::<Vec<_>>().into_iter();
+        }
+        let set_index = self
+            .sets
+            .as_ref()
+            .and_then(|sets| sets.iter().position(|candidate| candidate.name == set.name));
+        let Some(set_index) = set_index else {
+            return Vec::new().into_iter();
+        };
+        let cache = self.search_cache();
+        let Some(entry) = cache.entries.get(set_index) else {
+            return Vec::new().into_iter();
+        };
+        set.profiles
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| {
+                entry
+                    .profiles_lower
+                    .get(*index)
+                    .is_some_and(|haystack| parts.iter().all(|part| haystack.contains(part)))
             })
-        })
+            .map(|(_, profile)| profile)
+            .collect::<Vec<_>>()
+            .into_iter()
     }
 }
 

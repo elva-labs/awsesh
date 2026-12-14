@@ -143,11 +143,22 @@ impl ReleaseTransport for reqwest::Client {
     }
 }
 
+static RELEASE_CLIENT: std::sync::OnceLock<Result<reqwest::Client, String>> =
+    std::sync::OnceLock::new();
+
 fn release_client() -> Result<reqwest::Client> {
-    Ok(reqwest::Client::builder()
-        .user_agent("Sesh")
-        .https_only(true)
-        .build()?)
+    RELEASE_CLIENT
+        .get_or_init(|| {
+            reqwest::Client::builder()
+                .user_agent("Sesh")
+                .https_only(true)
+                .pool_max_idle_per_host(2)
+                .tcp_keepalive(Duration::from_secs(30))
+                .build()
+                .map_err(|error| error.to_string())
+        })
+        .clone()
+        .map_err(|error| anyhow::anyhow!(error))
 }
 
 async fn get(

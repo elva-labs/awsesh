@@ -146,6 +146,16 @@ impl Updates {
         matches!(self.job, Some((_, Job::Install))) || self.restarting
     }
 
+    pub fn next_due(&self, window_focused: bool) -> Option<f64> {
+        if self.restarting {
+            Some(self.restart_due)
+        } else if self.can_check() && window_focused {
+            Some(self.due)
+        } else {
+            None
+        }
+    }
+
     /// One-line state for Settings.
     pub fn status(&self) -> String {
         if self.restarting {
@@ -316,7 +326,7 @@ impl Sesh {
             }
             return false;
         }
-        if self.updates.can_check() && self.clock >= self.updates.due {
+        if self.window_focused && self.updates.can_check() && self.clock >= self.updates.due {
             self.check_for_updates(false);
             return self.updates.job.is_some();
         }

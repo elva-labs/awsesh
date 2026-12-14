@@ -1,5 +1,10 @@
 use serde::{Deserialize, Serialize};
-use std::{cell::RefCell, path::PathBuf};
+use std::{
+    cell::RefCell,
+    path::PathBuf,
+    sync::mpsc::{self, Sender},
+    thread::JoinHandle,
+};
 
 #[derive(Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct WindowState {
@@ -18,35 +23,64 @@ thread_local! {
 #[derive(Default)]
 struct PlacementWriter {
     latest: Option<WindowState>,
-    saved: Option<WindowState>,
-    writing: Option<std::thread::JoinHandle<Option<WindowState>>>,
+    dispatched: Option<WindowState>,
+    sender: Option<Sender<WindowState>>,
+    worker: Option<JoinHandle<Option<WindowState>>>,
 }
 
 impl PlacementWriter {
-    fn collect(&mut self) {
-        if let Some(task) = self.writing.take()
-            && let Ok(Some(state)) = task.join()
-        {
-            self.saved = Some(state);
+    fn ensure_worker(&mut self) -> Option<&Sender<WindowState>> {
+        if self.sender.is_none() {
+            let (sender, receiver) = mpsc::channel::<WindowState>();
+            let handle = std::thread::Builder::new()
+                .name("sesh-window-state".into())
+                .spawn(move || {
+                    let mut saved = None;
+                    while let Ok(mut pending) = receiver.recv() {
+                        while let Ok(newer) = receiver.try_recv() {
+                            pending = newer;
+                        }
+                        if saved != Some(pending)
+                            && let Some(written) = persist(pending)
+                        {
+                            saved = Some(written);
+                        }
+                    }
+                    saved
+                })
+                .ok()?;
+            self.sender = Some(sender);
+            self.worker = Some(handle);
         }
+        self.sender.as_ref()
     }
 
     fn submit(&mut self) {
-        if self
-            .writing
-            .as_ref()
-            .is_some_and(|task| !task.is_finished())
-        {
+        let Some(state) = self.latest else {
+            return;
+        };
+        if self.dispatched == Some(state) {
             return;
         }
-        self.collect();
-        if let Some(state) = self.latest
-            && self.saved != Some(state)
+        if let Some(sender) = self.ensure_worker()
+            && sender.send(state).is_ok()
         {
-            self.writing = std::thread::Builder::new()
-                .spawn(move || persist(state))
-                .ok();
+            self.dispatched = Some(state);
         }
+    }
+
+    fn finish(&mut self) {
+        self.sender = None;
+        let saved = self
+            .worker
+            .take()
+            .and_then(|handle| handle.join().ok().flatten());
+        if let Some(state) = self.latest
+            && saved != Some(state)
+        {
+            let _ = persist(state);
+        }
+        self.dispatched = self.latest;
     }
 }
 
@@ -70,7 +104,7 @@ pub fn load() -> Option<WindowState> {
         .then_some(state)?;
     WRITER.with_borrow_mut(|writer| {
         writer.latest = Some(state);
-        writer.saved = Some(state);
+        writer.dispatched = Some(state);
     });
     Some(state)
 }
@@ -122,14 +156,7 @@ pub fn save(window: &rune::WindowHandle) {
 }
 
 pub fn finish() {
-    WRITER.with_borrow_mut(|writer| {
-        writer.collect();
-        if let Some(state) = writer.latest
-            && writer.saved != Some(state)
-        {
-            writer.saved = persist(state);
-        }
-    });
+    WRITER.with_borrow_mut(PlacementWriter::finish);
 }
 
 fn persist(state: WindowState) -> Option<WindowState> {

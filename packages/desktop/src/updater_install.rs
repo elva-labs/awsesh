@@ -20,6 +20,13 @@ pub async fn install(version: &str) -> Result<()> {
     }
 }
 
+/// Executes the native macOS update swap when invoked with `--apply-update`.
+/// Must be called at process entry before initializing any GUI or GPU state.
+pub fn maybe_run_apply_update_from_args() {
+    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+    native::maybe_run_apply_update_from_args();
+}
+
 /// Called once the desktop has started successfully, so the swap can discard its backup.
 pub fn confirm_launch() {
     #[cfg(any(
@@ -78,6 +85,11 @@ mod native {
         builder
             .tempdir_in(parent)
             .context("Could not create the update staging directory")
+    }
+
+    #[cfg(target_os = "macos")]
+    pub fn maybe_run_apply_update_from_args() {
+        platform::maybe_run_apply_update_from_args();
     }
 
     pub fn confirm_launch() {
@@ -298,6 +310,8 @@ mod native {
             Ok(())
         }
 
+        const APPLY_UPDATE_FLAG: &str = "--apply-update";
+
         pub fn start_swap(
             target: &Path,
             staged: &Path,
@@ -305,6 +319,25 @@ mod native {
             marker: &Path,
             version: &str,
         ) -> Result<()> {
+            if let Ok(executable) = env::current_exe()
+                && executable.is_file()
+            {
+                let mut command = Command::new(&executable);
+                isolated(
+                    command
+                        .arg(APPLY_UPDATE_FLAG)
+                        .arg(std::process::id().to_string())
+                        .arg(target)
+                        .arg(staged)
+                        .arg(root)
+                        .arg(marker)
+                        .arg(version)
+                        .process_group(0),
+                );
+                if command.spawn().is_ok() {
+                    return Ok(());
+                }
+            }
             let script = root.join("swap.sh");
             fs::write(&script, SWAP).context("Could not write the update script")?;
             isolated(
@@ -321,6 +354,433 @@ mod native {
             )
             .spawn()
             .context("Could not start the update script")?;
+            Ok(())
+        }
+
+        pub fn maybe_run_apply_update_from_args() {
+            let mut args = env::args_os();
+            let _program = args.next();
+            if args.next().as_deref() != Some(std::ffi::OsStr::new(APPLY_UPDATE_FLAG)) {
+                return;
+            }
+            let code = match (
+                args.next()
+                    .and_then(|value| value.to_str().and_then(|s| s.parse::<i32>().ok())),
+                args.next().map(PathBuf::from),
+                args.next().map(PathBuf::from),
+                args.next().map(PathBuf::from),
+                args.next().map(PathBuf::from),
+                args.next().and_then(|value| value.into_string().ok()),
+            ) {
+                (
+                    Some(pid),
+                    Some(target),
+                    Some(staged),
+                    Some(root),
+                    Some(marker),
+                    Some(version),
+                ) => match apply_update_native(pid, &target, &staged, &root, &marker, &version) {
+                    Ok(()) => 0,
+                    Err(_) => 1,
+                },
+                _ => 1,
+            };
+            std::process::exit(code);
+        }
+
+        struct LockDirGuard(PathBuf);
+
+        impl Drop for LockDirGuard {
+            fn drop(&mut self) {
+                let _ = fs::remove_dir(&self.0);
+            }
+        }
+
+        struct OwnedFd(libc::c_int);
+
+        impl Drop for OwnedFd {
+            fn drop(&mut self) {
+                if self.0 >= 0 {
+                    unsafe {
+                        libc::close(self.0);
+                    }
+                }
+            }
+        }
+
+        fn log_update(message: &str) {
+            let dir = env::var_os("TMPDIR")
+                .filter(|value| !value.is_empty())
+                .map_or_else(|| PathBuf::from("/tmp"), PathBuf::from);
+            let path = dir.join("sesh-update.log");
+            if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+                use std::io::Write;
+                let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S");
+                let _ = writeln!(file, "{now} {message}");
+            }
+        }
+
+        fn wait_for_pid_exit(pid: i32, timeout: std::time::Duration) -> bool {
+            if pid <= 0 {
+                return true;
+            }
+            let alive = unsafe { libc::kill(pid, 0) == 0 || *libc::__error() == libc::EPERM };
+            if !alive {
+                return true;
+            }
+            let kq = unsafe { libc::kqueue() };
+            if kq < 0 {
+                let deadline = std::time::Instant::now() + timeout;
+                while std::time::Instant::now() < deadline {
+                    let still_alive =
+                        unsafe { libc::kill(pid, 0) == 0 || *libc::__error() == libc::EPERM };
+                    if !still_alive {
+                        return true;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+                return false;
+            }
+            let _kq = OwnedFd(kq);
+            let change = libc::kevent {
+                ident: pid as usize,
+                filter: libc::EVFILT_PROC,
+                flags: libc::EV_ADD | libc::EV_ONESHOT,
+                fflags: libc::NOTE_EXIT,
+                data: 0,
+                udata: std::ptr::null_mut(),
+            };
+            let ts = libc::timespec {
+                tv_sec: timeout.as_secs() as libc::time_t,
+                tv_nsec: timeout.subsec_nanos() as libc::c_long,
+            };
+            let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+            let rc = unsafe { libc::kevent(kq, &change, 1, &mut event, 1, &ts) };
+            if rc > 0 {
+                return true;
+            }
+            if rc < 0 && unsafe { *libc::__error() } == libc::ESRCH {
+                return true;
+            }
+            unsafe { libc::kill(pid, 0) != 0 && *libc::__error() == libc::ESRCH }
+        }
+
+        fn atomic_swap_bundles(staged: &Path, target: &Path, backup: &Path) -> Result<PathBuf> {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+            let staged_c = CString::new(staged.as_os_str().as_bytes())?;
+            let target_c = CString::new(target.as_os_str().as_bytes())?;
+            let rc = unsafe {
+                libc::renamex_np(staged_c.as_ptr(), target_c.as_ptr(), libc::RENAME_SWAP)
+            };
+            if rc == 0 {
+                return Ok(staged.to_path_buf());
+            }
+            fs::rename(target, backup).context("could not move the current bundle aside")?;
+            if let Err(error) = fs::rename(staged, target) {
+                let _ = fs::remove_dir_all(target);
+                let _ = fs::rename(backup, target);
+                return Err(error).context("could not move the update into place");
+            }
+            Ok(backup.to_path_buf())
+        }
+
+        fn spawn_bundle_direct(target: &Path) -> Result<Option<i32>> {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
+            let executable = target.join("Contents/MacOS/sesh");
+            if executable.is_file() {
+                let path_c = CString::new(executable.as_os_str().as_bytes())?;
+                let argv = [path_c.as_ptr(), std::ptr::null()];
+                let env_vars: Vec<CString> = env::vars_os()
+                    .filter_map(|(k, v)| {
+                        let mut entry = k.as_bytes().to_vec();
+                        entry.push(b'=');
+                        entry.extend_from_slice(v.as_bytes());
+                        CString::new(entry).ok()
+                    })
+                    .collect();
+                let mut envp: Vec<*const libc::c_char> =
+                    env_vars.iter().map(|entry| entry.as_ptr()).collect();
+                envp.push(std::ptr::null());
+
+                let mut attr: libc::posix_spawnattr_t = std::ptr::null_mut();
+                let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
+                let mut pid: libc::pid_t = 0;
+
+                unsafe {
+                    if libc::posix_spawnattr_init(&mut attr) == 0 {
+                        let _ = libc::posix_spawnattr_setflags(
+                            &mut attr,
+                            libc::POSIX_SPAWN_SETPGROUP as libc::c_short,
+                        );
+                        let _ = libc::posix_spawnattr_setpgroup(&mut attr, 0);
+                        let has_actions = libc::posix_spawn_file_actions_init(&mut actions) == 0;
+                        if has_actions {
+                            let devnull = c"/dev/null".as_ptr();
+                            let _ = libc::posix_spawn_file_actions_addopen(
+                                &mut actions,
+                                libc::STDIN_FILENO,
+                                devnull,
+                                libc::O_RDONLY,
+                                0,
+                            );
+                            let _ = libc::posix_spawn_file_actions_addopen(
+                                &mut actions,
+                                libc::STDOUT_FILENO,
+                                devnull,
+                                libc::O_WRONLY,
+                                0,
+                            );
+                            let _ = libc::posix_spawn_file_actions_addopen(
+                                &mut actions,
+                                libc::STDERR_FILENO,
+                                devnull,
+                                libc::O_WRONLY,
+                                0,
+                            );
+                        }
+                        let rc = libc::posix_spawn(
+                            &mut pid,
+                            path_c.as_ptr(),
+                            if has_actions {
+                                &actions
+                            } else {
+                                std::ptr::null()
+                            },
+                            &attr,
+                            argv.as_ptr() as *const *mut libc::c_char,
+                            envp.as_ptr() as *const *mut libc::c_char,
+                        );
+                        if has_actions {
+                            libc::posix_spawn_file_actions_destroy(&mut actions);
+                        }
+                        libc::posix_spawnattr_destroy(&mut attr);
+                        if rc == 0 && pid > 0 {
+                            return Ok(Some(pid));
+                        }
+                    }
+                }
+            }
+
+            let status = isolated(Command::new("/usr/bin/open").arg(target)).status()?;
+            ensure!(status.success(), "the update did not open");
+            Ok(None)
+        }
+
+        fn wait_for_launch_confirmation(
+            marker: &Path,
+            child_pid: Option<i32>,
+            timeout: std::time::Duration,
+        ) -> bool {
+            use std::ffi::CString;
+            use std::os::unix::ffi::OsStrExt;
+
+            if !marker.exists() {
+                return true;
+            }
+            let deadline = std::time::Instant::now() + timeout;
+            let kq = unsafe { libc::kqueue() };
+            let marker_fd = CString::new(marker.as_os_str().as_bytes())
+                .ok()
+                .map(|c| unsafe { libc::open(c.as_ptr(), libc::O_EVTONLY) })
+                .unwrap_or(-1);
+
+            if kq >= 0 && marker_fd >= 0 {
+                let _kq = OwnedFd(kq);
+                let _marker_fd = OwnedFd(marker_fd);
+                let mut changes = Vec::with_capacity(2);
+                changes.push(libc::kevent {
+                    ident: marker_fd as usize,
+                    filter: libc::EVFILT_VNODE,
+                    flags: libc::EV_ADD | libc::EV_CLEAR,
+                    fflags: libc::NOTE_DELETE | libc::NOTE_RENAME,
+                    data: 0,
+                    udata: std::ptr::null_mut(),
+                });
+                if let Some(pid) = child_pid {
+                    changes.push(libc::kevent {
+                        ident: pid as usize,
+                        filter: libc::EVFILT_PROC,
+                        flags: libc::EV_ADD | libc::EV_ONESHOT,
+                        fflags: libc::NOTE_EXIT,
+                        data: 0,
+                        udata: std::ptr::null_mut(),
+                    });
+                }
+                let _ = unsafe {
+                    libc::kevent(
+                        kq,
+                        changes.as_ptr(),
+                        changes.len() as libc::c_int,
+                        std::ptr::null_mut(),
+                        0,
+                        std::ptr::null(),
+                    )
+                };
+                if !marker.exists() {
+                    return true;
+                }
+                loop {
+                    let Some(remaining) =
+                        deadline.checked_duration_since(std::time::Instant::now())
+                    else {
+                        return !marker.exists();
+                    };
+                    let ts = libc::timespec {
+                        tv_sec: remaining.as_secs() as libc::time_t,
+                        tv_nsec: remaining.subsec_nanos() as libc::c_long,
+                    };
+                    let mut event: libc::kevent = unsafe { std::mem::zeroed() };
+                    let rc = unsafe { libc::kevent(kq, std::ptr::null(), 0, &mut event, 1, &ts) };
+                    if !marker.exists() {
+                        return true;
+                    }
+                    if rc > 0 && event.filter == libc::EVFILT_PROC {
+                        return !marker.exists();
+                    }
+                    if rc == 0 {
+                        return !marker.exists();
+                    }
+                }
+            }
+
+            if kq >= 0 {
+                let _ = OwnedFd(kq);
+            }
+            if marker_fd >= 0 {
+                let _ = OwnedFd(marker_fd);
+            }
+            while std::time::Instant::now() < deadline {
+                if !marker.exists() {
+                    return true;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            !marker.exists()
+        }
+
+        fn apply_update_native(
+            parent_pid: i32,
+            target: &Path,
+            staged: &Path,
+            root: &Path,
+            marker: &Path,
+            version: &str,
+        ) -> Result<()> {
+            apply_update_native_with_timeout(
+                parent_pid,
+                target,
+                staged,
+                root,
+                marker,
+                version,
+                std::time::Duration::from_secs(120),
+                std::time::Duration::from_secs(60),
+            )
+        }
+
+        #[allow(clippy::too_many_arguments)]
+        fn apply_update_native_with_timeout(
+            parent_pid: i32,
+            target: &Path,
+            staged: &Path,
+            root: &Path,
+            marker: &Path,
+            version: &str,
+            exit_timeout: std::time::Duration,
+            confirm_timeout: std::time::Duration,
+        ) -> Result<()> {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+
+            if !wait_for_pid_exit(parent_pid, exit_timeout) {
+                log_update("Sesh did not exit");
+                let _ = fs::remove_dir_all(root);
+                bail!("Sesh did not exit");
+            }
+
+            let mut lock_path = marker.as_os_str().to_os_string();
+            lock_path.push(".lock");
+            let lock = PathBuf::from(lock_path);
+            if fs::create_dir(&lock).is_err() {
+                log_update("another update is in progress");
+                let _ = fs::remove_dir_all(root);
+                bail!("another update is in progress");
+            }
+            let _lock_guard = LockDirGuard(lock);
+
+            if marker.exists() {
+                log_update("a previous update is pending");
+                let _ = fs::remove_dir_all(root);
+                bail!("a previous update is pending");
+            }
+
+            let fallback_backup = root.join(".sesh-update-previous.app");
+            let backup = match atomic_swap_bundles(staged, target, &fallback_backup) {
+                Ok(backup) => backup,
+                Err(error) => {
+                    log_update(&format!("{error}"));
+                    let _ = spawn_bundle_direct(target);
+                    let _ = fs::remove_dir_all(root);
+                    return Err(error);
+                }
+            };
+
+            let restore = |child_pid: Option<i32>, remove_marker: bool, reason: &str| {
+                log_update(reason);
+                if let Some(pid) = child_pid {
+                    unsafe {
+                        let _ = libc::kill(pid, libc::SIGTERM);
+                    }
+                    let _ = wait_for_pid_exit(pid, std::time::Duration::from_secs(1));
+                }
+                if remove_marker {
+                    let _ = fs::remove_file(marker);
+                }
+                let restored = atomic_swap_bundles(&backup, target, &root.join(".sesh-failed.app"))
+                    .is_ok()
+                    || (fs::remove_dir_all(target).is_ok() && fs::rename(&backup, target).is_ok());
+                if restored {
+                    log_update("restored the previous version");
+                    let _ = spawn_bundle_direct(target);
+                    let _ = fs::remove_dir_all(root);
+                } else {
+                    log_update(&format!(
+                        "could not restore the previous version from {}",
+                        backup.display()
+                    ));
+                }
+            };
+
+            let created = fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(marker)
+                .and_then(|mut file| file.write_all(version.as_bytes()));
+            if let Err(error) = created {
+                restore(None, false, "could not create the launch marker");
+                return Err(error).context("could not create the launch marker");
+            }
+
+            let child_pid = match spawn_bundle_direct(target) {
+                Ok(pid) => pid,
+                Err(error) => {
+                    restore(None, true, "the update did not open");
+                    return Err(error);
+                }
+            };
+
+            if !wait_for_launch_confirmation(marker, child_pid, confirm_timeout) {
+                restore(child_pid, true, "the update did not start");
+                bail!("the update did not start");
+            }
+
+            log_update(&format!("updated {}", target.display()));
+            let _ = fs::remove_dir_all(&backup);
+            let _ = fs::remove_dir_all(root);
             Ok(())
         }
 
@@ -455,6 +915,95 @@ mod native {
                 assert!(marker.exists());
                 remove_legacy_marker(&app, &marker);
                 assert!(!marker.exists());
+                Ok(())
+            }
+
+            #[test]
+            fn native_macos_swap_confirms_and_rolls_back_on_crash() -> Result<()> {
+                use std::os::unix::fs::PermissionsExt;
+
+                let work = tempfile::tempdir()?;
+                let target = work.path().join("Sesh.app");
+                let root = work.path().join(".sesh-update-native");
+                let staged = root.join("staged/Sesh.app");
+                let marker = marker(&target);
+                fs::create_dir_all(&staged)?;
+
+                // Confirmed swap: new executable removes marker and exits cleanly.
+                let old_bin = bundle(&target, BUNDLE_ID, "1.6.1", "sesh")?;
+                fs::write(
+                    &old_bin,
+                    "#!/bin/sh
+exit 0
+",
+                )?;
+                fs::set_permissions(&old_bin, fs::Permissions::from_mode(0o755))?;
+                let new_bin = bundle(&staged, BUNDLE_ID, "1.7.0", "sesh")?;
+                fs::write(
+                    &new_bin,
+                    format!(
+                        "#!/bin/sh
+rm -f '{}'
+exit 0
+",
+                        marker.display()
+                    ),
+                )?;
+                fs::set_permissions(&new_bin, fs::Permissions::from_mode(0o755))?;
+
+                apply_update_native_with_timeout(
+                    i32::MAX,
+                    &target,
+                    &staged,
+                    &root,
+                    &marker,
+                    "1.7.0",
+                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(5),
+                )?;
+                assert_eq!(plist_field(&target, "AWSESHReleaseVersion", run)?, "1.7.0");
+                assert!(!marker.exists());
+                assert!(!root.exists());
+
+                // Crash rollback: new executable exits without clearing marker -> restores 1.7.0.
+                let root2 = work.path().join(".sesh-update-rollback");
+                let staged2 = root2.join("staged/Sesh.app");
+                fs::create_dir_all(&staged2)?;
+                let crashing_bin = bundle(&staged2, BUNDLE_ID, "1.8.0", "sesh")?;
+                fs::write(
+                    &crashing_bin,
+                    "#!/bin/sh
+exit 1
+",
+                )?;
+                fs::set_permissions(&crashing_bin, fs::Permissions::from_mode(0o755))?;
+                let restored_flag = work.path().join("restored");
+                fs::write(
+                    &old_bin,
+                    format!(
+                        "#!/bin/sh
+touch '{}'
+exit 0
+",
+                        restored_flag.display()
+                    ),
+                )?;
+                fs::set_permissions(&old_bin, fs::Permissions::from_mode(0o755))?;
+
+                let result = apply_update_native_with_timeout(
+                    i32::MAX,
+                    &target,
+                    &staged2,
+                    &root2,
+                    &marker,
+                    "1.8.0",
+                    std::time::Duration::from_secs(2),
+                    std::time::Duration::from_secs(5),
+                );
+                assert!(result.is_err());
+                assert_eq!(plist_field(&target, "AWSESHReleaseVersion", run)?, "1.7.0");
+                assert!(!marker.exists());
+                assert!(!root2.exists());
                 Ok(())
             }
         }
