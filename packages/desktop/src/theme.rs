@@ -1,10 +1,21 @@
 use rune::Color;
 use rune_kit::{Kit, PaletteSeed};
 use serde::Deserialize;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 
 #[derive(Clone, Deserialize)]
 #[serde(try_from = "String")]
 pub struct TransportColor(Color);
+
+impl TransportColor {
+    fn hash_bits(&self, state: &mut impl Hasher) {
+        self.0.r.to_bits().hash(state);
+        self.0.g.to_bits().hash(state);
+        self.0.b.to_bits().hash(state);
+        self.0.a.to_bits().hash(state);
+    }
+}
 
 impl TryFrom<String> for TransportColor {
     type Error = anyhow::Error;
@@ -39,6 +50,26 @@ pub struct Palette {
     border_active: TransportColor,
     border_subtle: TransportColor,
     has_selected_list_item_text: bool,
+}
+
+impl Palette {
+    fn hash_bits(&self, state: &mut impl Hasher) {
+        self.primary.hash_bits(state);
+        self.error.hash_bits(state);
+        self.warning.hash_bits(state);
+        self.info.hash_bits(state);
+        self.text.hash_bits(state);
+        self.text_muted.hash_bits(state);
+        self.selected_list_item_text.hash_bits(state);
+        self.background.hash_bits(state);
+        self.background_panel.hash_bits(state);
+        self.background_element.hash_bits(state);
+        self.background_menu.hash_bits(state);
+        self.border.hash_bits(state);
+        self.border_active.hash_bits(state);
+        self.border_subtle.hash_bits(state);
+        self.has_selected_list_item_text.hash(state);
+    }
 }
 
 #[derive(Deserialize)]
@@ -102,8 +133,17 @@ pub struct Colors {
     pub selection: Color,
     pub selected_text: Color,
     pub warning: Color,
+    pub warning_text: Color,
     pub danger: Color,
+    pub danger_text: Color,
     pub info: Color,
+}
+
+pub struct CachedTheme {
+    pub fingerprint: u64,
+    pub dark: bool,
+    pub colors: Colors,
+    pub kit: Kit,
 }
 
 fn color(value: &str) -> Color {
@@ -155,6 +195,39 @@ impl Appearance {
         }
     }
 
+    pub fn theme_fingerprint(&self, system_dark: bool) -> u64 {
+        let dark = self.dark(system_dark);
+        let mut hasher = DefaultHasher::new();
+        dark.hash(&mut hasher);
+        self.theme.hash(&mut hasher);
+        self.mode.hash(&mut hasher);
+        match &self.palettes {
+            Some(palettes) => {
+                1u8.hash(&mut hasher);
+                if dark {
+                    palettes.dark.hash_bits(&mut hasher);
+                } else {
+                    palettes.light.hash_bits(&mut hasher);
+                }
+            }
+            None => 0u8.hash(&mut hasher),
+        }
+        hasher.finish()
+    }
+
+    pub fn resolve_cached(&self, system_dark: bool) -> CachedTheme {
+        let fingerprint = self.theme_fingerprint(system_dark);
+        let dark = self.dark(system_dark);
+        let colors = self.colors(system_dark);
+        let kit = self.kit_with_colors(system_dark, colors);
+        CachedTheme {
+            fingerprint,
+            dark,
+            colors,
+            kit,
+        }
+    }
+
     pub fn colors(&self, system_dark: bool) -> Colors {
         let dark = self.dark(system_dark);
         let (control_hover, control_press) = if dark {
@@ -173,6 +246,8 @@ impl Appearance {
                 p.background.0,
             );
             let accent = composite(background, p.primary.0);
+            let warning = p.warning.0;
+            let danger = p.error.0;
             return Colors {
                 background,
                 panel: composite(background, p.background_panel.0),
@@ -190,13 +265,18 @@ impl Appearance {
                 } else {
                     p.text.0
                 },
-                warning: p.warning.0,
-                danger: p.error.0,
+                warning,
+                warning_text: readable_text(warning, background),
+                danger,
+                danger_text: readable_text(danger, background),
                 info: p.info.0,
             };
         }
+        let background = color(if dark { "#2b2d31" } else { "#f7f7f8" });
+        let warning = color("#e9b653");
+        let danger = color("#ef7474");
         Colors {
-            background: color(if dark { "#2b2d31" } else { "#f7f7f8" }),
+            background,
             panel: color(if dark { "#292b2f" } else { "#ededf0" }),
             element: color(if dark { "#1e2024" } else { "#ffffff" }),
             menu: color(if dark { "#25272b" } else { "#ffffff" }),
@@ -208,8 +288,10 @@ impl Appearance {
             accent: color("#80b4ff"),
             selection: color(if dark { "#2b4162" } else { "#dce9ff" }),
             selected_text: color(if dark { "#e6e7eb" } else { "#172d50" }),
-            warning: color("#e9b653"),
-            danger: color("#ef7474"),
+            warning,
+            warning_text: readable_text(warning, background),
+            danger,
+            danger_text: readable_text(danger, background),
             info: color("#80b4ff"),
         }
     }

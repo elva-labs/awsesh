@@ -1,5 +1,6 @@
 use crate::{
-    AccountDrag, Command, ContextMenu, Entry, Screen, Sesh, platform, select, shared_group, update,
+    AccountDrag, AccountSection, Command, ContextMenu, Entry, Screen, Sesh, platform, select,
+    shared_group, update,
 };
 use rune::{Color, Cx, El, Icon, Key, Phase, ScrollSpec, TextStyle, Tx, col, el, icon, row, text};
 use rune_kit::{
@@ -7,7 +8,10 @@ use rune_kit::{
     Kit, Menu, MenuItem, ShortcutRecorder, TextInput,
 };
 use serde_json::json;
-use std::{borrow::Cow, rc::Rc};
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::io::Write as _;
+use std::rc::Rc;
 
 const HEADER: f32 = 40.;
 const TOOLBAR_MARGIN: f32 = 8.;
@@ -28,12 +32,6 @@ const BODY: TextStyle = TextStyle::new(14., 400.);
 const SMALL: TextStyle = TextStyle::new(12., 400.);
 const LABEL: TextStyle = TextStyle::new(14., 600.);
 const TITLE: TextStyle = TextStyle::new(20., 600.);
-
-struct AccountSection {
-    group: Option<String>,
-    heading: Option<(usize, bool)>,
-    accounts: Vec<(usize, usize)>,
-}
 
 static BUILDING: Icon = Icon {
     name: "organization",
@@ -289,24 +287,42 @@ fn button_with_icon(
     leading: Option<&'static Icon>,
     c: &crate::theme::Colors,
 ) -> El {
+    button_with_icon_state(key, title, command, leading, false, c)
+}
+
+fn button_with_icon_state(
+    key: impl Into<String>,
+    title: impl Into<String>,
+    command: Command,
+    leading: Option<&'static Icon>,
+    disabled: bool,
+    c: &crate::theme::Colors,
+) -> El {
     let title = title.into();
-    row()
+    let alpha = if disabled { 0.4 } else { 1. };
+    let mut control = row()
         .key(key.into())
         .h(CONTROL_HEIGHT)
         .px(12.)
         .gap(8.)
         .center()
         .radius(6.)
-        .fill(c.element)
-        .hover(c.control_hover)
-        .press(c.control_press)
+        .fill(c.element.alpha(c.element.a * alpha))
         .role("button")
         .label(&title)
-        .focusable(true)
-        .focus_ring(2., 1., c.accent)
-        .children(leading.map(|glyph| icon(glyph, 16.).color(c.muted)))
-        .child(label(title, c.text))
-        .on_press(move |s: &mut Sesh, tx: &mut Tx| s.dispatch(command.clone(), tx))
+        .children(leading.map(|glyph| icon(glyph, 16.).color(c.muted.alpha(c.muted.a * alpha))))
+        .child(label(title, c.text.alpha(c.text.a * alpha)));
+    if disabled {
+        control = control.disabled(true).inert();
+    } else {
+        control = control
+            .hover(c.control_hover)
+            .press(c.control_press)
+            .focusable(true)
+            .focus_ring(2., 1., c.accent)
+            .on_press(move |s: &mut Sesh, tx: &mut Tx| s.dispatch(command.clone(), tx));
+    }
+    control
 }
 
 fn icon_button(
@@ -424,24 +440,17 @@ fn account_columns(
         }))
 }
 
-fn credential_expiry(expiration: &str, c: &crate::theme::Colors) -> El {
-    let seconds = chrono::DateTime::parse_from_rfc3339(expiration)
-        .ok()
-        .map(|time| (time.with_timezone(&chrono::Utc) - chrono::Utc::now()).num_seconds());
+fn credential_expiry(expiration_ts: Option<i64>, now_ts: i64, c: &crate::theme::Colors) -> El {
+    let seconds = expiration_ts.map(|ts| ts - now_ts);
     let (fraction, color, time_color, caption) = match seconds {
         None => (0., c.muted, c.muted, "Unknown".into()),
         Some(seconds) => {
-            let color = if seconds <= 0 {
-                c.danger
+            let (color, time_color) = if seconds <= 0 {
+                (c.danger, c.danger_text)
             } else if seconds < 3600 {
-                c.warning
+                (c.warning, c.warning_text)
             } else {
-                c.accent
-            };
-            let time_color = if seconds < 3600 {
-                crate::theme::readable_text(color, c.background)
-            } else {
-                c.muted
+                (c.accent, c.muted)
             };
             (
                 (seconds as f32 / (12. * 3600.)).clamp(0., 1.),
@@ -481,12 +490,7 @@ fn disabled_button(
     disabled: bool,
     c: &crate::theme::Colors,
 ) -> El {
-    let control = button(key, title, command, c).w_full();
-    if disabled {
-        control.disabled(true).inert().opacity(0.4)
-    } else {
-        control
-    }
+    button_with_icon_state(key, title, command, None, disabled, c).w_full()
 }
 
 fn session_actions(name: &str, authenticated: bool) -> Vec<(String, Command)> {
@@ -762,173 +766,184 @@ fn sidebar_item(
         .focus_selected(selected)
 }
 
-fn sidebar(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
+fn sidebar(s: &Sesh, cx: &Cx<Sesh>, theme_fingerprint: u64, c: &crate::theme::Colors) -> El {
     let width = s.appearance.sidebar_width;
     const TOP_PADDING: f32 = 12.;
     const HEADING_HEIGHT: f32 = 24.;
     const NAV_PADDING: f32 = 8.;
-    let mut organizations = col()
-        .w_full()
-        .gap(SIDEBAR_ROW_GAP)
-        .px(10.)
-        .pt(TOP_PADDING)
-        .child(
-            row().h(HEADING_HEIGHT).px(7.).center_y().child(
-                text("Organizations")
-                    .font(TextStyle::new(12., 600.))
-                    .color(c.muted),
-            ),
-        );
-    for session in &s.data.sessions {
-        let name = session.name.clone();
-        let items = session_actions(&name, session.authenticated);
-        let selected = s.data.session.as_ref() == Some(&name) && s.screen == Screen::Accounts;
-        organizations = organizations.child(
-            sidebar_item(format!("session-{name}"), &name, selected, c)
-                .help(if session.authenticated {
-                    "Signed in"
-                } else {
-                    "Signed out"
-                })
-                .child(
-                    row().w(17.).center().child(
-                        el().size(8., 8.)
-                            .radius(4.)
-                            .fill(if session.authenticated {
-                                c.accent
-                            } else {
-                                Color::TRANSPARENT
-                            })
-                            .border(
-                                1.5,
-                                if session.authenticated {
-                                    c.accent
-                                } else {
-                                    c.muted
-                                },
-                            ),
-                    ),
-                )
-                .child(
-                    label(
-                        &name,
-                        if session.authenticated {
-                            c.text
-                        } else {
-                            c.muted
-                        },
-                    )
-                    .grow(1.)
-                    .min_w(0.),
-                )
-                .on_press(move |s: &mut Sesh, tx: &mut Tx| {
-                    s.dispatch(Command::Session(name.clone()), tx)
-                })
-                .on_secondary_press(move |s: &mut Sesh, point, _| {
-                    s.context_menu = Some(ContextMenu {
-                        point,
-                        anchor: None,
-                        items: items.clone(),
-                    })
-                }),
-        );
-    }
-    organizations = organizations.child(
-        sidebar_item("new-session", "Add SSO session", false, c)
-            .child(icon(&PLUS, 17.).color(c.muted))
-            .child(label("Add SSO session", c.text))
-            .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::NewSession, tx)),
-    );
-    let update = s.updates.available.as_ref().map(|release| {
-        let installing = s.updates.installing();
-        let title = if installing {
-            "Updating Sesh…".to_owned()
-        } else {
-            format!("Update to {}", release.version)
-        };
-        let help = if release.command.is_some() {
-            "Copy the command that updates Sesh"
-        } else {
-            "Download the update and restart Sesh"
-        };
-        sidebar_item("update-navigation", &title, false, c)
-            .help(help)
-            .disabled(!s.updates.can_install())
-            .focus_ring(2., 1., c.accent)
-            .child(icon(&DOWNLOAD, 17.).color(c.accent))
-            .child(label(title, c.accent).grow(1.).min_w(0.))
-            .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::InstallUpdate, tx))
-    });
-    let credentials = sidebar_item(
-        "credentials-navigation",
-        "Credentials",
-        s.screen == Screen::Credentials,
-        c,
-    )
-    .child(icon(&TERMINAL, 17.).color(c.muted))
-    .child(label("Credentials", c.text).grow(1.).min_w(0.))
-    .children(
-        s.initialized
-            .then(|| small(s.data.credentials.len().to_string(), c.muted)),
-    )
-    .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::Credentials, tx));
-    let access_sets = sidebar_item(
-        "access-sets-navigation",
-        "Access sets",
-        s.screen == Screen::AccessSets,
-        c,
-    )
-    .child(icon(&FOLDER, 17.).color(c.muted))
-    .focus_ring(2., 1., c.accent)
-    .child(label("Access sets", c.text).grow(1.).min_w(0.))
-    .children(
-        s.access_sets
-            .sets
-            .as_ref()
-            .map(|sets| small(sets.len().to_string(), c.muted)),
-    )
-    .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::AccessSets, tx));
-    let settings = sidebar_item(
-        "settings-navigation",
-        "Settings",
-        s.screen == Screen::Settings,
-        c,
-    )
-    .child(icon(&SETTINGS, 17.).color(c.muted))
-    .child(label("Settings", c.text))
-    .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::Settings, tx));
     let organization_height = TOP_PADDING
         + HEADING_HEIGHT
         + (s.data.sessions.len() + 1) as f32 * (LIST_ROW_HEIGHT + SIDEBAR_ROW_GAP);
-    let mut organization_viewport = col().key("organizations-scroll").grow(1.).min_h(0.);
-    if cx
+    let scrollable = cx
         .layout_with("organizations-scroll", move |rect| {
             organization_height > rect[3]
         })
-        .unwrap_or(false)
-    {
-        organization_viewport = organization_viewport.scroll(ScrollSpec {
-            stick_bottom: false,
-        });
+        .unwrap_or(false);
+    let mut stamp = DefaultHasher::new();
+    theme_fingerprint.hash(&mut stamp);
+    width.to_bits().hash(&mut stamp);
+    s.screen.hash(&mut stamp);
+    s.initialized.hash(&mut stamp);
+    s.data.session.hash(&mut stamp);
+    s.data.sessions.len().hash(&mut stamp);
+    for session in &s.data.sessions {
+        session.name.hash(&mut stamp);
+        session.authenticated.hash(&mut stamp);
     }
-    col()
-        .key("sidebar")
-        .w(width)
-        .h_full()
-        .pt(HEADER)
-        .fill(c.panel.alpha(0.25))
-        .child(organization_viewport.child(organizations))
-        .child(
-            col()
-                .w_full()
-                .gap(SIDEBAR_ROW_GAP)
-                .px(10.)
-                .py(NAV_PADDING)
-                .children(update)
-                .child(credentials)
-                .child(access_sets)
-                .child(settings),
+    s.data.credentials.len().hash(&mut stamp);
+    s.access_sets.sets.as_ref().map(Vec::len).hash(&mut stamp);
+    s.updates.installing().hash(&mut stamp);
+    s.updates.can_install().hash(&mut stamp);
+    if let Some(release) = &s.updates.available {
+        release.version.hash(&mut stamp);
+        release.command.is_some().hash(&mut stamp);
+    }
+    scrollable.hash(&mut stamp);
+
+    rune::memo::memo("sidebar-pane", stamp.finish(), || {
+        let mut organizations = col()
+            .w_full()
+            .gap(SIDEBAR_ROW_GAP)
+            .px(10.)
+            .pt(TOP_PADDING)
+            .child(
+                row().h(HEADING_HEIGHT).px(7.).center_y().child(
+                    text("Organizations")
+                        .font(TextStyle::new(12., 600.))
+                        .color(c.muted),
+                ),
+            );
+        for session in &s.data.sessions {
+            let name = session.name.clone();
+            let menu_name = name.clone();
+            let authenticated = session.authenticated;
+            let selected = s.data.session.as_ref() == Some(&name) && s.screen == Screen::Accounts;
+            organizations = organizations.child(
+                sidebar_item(format!("session-{name}"), &name, selected, c)
+                    .help(if authenticated {
+                        "Signed in"
+                    } else {
+                        "Signed out"
+                    })
+                    .child(
+                        row().w(17.).center().child(
+                            el().size(8., 8.)
+                                .radius(4.)
+                                .fill(if authenticated {
+                                    c.accent
+                                } else {
+                                    Color::TRANSPARENT
+                                })
+                                .border(1.5, if authenticated { c.accent } else { c.muted }),
+                        ),
+                    )
+                    .child(
+                        label(&name, if authenticated { c.text } else { c.muted })
+                            .grow(1.)
+                            .min_w(0.),
+                    )
+                    .on_press(move |s: &mut Sesh, tx: &mut Tx| {
+                        s.dispatch(Command::Session(name.clone()), tx)
+                    })
+                    .on_secondary_press(move |s: &mut Sesh, point, _| {
+                        let live_auth = s.session_authenticated(&menu_name);
+                        s.context_menu = Some(ContextMenu {
+                            point,
+                            anchor: None,
+                            items: session_actions(&menu_name, live_auth),
+                        })
+                    }),
+            );
+        }
+        organizations = organizations.child(
+            sidebar_item("new-session", "Add SSO session", false, c)
+                .child(icon(&PLUS, 17.).color(c.muted))
+                .child(label("Add SSO session", c.text))
+                .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::NewSession, tx)),
+        );
+        let update = s.updates.available.as_ref().map(|release| {
+            let installing = s.updates.installing();
+            let title = if installing {
+                "Updating Sesh…".to_owned()
+            } else {
+                format!("Update to {}", release.version)
+            };
+            let help = if release.command.is_some() {
+                "Copy the command that updates Sesh"
+            } else {
+                "Download the update and restart Sesh"
+            };
+            sidebar_item("update-navigation", &title, false, c)
+                .help(help)
+                .disabled(!s.updates.can_install())
+                .focus_ring(2., 1., c.accent)
+                .child(icon(&DOWNLOAD, 17.).color(c.accent))
+                .child(label(title, c.accent).grow(1.).min_w(0.))
+                .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::InstallUpdate, tx))
+        });
+        let credentials = sidebar_item(
+            "credentials-navigation",
+            "Credentials",
+            s.screen == Screen::Credentials,
+            c,
         )
+        .child(icon(&TERMINAL, 17.).color(c.muted))
+        .child(label("Credentials", c.text).grow(1.).min_w(0.))
+        .children(
+            s.initialized
+                .then(|| small(s.data.credentials.len().to_string(), c.muted)),
+        )
+        .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::Credentials, tx));
+        let access_sets = sidebar_item(
+            "access-sets-navigation",
+            "Access sets",
+            s.screen == Screen::AccessSets,
+            c,
+        )
+        .child(icon(&FOLDER, 17.).color(c.muted))
+        .focus_ring(2., 1., c.accent)
+        .child(label("Access sets", c.text).grow(1.).min_w(0.))
+        .children(
+            s.access_sets
+                .sets
+                .as_ref()
+                .map(|sets| small(sets.len().to_string(), c.muted)),
+        )
+        .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::AccessSets, tx));
+        let settings = sidebar_item(
+            "settings-navigation",
+            "Settings",
+            s.screen == Screen::Settings,
+            c,
+        )
+        .child(icon(&SETTINGS, 17.).color(c.muted))
+        .child(label("Settings", c.text))
+        .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::Settings, tx));
+        let mut organization_viewport = col().key("organizations-scroll").grow(1.).min_h(0.);
+        if scrollable {
+            organization_viewport = organization_viewport.scroll(ScrollSpec {
+                stick_bottom: false,
+            });
+        }
+        col()
+            .key("sidebar")
+            .w(width)
+            .h_full()
+            .pt(HEADER)
+            .fill(c.panel.alpha(0.25))
+            .child(organization_viewport.child(organizations))
+            .child(
+                col()
+                    .w_full()
+                    .gap(SIDEBAR_ROW_GAP)
+                    .px(10.)
+                    .py(NAV_PADDING)
+                    .children(update)
+                    .child(credentials)
+                    .child(access_sets)
+                    .child(settings),
+            )
+    })
 }
 
 fn section_key(group: &Option<String>) -> String {
@@ -952,6 +967,7 @@ fn account_row(
     position: usize,
     index: usize,
     show_expiry: bool,
+    now_ts: i64,
     c: &crate::theme::Colors,
 ) -> El {
     let account = &s.data.accounts[index];
@@ -967,15 +983,8 @@ fn account_row(
         .as_ref()
         .is_some_and(|drag| drag.active && drag.ids.contains(&account_id));
     let authenticated = s.authenticated();
-    let credential = s
-        .data
-        .credentials
-        .iter()
-        .filter(|credential| {
-            credential.account_id == account.account_id
-                && Some(&credential.session_name) == s.data.session.as_ref()
-        })
-        .min_by_key(|credential| !credential.is_default);
+    let cred_index = s.preferred_credential_index(&account.account_id);
+    let credential = cred_index.map(|idx| &s.data.credentials[idx]);
     let row = account_columns(
         list_row().child(favorite_button(
             &format!("favorite-{position}"),
@@ -1001,12 +1010,13 @@ fn account_row(
         c,
     )
     .children(show_expiry.then(|| {
-        credential.map_or_else(
+        cred_index.map_or_else(
             || el().w_frac(EXPIRY_WIDTH_FRACTION).max_w(EXPIRY_WIDTH),
-            |item| credential_expiry(&item.expiration, c),
+            |idx| credential_expiry(s.credential_expiration(idx), now_ts, c),
         )
     }));
-    row.key(key)
+    let row = row
+        .key(key)
         .fill(if selected {
             c.selection
         } else {
@@ -1017,136 +1027,136 @@ fn account_row(
         .label(&title)
         .focus_selected(selected)
         .focusable(true)
-        .focus_ring(2., -2., c.accent)
-        .opacity(if dragging { 0.3 } else { 1. })
-        .on_press(move |s: &mut Sesh, tx: &mut Tx| {
-            if let Some(position) = s.account_position(&selection_id) {
-                s.select_account(position, tx);
+        .focus_ring(2., -2., c.accent);
+    let row = if dragging { row.opacity(0.3) } else { row };
+    row.on_press(move |s: &mut Sesh, tx: &mut Tx| {
+        if let Some(position) = s.account_position(&selection_id) {
+            s.select_account(position, tx);
+        }
+    })
+    .on_double_press(move |s: &mut Sesh, tx: &mut Tx| {
+        s.dispatch(
+            Command::AccountAction(action_id.clone(), Box::new(Command::SetCredentials)),
+            tx,
+        )
+    })
+    .on_secondary_press(move |s: &mut Sesh, point, _| {
+        if s.account_position(&menu_id).is_some() {
+            s.context_menu = Some(ContextMenu {
+                point,
+                anchor: None,
+                items: account_actions(s, &menu_id),
+            });
+        }
+    })
+    .on_drag(move |s: &mut Sesh, drag, tx| match drag.phase {
+        Phase::Down => {
+            s.suppress_account_press = false;
+            if s.account_position(&account_id).is_none() {
+                return;
             }
-        })
-        .on_double_press(move |s: &mut Sesh, tx: &mut Tx| {
-            s.dispatch(
-                Command::AccountAction(action_id.clone(), Box::new(Command::SetCredentials)),
-                tx,
-            )
-        })
-        .on_secondary_press(move |s: &mut Sesh, point, _| {
-            if s.account_position(&menu_id).is_some() {
-                s.context_menu = Some(ContextMenu {
-                    point,
-                    anchor: None,
-                    items: account_actions(s, &menu_id),
-                });
+            let point = drag.window_point();
+            let rect = [point[0] - drag.x, point[1] - drag.y, drag.w, drag.h];
+            let mut sections: Vec<_> = s
+                .entries()
+                .iter()
+                .cloned()
+                .filter_map(|entry| match entry {
+                    Entry::Heading { group, .. } => Some(section_key(&group)),
+                    _ => None,
+                })
+                .collect();
+            if sections.is_empty() {
+                sections.push("other".into());
             }
-        })
-        .on_drag(move |s: &mut Sesh, drag, tx| match drag.phase {
-            Phase::Down => {
-                s.suppress_account_press = false;
-                if s.account_position(&account_id).is_none() {
-                    return;
-                }
-                let point = drag.window_point();
-                let rect = [point[0] - drag.x, point[1] - drag.y, drag.w, drag.h];
-                let mut sections: Vec<_> = s
-                    .entries()
-                    .iter()
-                    .cloned()
-                    .filter_map(|entry| match entry {
-                        Entry::Heading { group, .. } => Some(section_key(&group)),
-                        _ => None,
-                    })
-                    .collect();
-                if sections.is_empty() {
-                    sections.push("other".into());
-                }
-                s.section_bounds.retain(|key, _| sections.contains(key));
-                let ids = if s.marked.contains(&account_id) {
-                    s.targets()
-                        .into_iter()
-                        .map(|a| a.account_id.clone())
-                        .collect()
+            s.section_bounds.retain(|key, _| sections.contains(key));
+            let ids = if s.marked.contains(&account_id) {
+                s.targets()
+                    .into_iter()
+                    .map(|a| a.account_id.clone())
+                    .collect()
+            } else {
+                vec![account_id.clone()]
+            };
+            s.dragging = Some(AccountDrag {
+                ids,
+                label: title.clone(),
+                rect,
+                origin: [rect[0], rect[1]],
+                pointer: drag.window_point(),
+                target: None,
+                active: false,
+                marked: if s.marked.contains(&account_id) {
+                    s.marked.clone()
                 } else {
-                    vec![account_id.clone()]
-                };
-                s.dragging = Some(AccountDrag {
-                    ids,
-                    label: title.clone(),
-                    rect,
-                    origin: [rect[0], rect[1]],
-                    pointer: drag.window_point(),
-                    target: None,
-                    active: false,
-                    marked: if s.marked.contains(&account_id) {
-                        s.marked.clone()
-                    } else {
-                        Default::default()
-                    },
-                    selected: if s.marked.contains(&account_id) {
-                        s.selected.and_then(|position| {
-                            s.visible()
-                                .get(position)
-                                .map(|index| s.data.accounts[*index].account_id.clone())
-                        })
-                    } else {
-                        Some(account_id.clone())
-                    },
-                });
-            }
-            Phase::Move => {
-                let point = drag.window_point();
-                let target = s
-                    .section_bounds
-                    .iter()
-                    .find(|(_, r)| {
-                        point[0] >= r[0]
-                            && point[0] <= r[0] + r[2]
-                            && point[1] >= r[1]
-                            && point[1] <= r[1] + r[3]
+                    Default::default()
+                },
+                selected: if s.marked.contains(&account_id) {
+                    s.selected.and_then(|position| {
+                        s.visible()
+                            .get(position)
+                            .map(|index| s.data.accounts[*index].account_id.clone())
                     })
-                    .map(|(key, _)| section_target(key))
-                    .filter(|target| {
-                        s.dragging.as_ref().is_some_and(|drag| {
-                            s.data
-                                .accounts
-                                .iter()
-                                .filter(|account| drag.ids.contains(&account.account_id))
-                                .any(|account| match target {
-                                    None => !account.pinned,
-                                    Some(group) => {
-                                        account.pinned
-                                            || account.group.as_deref().unwrap_or("") != group
-                                    }
-                                })
-                        })
-                    });
-                if let Some(current) = &mut s.dragging {
-                    current.active |= drag.dx.hypot(drag.dy) > 4.;
-                    current.rect[0] = current.origin[0] + drag.dx;
-                    current.rect[1] = current.origin[1] + drag.dy;
-                    current.pointer = point;
-                    current.target = target;
-                }
+                } else {
+                    Some(account_id.clone())
+                },
+            });
+        }
+        Phase::Move => {
+            let point = drag.window_point();
+            let target = s
+                .section_bounds
+                .iter()
+                .find(|(_, r)| {
+                    point[0] >= r[0]
+                        && point[0] <= r[0] + r[2]
+                        && point[1] >= r[1]
+                        && point[1] <= r[1] + r[3]
+                })
+                .map(|(key, _)| section_target(key))
+                .filter(|target| {
+                    s.dragging.as_ref().is_some_and(|drag| {
+                        s.data
+                            .accounts
+                            .iter()
+                            .filter(|account| drag.ids.contains(&account.account_id))
+                            .any(|account| match target {
+                                None => !account.pinned,
+                                Some(group) => {
+                                    account.pinned
+                                        || account.group.as_deref().unwrap_or("") != group
+                                }
+                            })
+                    })
+                });
+            if let Some(current) = &mut s.dragging {
+                current.active |= drag.dx.hypot(drag.dy) > 4.;
+                current.rect[0] = current.origin[0] + drag.dx;
+                current.rect[1] = current.origin[1] + drag.dy;
+                current.pointer = point;
+                current.target = target;
             }
-            Phase::Up => {
-                if let Some(current) = s.dragging.take()
-                    && current.active
+        }
+        Phase::Up => {
+            if let Some(current) = s.dragging.take()
+                && current.active
+            {
+                s.suppress_account_press = true;
+                s.marked = current.marked;
+                s.selected = current
+                    .selected
+                    .as_deref()
+                    .and_then(|id| s.account_position(id));
+                s.inspect();
+                if !drag.cancelled()
+                    && let Some(target) = current.target
                 {
-                    s.suppress_account_press = true;
-                    s.marked = current.marked;
-                    s.selected = current
-                        .selected
-                        .as_deref()
-                        .and_then(|id| s.account_position(id));
-                    s.inspect();
-                    if !drag.cancelled()
-                        && let Some(target) = current.target
-                    {
-                        apply_drop(s, &current.ids, target);
-                    }
-                    tx.focus("account-list", false);
+                    apply_drop(s, &current.ids, target);
                 }
+                tx.focus("account-list", false);
             }
-        })
+        }
+    })
 }
 
 fn apply_drop(s: &mut Sesh, ids: &[String], target: Option<String>) {
@@ -1184,61 +1194,31 @@ fn apply_drop(s: &mut Sesh, ids: &[String], target: Option<String>) {
     }
 }
 
-fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
-    let entries = s.entries();
-    let show_expiry = s
-        .data
-        .credentials
-        .iter()
-        .any(|credential| Some(&credential.session_name) == s.data.session.as_ref());
+fn account_list(s: &Sesh, now_ts: i64, c: &crate::theme::Colors) -> El {
+    let sections = s.list_sections();
+    let list_version = s.list_version();
+    let show_expiry = s.index.has_session_credentials;
     let (height, gap) = (LIST_ROW_HEIGHT, LIST_ROW_GAP);
     let mut content = col().key("account-rows").w_full().gap(6.);
-    let mut sections: Vec<AccountSection> = vec![];
-    let mut position = 0;
-    for entry in entries.iter().cloned() {
-        match entry {
-            Entry::Heading {
-                group,
-                count,
-                collapsed,
-            } => sections.push(AccountSection {
-                group,
-                heading: Some((count, collapsed)),
-                accounts: vec![],
-            }),
-            Entry::Account(index) => {
-                if sections.is_empty() {
-                    sections.push(AccountSection {
-                        group: Some(String::new()),
-                        heading: None,
-                        accounts: vec![],
-                    });
-                }
-                if let Some(section) = sections.last_mut() {
-                    section.accounts.push((position, index));
-                }
-                position += 1;
-            }
-        }
-    }
+    let has_accounts = sections.iter().any(|section| !section.accounts.is_empty());
     for AccountSection {
         group,
         heading,
         accounts,
-    } in sections
+    } in sections.iter()
     {
-        let section = section_key(&group);
+        let section = section_key(group);
         let target = s
             .dragging
             .as_ref()
-            .is_some_and(|drag| drag.active && drag.target.as_ref() == Some(&group));
+            .is_some_and(|drag| drag.active && drag.target.as_ref() == Some(group));
         let mut block = col()
             .key(format!("section-{section}"))
             .w_full()
             .radius(7.)
             .gap(6.)
             .border(1., if target { c.accent } else { Color::TRANSPARENT });
-        if let Some((count, collapsed)) = heading {
+        if let Some((count, collapsed)) = *heading {
             let title = match group.as_deref() {
                 None => "Favorites",
                 Some("") => "Other accounts",
@@ -1253,7 +1233,7 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
                 .child(small(if collapsed { "›" } else { "⌄" }, c.muted))
                 .child(text(title).font(TextStyle::new(12., 600.)).color(c.muted))
                 .child(small(count.to_string(), c.muted));
-            if let Some(group) = &group {
+            if let Some(group) = group {
                 let toggle = group.clone();
                 header = header
                     .role("button")
@@ -1279,8 +1259,8 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
             }
             block = block.child(header);
         }
-        let accounts = Rc::new(accounts);
-        let keys = accounts.clone();
+        let accounts = Rc::clone(accounts);
+        let keys = Rc::clone(&accounts);
         let colors = *c;
         let rows = col()
             .key(format!("rows-{section}"))
@@ -1290,17 +1270,27 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
                 spring: rune::Spring::NONE,
                 ..Default::default()
             })
-            .virtual_rows(
+            .virtual_rows_version(list_version)
+            .virtual_rows_key_with(
                 accounts.len(),
                 height + gap,
-                move |s: &Sesh, index| {
-                    Cow::Owned(Sesh::account_row_key(
-                        &s.data.accounts[keys[index].1].account_id,
-                    ))
+                move |s: &Sesh, index, emit| {
+                    let id = &s.data.accounts[keys[index].1].account_id;
+                    let mut buf = [0u8; 40];
+                    let mut cursor = std::io::Cursor::new(&mut buf[..]);
+                    if write!(cursor, "account-{id}").is_ok() {
+                        let len = cursor.position() as usize;
+                        if let Ok(key) = std::str::from_utf8(&buf[..len]) {
+                            emit(key);
+                            return;
+                        }
+                    }
+                    let owned = Sesh::account_row_key(id);
+                    emit(&owned);
                 },
                 move |s: &Sesh, index| {
                     let (position, account) = accounts[index];
-                    account_row(s, position, account, show_expiry, &colors)
+                    account_row(s, position, account, show_expiry, now_ts, &colors)
                 },
             );
         block = block.child(rows);
@@ -1310,7 +1300,7 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
         });
         content = content.child(block);
     }
-    if position == 0 && s.initialized && (s.data.session.is_some() || s.data.sessions.is_empty()) {
+    if !has_accounts && s.initialized && (s.data.session.is_some() || s.data.sessions.is_empty()) {
         content = content.child(
             col()
                 .h(180.)
@@ -1346,10 +1336,59 @@ fn account_list(s: &Sesh, c: &crate::theme::Colors) -> El {
         .child(content)
 }
 
-fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
-    let mut rows = col().w_full().gap(LIST_ROW_GAP);
-    for (position, index) in s.visible().iter().copied().enumerate() {
-        let credential = &s.data.credentials[index];
+fn credential_row(
+    s: &Sesh,
+    position: usize,
+    index: usize,
+    now_ts: i64,
+    c: &crate::theme::Colors,
+) -> El {
+    let credential = &s.data.credentials[index];
+    let selected = if s.marked_credentials.is_empty() {
+        s.selected == Some(position)
+    } else {
+        s.marked_credentials
+            .contains(&Sesh::credential_key(credential))
+    };
+    let account_name = if credential.account_name.trim().is_empty() {
+        &credential.account_id
+    } else {
+        &credential.account_name
+    };
+    account_columns(
+        list_row(),
+        account_name,
+        &credential.account_id,
+        Some(&credential.profile_name),
+        if selected { c.selected_text } else { c.text },
+        c,
+    )
+    .key(format!("account-{position}"))
+    .fill(if selected {
+        c.selection
+    } else {
+        Color::TRANSPARENT
+    })
+    .hover(c.text.alpha(0.035))
+    .role("row")
+    .label(format!(
+        "{account_name}, profile {}",
+        credential.profile_name
+    ))
+    .focus_selected(selected)
+    .focusable(true)
+    .focus_ring(2., -2., c.accent)
+    .child(
+        list_cell(&credential.role_name, SMALL, c.muted)
+            .w(0.)
+            .grow(1.),
+    )
+    .child(credential_expiry(s.credential_expiration(index), now_ts, c))
+    .on_press(move |s: &mut Sesh, tx: &mut Tx| s.select_account(position, tx))
+    .on_secondary_press(move |s: &mut Sesh, point, _| {
+        let Some(credential) = s.data.credentials.get(index) else {
+            return;
+        };
         let key = Sesh::credential_key(credential);
         let items = vec![
             (
@@ -1364,63 +1403,56 @@ fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
                 "Copy account name".into(),
                 Command::CopyText(credential.account_name.clone()),
             ),
-            (
-                "Clear credential…".into(),
-                Command::ClearCredential(key.clone()),
-            ),
+            ("Clear credential…".into(), Command::ClearCredential(key)),
         ];
-        let selected = if s.marked_credentials.is_empty() {
-            s.selected == Some(position)
-        } else {
-            s.marked_credentials.contains(&key)
-        };
-        let account_name = if credential.account_name.trim().is_empty() {
-            &credential.account_id
-        } else {
-            &credential.account_name
-        };
-        rows = rows.child(
-            account_columns(
-                list_row(),
-                account_name,
-                &credential.account_id,
-                Some(&credential.profile_name),
-                if selected { c.selected_text } else { c.text },
-                c,
-            )
-            .key(format!("account-{position}"))
-            .fill(if selected {
-                c.selection
-            } else {
-                Color::TRANSPARENT
-            })
-            .hover(c.text.alpha(0.035))
-            .role("row")
-            .label(format!(
-                "{account_name}, profile {}",
-                credential.profile_name
-            ))
-            .focus_selected(selected)
-            .focusable(true)
-            .focus_ring(2., -2., c.accent)
-            .child(
-                list_cell(&credential.role_name, SMALL, c.muted)
-                    .w(0.)
-                    .grow(1.),
-            )
-            .child(credential_expiry(&credential.expiration, c))
-            .on_press(move |s: &mut Sesh, tx: &mut Tx| s.select_account(position, tx))
-            .on_secondary_press(move |s: &mut Sesh, point, _| {
-                s.context_menu = Some(ContextMenu {
-                    point,
-                    anchor: None,
-                    items: items.clone(),
+        s.context_menu = Some(ContextMenu {
+            point,
+            anchor: None,
+            items,
+        });
+    })
+}
+
+fn credentials_list(s: &Sesh, now_ts: i64, c: &crate::theme::Colors) -> El {
+    let visible = Rc::new(s.visible().clone());
+    let list_version = s.list_version();
+    let colors = *c;
+    let mut container = col().w_full().gap(LIST_ROW_GAP);
+    if !visible.is_empty() {
+        container = container.child(
+            col()
+                .key("credential-rows")
+                .w_full()
+                .gap(LIST_ROW_GAP)
+                .growth(rune::GrowthSpec {
+                    spring: rune::Spring::NONE,
+                    ..Default::default()
                 })
-            }),
+                .virtual_rows_version(list_version)
+                .virtual_rows_key_with(
+                    visible.len(),
+                    LIST_ROW_HEIGHT + LIST_ROW_GAP,
+                    |_s: &Sesh, position, emit| {
+                        let mut buf = [0u8; 32];
+                        let mut cursor = std::io::Cursor::new(&mut buf[..]);
+                        if write!(cursor, "account-{position}").is_ok() {
+                            let len = cursor.position() as usize;
+                            if let Ok(key) = std::str::from_utf8(&buf[..len]) {
+                                emit(key);
+                                return;
+                            }
+                        }
+                        let owned = format!("account-{position}");
+                        emit(&owned);
+                    },
+                    move |s: &Sesh, position| {
+                        credential_row(s, position, visible[position], now_ts, &colors)
+                    },
+                ),
         );
     }
     if s.data.credentials.is_empty() {
-        rows = rows.child(
+        container = container.child(
             col()
                 .h(200.)
                 .center()
@@ -1434,10 +1466,10 @@ fn credentials_list(s: &Sesh, c: &crate::theme::Colors) -> El {
         .scroll(ScrollSpec {
             stick_bottom: false,
         })
-        .child(rows)
+        .child(container)
 }
 
-fn workspace(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
+fn workspace(s: &Sesh, now_ts: i64, k: &Kit, c: &crate::theme::Colors) -> El {
     let search = TextInput::new(&s.search)
         .width(None)
         .text_style(BODY)
@@ -1496,9 +1528,9 @@ fn workspace(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> El {
         })
         .child(search)
         .child(if s.screen == Screen::Credentials {
-            credentials_list(s, c)
+            credentials_list(s, now_ts, c)
         } else {
-            account_list(s, c)
+            account_list(s, now_ts, c)
         })
 }
 
@@ -1517,16 +1549,24 @@ fn access_set_actions(name: &str) -> Vec<(String, Command)> {
 
 fn assume_set_button(s: &Sesh, key: &str, name: &str, c: &crate::theme::Colors) -> El {
     let enabled = s.can_assume_access_set(name);
-    icon_button(
+    let color = if enabled {
+        c.muted
+    } else {
+        c.muted.alpha(c.muted.a * 0.4)
+    };
+    let control = colored_icon_button(
         key,
         &format!("Assume access set {name}"),
         &ASSUME_SET,
         Command::AssumeAccessSet(name.into()),
+        color,
         c,
-    )
-    .disabled(!enabled)
-    .focusable(enabled)
-    .opacity(if enabled { 1. } else { 0.4 })
+    );
+    if enabled {
+        control
+    } else {
+        control.disabled(true).focusable(false).inert()
+    }
 }
 
 fn access_set_workspace(
@@ -1911,12 +1951,12 @@ fn bulk_account_actions(
             .justify_start()
     };
     let favorite_button = |key, title, pinned, glyph| {
-        let control = action(key, title, Command::Pin(pinned), glyph);
-        if targets.iter().all(|account| account.pinned == pinned) {
-            control.disabled(true).inert().opacity(0.4)
-        } else {
-            control
-        }
+        let disabled = targets.iter().all(|account| account.pinned == pinned);
+        button_with_icon_state(key, title, Command::Pin(pinned), Some(glyph), disabled, c)
+            .w(0.)
+            .grow(1.)
+            .min_w(0.)
+            .justify_start()
     };
 
     col()
@@ -2241,11 +2281,14 @@ fn inspector(
                             },
                             &PREFERRED_ROLE,
                             Command::PreferRole,
-                            if preferred { c.accent } else { c.muted },
+                            if preferred {
+                                c.accent
+                            } else {
+                                c.muted.alpha(c.muted.a * 0.75)
+                            },
                             c,
                         )
-                        .disabled(!role_selected || preferred || s.busy())
-                        .opacity(if preferred { 1. } else { 0.75 }),
+                        .disabled(!role_selected || preferred || s.busy()),
                     ),
             ),
         );
@@ -3165,7 +3208,8 @@ fn palette(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
     }
     let commands = s.commands();
     let mut results = col().key("command-rows").w_full().padding(6.).gap(2.);
-    for (index, (title, command)) in commands.into_iter().enumerate() {
+    for (index, (title, command)) in commands.iter().enumerate() {
+        let command = command.clone();
         results = results.child(
             row()
                 .key(format!("command-{index}"))
@@ -3181,10 +3225,10 @@ fn palette(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
                 })
                 .hover(c.text.alpha(0.05))
                 .role("button")
-                .label(&title)
+                .label(title)
                 .focusable(true)
                 .child(
-                    text(title)
+                    text(title.as_str())
                         .font(TextStyle::new(14., 500.))
                         .color(c.text)
                         .truncate(),
@@ -3207,12 +3251,16 @@ fn palette(s: &Sesh, k: &Kit, c: &crate::theme::Colors) -> Option<El> {
         .on_key(|s: &mut Sesh, event, tx| {
             match event.key {
                 Key::Down => {
-                    s.command_selected =
-                        (s.command_selected + 1).min(s.commands().len().saturating_sub(1))
+                    let max = s.commands().len().saturating_sub(1);
+                    s.command_selected = (s.command_selected + 1).min(max);
                 }
                 Key::Up => s.command_selected = s.command_selected.saturating_sub(1),
                 Key::Enter => {
-                    if let Some((_, command)) = s.commands().get(s.command_selected).cloned() {
+                    let selected = s
+                        .commands()
+                        .get(s.command_selected)
+                        .map(|(_, command)| command.clone());
+                    if let Some(command) = selected {
                         s.dispatch(command, tx);
                     }
                 }
@@ -3346,9 +3394,12 @@ fn pane_separator(
 
 pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
     let system_dark = cx.system_dark();
-    let dark = s.appearance.dark(system_dark);
-    let c = s.appearance.colors(system_dark);
-    let k = s.appearance.kit_with_colors(system_dark, c);
+    let theme = s.cached_theme(system_dark);
+    let dark = theme.dark;
+    let c = theme.colors;
+    let k = &theme.kit;
+    let theme_fingerprint = theme.fingerprint;
+    let now_ts = chrono::Utc::now().timestamp();
     if let Some(window) = &s.window {
         platform::apply_window_appearance(
             window,
@@ -3408,21 +3459,24 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
             .pin(Some(0.), Some(0.), Some(0.), Some(0.))
             .fill(c.background.alpha(1. - s.appearance.translucency / 100.)),
     );
+    let mut sidebar_viewport = col()
+        .key("sidebar-viewport")
+        .w(if open { s.appearance.sidebar_width } else { 0. })
+        .h_full()
+        .min_w(0.)
+        .clip_soft(0.0)
+        .motion(rune::tok::motion::SNAPPY)
+        .motion_snaps()
+        .child(sidebar(s, cx, theme_fingerprint, &c));
+    if !open {
+        sidebar_viewport = sidebar_viewport.a11y_hidden();
+    }
     let mut body = row()
         .key("workspace")
         .motion(rune::tok::motion::SNAPPY)
         .grow(1.)
         .min_h(0.)
-        .child(
-            col()
-                .key("sidebar-viewport")
-                .w(if open { s.appearance.sidebar_width } else { 0. })
-                .h_full()
-                .min_w(0.)
-                .clip_rounded(0.)
-                .motion(rune::tok::motion::SNAPPY)
-                .child(sidebar(s, cx, &c)),
-        )
+        .child(sidebar_viewport)
         .children(open.then(|| {
             pane_separator(
                 "sidebar-resize",
@@ -3436,53 +3490,52 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
         }));
     if s.initialized {
         body = match s.screen {
-            Screen::Settings => body.child(settings(s, &k, &mut layers, &c)),
+            Screen::Settings => body.child(settings(s, k, &mut layers, &c)),
             Screen::AccessSets => body.child(access_set_workspace(
                 s,
                 cx,
                 access_set_list_width,
                 (ACCESS_SET_LIST_MIN_WIDTH, access_set_list_max),
-                &k,
+                k,
                 &c,
             )),
-            _ => body.child(workspace(s, &k, &c)).child(inspector(
+            _ => body.child(workspace(s, now_ts, k, &c)).child(inspector(
                 s,
                 cx,
                 inspector_width,
                 (INSPECTOR_MIN_WIDTH, inspector_max),
-                &k,
+                k,
                 &mut layers,
                 &c,
             )),
         };
     }
-    let default = s
-        .data
-        .credentials
-        .iter()
-        .find(|credential| credential.is_default)
-        .map(|credential| {
-            format!(
-                "Default: {} · {}",
-                credential.account_name, credential.role_name
-            )
-        })
-        .unwrap_or_else(|| "No default credentials".into());
-    let status = row()
-        .key("status-bar")
-        .w_full()
-        .h(STATUS_HEIGHT)
-        .px(14.)
-        .center_y()
-        .gap(12.)
-        .children(s.initialized.then(|| small(default, c.muted)))
-        .child(el().grow(1.))
-        .child(
-            small(&s.message, if s.error { c.danger } else { c.muted }).role(if s.error {
-                "alert"
-            } else {
-                "status"
-            }),
+    let default_label = s.default_credential_label();
+    let status =
+        rune::memo::memo(
+            "status-bar-pane",
+            (
+                theme_fingerprint,
+                s.initialized,
+                default_label,
+                s.message.as_str(),
+                s.error,
+            ),
+            || {
+                row()
+                    .key("status-bar")
+                    .w_full()
+                    .h(STATUS_HEIGHT)
+                    .px(14.)
+                    .center_y()
+                    .gap(12.)
+                    .children(s.initialized.then(|| small(default_label, c.muted)))
+                    .child(el().grow(1.))
+                    .child(
+                        small(&s.message, if s.error { c.danger } else { c.muted })
+                            .role(if s.error { "alert" } else { "status" }),
+                    )
+            },
         );
     let root = col()
         .key("root")
@@ -3493,12 +3546,12 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
         .child(divider(c.border))
         .child(status)
         .child(toolbar(s, cx, toolbar_pane_width, &c));
-    context_menu(s, cx, &k, &mut layers);
+    context_menu(s, cx, k, &mut layers);
     let mut form_layers = vec![];
-    layers.extend(form(s, &k, &mut form_layers, &c));
+    layers.extend(form(s, k, &mut form_layers, &c));
     layers.extend(form_layers);
-    layers.extend(login(s, &k, &c, dark));
-    layers.extend(palette(s, &k, &c));
+    layers.extend(login(s, k, &c, dark));
+    layers.extend(palette(s, k, &c));
     if let Some(drag) = &s.dragging
         && drag.active
     {

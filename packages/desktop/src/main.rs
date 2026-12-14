@@ -12,16 +12,19 @@ mod updater_install;
 mod updater_release;
 mod window_state;
 
-use rune::{App, AppSpec, Key, KeyEvent, TextEdit, Tx, Waker};
+use rune::{App, AppSpec, Key, KeyEvent, TextEdit, Tx, Waker, WindowEvent, WindowGeometry};
 use rune_kit::{ComboboxState, ShortcutRecorderState};
 use sdk::{Account, Credential, Snapshot};
 use serde_json::{Value, json};
 use std::cell::{Ref, RefCell};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Duration;
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Screen {
     Accounts,
     Credentials,
@@ -261,33 +264,66 @@ struct AccountDrag {
 struct DataIndex {
     account_search: Vec<String>,
     credential_search: Vec<String>,
+    credential_expirations: Vec<Option<i64>>,
+    preferred_credentials: HashMap<String, usize>,
+    has_session_credentials: bool,
+    default_credential_label: String,
     groups: Vec<String>,
+}
+
+pub(crate) struct AccountSection {
+    pub(crate) group: Option<String>,
+    pub(crate) heading: Option<(usize, bool)>,
+    pub(crate) accounts: Rc<Vec<(usize, usize)>>,
 }
 
 struct ListProjection {
     valid: bool,
+    version: u64,
     screen: Screen,
     query: String,
     entries: Vec<Entry>,
     visible: Vec<usize>,
+    sections: Vec<AccountSection>,
+    account_positions: HashMap<String, usize>,
 }
 
 impl Default for ListProjection {
     fn default() -> Self {
         Self {
             valid: false,
+            version: 0,
             screen: Screen::Accounts,
             query: String::new(),
             entries: vec![],
             visible: vec![],
+            sections: vec![],
+            account_positions: HashMap::new(),
         }
     }
+}
+
+struct CommandCatalogEntry {
+    label: String,
+    label_lower: String,
+    command: Command,
+}
+
+#[derive(Default)]
+struct CommandProjection {
+    valid: bool,
+    catalog_fingerprint: u64,
+    query: String,
+    catalog: Vec<CommandCatalogEntry>,
+    filtered: Vec<(String, Command)>,
 }
 
 struct Sesh {
     data: Snapshot,
     index: DataIndex,
     list: RefCell<ListProjection>,
+    command_cache: RefCell<CommandProjection>,
+    theme_cache: RefCell<Option<theme::CachedTheme>>,
     initialized: bool,
     screen: Screen,
     access_sets: access_sets::AccessSets,
@@ -339,9 +375,12 @@ struct Sesh {
     updates: update::Updates,
     clock: f64,
     refresh_due: f64,
+    deferred_refresh_pending: bool,
+    window_focused: bool,
     window: Option<rune::WindowHandle>,
     application: Option<rune::AppHandle<Sesh>>,
-    geometry_due: f64,
+    geometry_dirty: bool,
+    geometry_save_due: Option<f64>,
     initial_width: f32,
     preview: bool,
 }
@@ -352,6 +391,8 @@ impl Default for Sesh {
             data: Snapshot::default(),
             index: DataIndex::default(),
             list: RefCell::new(ListProjection::default()),
+            command_cache: RefCell::new(CommandProjection::default()),
+            theme_cache: RefCell::new(None),
             initialized: false,
             screen: Screen::Accounts,
             access_sets: access_sets::AccessSets::default(),
@@ -412,9 +453,12 @@ impl Default for Sesh {
             updates: update::Updates::default(),
             clock: 0.,
             refresh_due: 30.,
+            deferred_refresh_pending: false,
+            window_focused: true,
             window: None,
             application: None,
-            geometry_due: 0.,
+            geometry_dirty: false,
+            geometry_save_due: None,
             initial_width: 1200.,
             preview: false,
         }
@@ -1323,6 +1367,21 @@ impl Sesh {
         }
     }
 
+    fn cached_theme(&self, system_dark: bool) -> Ref<'_, theme::CachedTheme> {
+        let fingerprint = self.appearance.theme_fingerprint(system_dark);
+        let stale = self
+            .theme_cache
+            .borrow()
+            .as_ref()
+            .is_none_or(|cached| cached.fingerprint != fingerprint);
+        if stale {
+            *self.theme_cache.borrow_mut() = Some(self.appearance.resolve_cached(system_dark));
+        }
+        Ref::map(self.theme_cache.borrow(), |cached| {
+            cached.as_ref().expect("theme cache initialized")
+        })
+    }
+
     fn rebuild_index(&mut self) {
         self.index.account_search = self
             .data
@@ -1356,6 +1415,47 @@ impl Sesh {
                 .to_lowercase()
             })
             .collect();
+        self.index.credential_expirations = self
+            .data
+            .credentials
+            .iter()
+            .map(|credential| {
+                chrono::DateTime::parse_from_rfc3339(&credential.expiration)
+                    .ok()
+                    .map(|time| time.timestamp())
+            })
+            .collect();
+        let mut preferred = HashMap::new();
+        for (index, credential) in self.data.credentials.iter().enumerate() {
+            if Some(&credential.session_name) != self.data.session.as_ref() {
+                continue;
+            }
+            match preferred.get(&credential.account_id).copied() {
+                None => {
+                    preferred.insert(credential.account_id.clone(), index);
+                }
+                Some(existing)
+                    if credential.is_default && !self.data.credentials[existing].is_default =>
+                {
+                    preferred.insert(credential.account_id.clone(), index);
+                }
+                _ => {}
+            }
+        }
+        self.index.has_session_credentials = !preferred.is_empty();
+        self.index.preferred_credentials = preferred;
+        self.index.default_credential_label = self
+            .data
+            .credentials
+            .iter()
+            .find(|credential| credential.is_default)
+            .map(|credential| {
+                format!(
+                    "Default: {} · {}",
+                    credential.account_name, credential.role_name
+                )
+            })
+            .unwrap_or_else(|| "No default credentials".into());
         let mut groups: Vec<_> = self
             .data
             .accounts
@@ -1370,6 +1470,26 @@ impl Sesh {
         self.invalidate_list();
     }
 
+    fn credential_expiration(&self, index: usize) -> Option<i64> {
+        self.index
+            .credential_expirations
+            .get(index)
+            .copied()
+            .flatten()
+    }
+
+    fn preferred_credential_index(&self, account_id: &str) -> Option<usize> {
+        self.index.preferred_credentials.get(account_id).copied()
+    }
+
+    fn default_credential_label(&self) -> &str {
+        if self.index.default_credential_label.is_empty() {
+            "No default credentials"
+        } else {
+            &self.index.default_credential_label
+        }
+    }
+
     fn invalidate_list(&self) {
         self.list.borrow_mut().valid = false;
     }
@@ -1380,6 +1500,7 @@ impl Sesh {
             !list.valid || list.screen != self.screen || list.query != self.search.text
         };
         if rebuild {
+            let next_version = self.list.borrow().version.wrapping_add(1);
             let query = self.search.text.to_lowercase();
             let words: Vec<_> = query.split_whitespace().collect();
             let search: &[String] = match self.screen {
@@ -1407,19 +1528,58 @@ impl Sesh {
             } else {
                 matches.into_iter().map(Entry::Account).collect()
             };
-            let visible = entries
-                .iter()
-                .filter_map(|entry| match entry {
-                    Entry::Account(index) => Some(*index),
-                    _ => None,
-                })
-                .collect();
+            let mut visible = Vec::new();
+            let mut grouped_sections: Vec<AccountSection> = Vec::new();
+            let mut pending_accounts: Vec<Vec<(usize, usize)>> = Vec::new();
+            let mut account_positions = HashMap::new();
+            let mut position = 0usize;
+            for entry in &entries {
+                match entry {
+                    Entry::Heading {
+                        group,
+                        count,
+                        collapsed,
+                    } => {
+                        grouped_sections.push(AccountSection {
+                            group: group.clone(),
+                            heading: Some((*count, *collapsed)),
+                            accounts: Rc::new(Vec::new()),
+                        });
+                        pending_accounts.push(Vec::new());
+                    }
+                    Entry::Account(index) => {
+                        visible.push(*index);
+                        if self.screen == Screen::Accounts {
+                            if grouped_sections.is_empty() {
+                                grouped_sections.push(AccountSection {
+                                    group: Some(String::new()),
+                                    heading: None,
+                                    accounts: Rc::new(Vec::new()),
+                                });
+                                pending_accounts.push(Vec::new());
+                            }
+                            if let Some(bucket) = pending_accounts.last_mut() {
+                                bucket.push((position, *index));
+                            }
+                            account_positions
+                                .insert(self.data.accounts[*index].account_id.clone(), position);
+                        }
+                        position += 1;
+                    }
+                }
+            }
+            for (section, bucket) in grouped_sections.iter_mut().zip(pending_accounts) {
+                section.accounts = Rc::new(bucket);
+            }
             *self.list.borrow_mut() = ListProjection {
                 valid: true,
+                version: next_version,
                 screen: self.screen,
                 query: self.search.text.clone(),
                 entries,
                 visible,
+                sections: grouped_sections,
+                account_positions,
             };
         }
         self.list.borrow()
@@ -1427,6 +1587,14 @@ impl Sesh {
 
     fn entries(&self) -> Ref<'_, Vec<Entry>> {
         Ref::map(self.projection(), |list| &list.entries)
+    }
+
+    fn list_sections(&self) -> Ref<'_, Vec<AccountSection>> {
+        Ref::map(self.projection(), |list| &list.sections)
+    }
+
+    fn list_version(&self) -> u64 {
+        self.projection().version
     }
 
     fn visible(&self) -> Ref<'_, Vec<usize>> {
@@ -1437,9 +1605,7 @@ impl Sesh {
         if self.screen != Screen::Accounts {
             return None;
         }
-        self.visible()
-            .iter()
-            .position(|index| self.data.accounts[*index].account_id == id)
+        self.projection().account_positions.get(id).copied()
     }
 
     fn account_row_key(id: &str) -> String {
@@ -1690,6 +1856,7 @@ impl Sesh {
             self.previous_account_id = self.account.take().map(|account| account.account_id);
         }
         self.screen = screen;
+        tx.request_cold_trim();
         if screen == Screen::Accounts
             && let Some(id) = self.previous_account_id.take()
             && let Some(account) = self
@@ -1758,6 +1925,7 @@ impl Sesh {
             return;
         }
         self.reset_search(tx);
+        tx.request_cold_trim();
         let selected = self
             .account
             .take()
@@ -2348,7 +2516,45 @@ impl Sesh {
         }
     }
 
-    fn commands(&self) -> Vec<(String, Command)> {
+    fn command_catalog_fingerprint(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        self.screen.hash(&mut hasher);
+        self.appearance.sidebar_visible.hash(&mut hasher);
+        self.updates.can_check().hash(&mut hasher);
+        self.updates.can_install().hash(&mut hasher);
+        if let Some(release) = &self.updates.available {
+            release.version.hash(&mut hasher);
+            release.command.is_some().hash(&mut hasher);
+        }
+        if self.screen == Screen::AccessSets {
+            self.access_sets.selected.hash(&mut hasher);
+            if let Some(selected) = self.access_sets.selected.as_deref() {
+                self.can_assume_access_set(selected).hash(&mut hasher);
+            }
+        }
+        self.data.sessions.len().hash(&mut hasher);
+        for session in &self.data.sessions {
+            session.name.hash(&mut hasher);
+            session.authenticated.hash(&mut hasher);
+        }
+        self.appearance.themes.hash(&mut hasher);
+        self.data.session.hash(&mut hasher);
+        self.authenticated().hash(&mut hasher);
+        self.marked.len().hash(&mut hasher);
+        self.account
+            .as_ref()
+            .map(|a| &a.account_id)
+            .hash(&mut hasher);
+        self.role.hash(&mut hasher);
+        self.preferences_dirty().hash(&mut hasher);
+        self.groups().hash(&mut hasher);
+        self.credential().is_some().hash(&mut hasher);
+        self.marked_credentials.len().hash(&mut hasher);
+        self.selected.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn build_command_catalog(&self) -> Vec<CommandCatalogEntry> {
         let mut commands = vec![
             ("Add SSO session…".into(), Command::NewSession),
             ("Show accounts".into(), Command::Accounts),
@@ -2491,13 +2697,45 @@ impl Sesh {
                 Command::RemoveSelectedCredentials,
             ));
         }
-        let query = self.command_search.text.to_lowercase();
-        commands.retain(|(label, _)| {
-            query
-                .split_whitespace()
-                .all(|part| label.to_lowercase().contains(part))
-        });
         commands
+            .into_iter()
+            .map(|(label, command)| {
+                let label_lower = label.to_lowercase();
+                CommandCatalogEntry {
+                    label,
+                    label_lower,
+                    command,
+                }
+            })
+            .collect()
+    }
+
+    fn commands(&self) -> Ref<'_, Vec<(String, Command)>> {
+        let fingerprint = self.command_catalog_fingerprint();
+        let (rebuild_catalog, rebuild_filter) = {
+            let cache = self.command_cache.borrow();
+            let cat = !cache.valid || cache.catalog_fingerprint != fingerprint;
+            let flt = cat || cache.query != self.command_search.text;
+            (cat, flt)
+        };
+        if rebuild_filter {
+            let mut cache = self.command_cache.borrow_mut();
+            if rebuild_catalog {
+                cache.catalog = self.build_command_catalog();
+                cache.catalog_fingerprint = fingerprint;
+            }
+            let query = self.command_search.text.to_lowercase();
+            let parts: Vec<&str> = query.split_whitespace().collect();
+            cache.filtered = cache
+                .catalog
+                .iter()
+                .filter(|entry| parts.iter().all(|part| entry.label_lower.contains(part)))
+                .map(|entry| (entry.label.clone(), entry.command.clone()))
+                .collect();
+            cache.query = self.command_search.text.clone();
+            cache.valid = true;
+        }
+        Ref::map(self.command_cache.borrow(), |cache| &cache.filtered)
     }
 }
 
@@ -2601,21 +2839,30 @@ fn poll(state: &mut Sesh, clock: f64, tx: &mut Tx) -> bool {
             changed = true;
         }
     }
-    if clock >= state.refresh_due && !state.preview && !state.updates.restarting {
-        state.refresh_due = clock + 30.;
-        if !state.busy() && !state.modal() {
-            if state.initialized {
-                state.request("snapshot", json!({"name": state.data.session}));
-            } else {
-                state.request("desktopStartup", json!({}));
+    if !state.preview
+        && !state.updates.restarting
+        && (clock >= state.refresh_due || (state.deferred_refresh_pending && state.window_focused))
+    {
+        if state.window_focused {
+            state.deferred_refresh_pending = false;
+            state.refresh_due = clock + 30.;
+            if !state.busy() && !state.modal() {
+                if state.initialized {
+                    state.request("snapshot", json!({"name": state.data.session}));
+                } else {
+                    state.request("desktopStartup", json!({}));
+                }
+                if state.screen == Screen::AccessSets {
+                    state.request("listAccessSets", json!({}));
+                }
             }
-            if state.screen == Screen::AccessSets {
-                state.request("listAccessSets", json!({}));
-            }
+        } else {
+            state.deferred_refresh_pending = true;
         }
     }
-    if clock >= state.geometry_due {
-        state.geometry_due = clock + 0.5;
+    if state.geometry_dirty && state.geometry_save_due.is_some_and(|due| clock >= due) {
+        state.geometry_dirty = false;
+        state.geometry_save_due = None;
         if !state.preview
             && let Some(window) = &state.window
         {
@@ -2623,8 +2870,94 @@ fn poll(state: &mut Sesh, clock: f64, tx: &mut Tx) -> bool {
         }
     }
     changed |= state.poll_updates(tx);
-    tx.wake_after(Duration::from_millis(500));
+    if let Some(due) = next_poll_due(state) {
+        let wait = (due - clock).max(0.01);
+        tx.wake_after(Duration::from_secs_f64(wait));
+    }
     changed
+}
+
+fn next_poll_due(state: &Sesh) -> Option<f64> {
+    let mut earliest: Option<f64> = None;
+    let mut consider = |due: f64| {
+        earliest = Some(earliest.map_or(due, |current| current.min(due)));
+    };
+    if let Some((_, until)) = &state.bulk_copy_notice {
+        consider(*until);
+    }
+    for pending in state.preferences.values() {
+        consider(pending.due);
+    }
+    if let Some(due) = state.appearance_due {
+        consider(due);
+    }
+    if state.geometry_dirty
+        && let Some(due) = state.geometry_save_due
+    {
+        consider(due);
+    }
+    if !state.preview && !state.updates.restarting && state.window_focused {
+        consider(state.refresh_due);
+    }
+    if !state.preview
+        && let Some(due) = state.updates.next_due(state.window_focused)
+    {
+        consider(due);
+    }
+    earliest
+}
+
+fn schedule_geometry_save(state: &mut Sesh, tx: &mut Tx) {
+    if state.preview {
+        return;
+    }
+    state.geometry_dirty = true;
+    state.geometry_save_due = Some(state.clock + 0.35);
+    tx.wake_after(Duration::from_millis(350));
+}
+
+fn on_window_event(state: &mut Sesh, event: &WindowEvent, tx: &mut Tx) -> bool {
+    match event {
+        WindowEvent::Moved { .. }
+        | WindowEvent::Resized { .. }
+        | WindowEvent::ScaleFactorChanged { .. } => {
+            schedule_geometry_save(state, tx);
+        }
+        WindowEvent::Focused(focused) => {
+            let was_focused = state.window_focused;
+            state.window_focused = *focused;
+            if !focused {
+                if state.geometry_dirty {
+                    state.geometry_dirty = false;
+                    state.geometry_save_due = None;
+                    if !state.preview
+                        && let Some(window) = &state.window
+                    {
+                        window_state::save(window);
+                    }
+                }
+            } else if !was_focused && !state.preview {
+                let needs_wake = state.deferred_refresh_pending
+                    || state.clock >= state.refresh_due
+                    || state
+                        .updates
+                        .next_due(true)
+                        .is_some_and(|due| state.clock >= due);
+                if needs_wake {
+                    tx.wake_after(Duration::ZERO);
+                } else if let Some(due) = next_poll_due(state) {
+                    tx.wake_after(Duration::from_secs_f64((due - state.clock).max(0.01)));
+                }
+            }
+        }
+        _ => {}
+    }
+    false
+}
+
+fn on_window_geometry(state: &mut Sesh, _geometry: WindowGeometry, tx: &mut Tx) -> bool {
+    schedule_geometry_save(state, tx);
+    false
 }
 
 fn on_key(state: &mut Sesh, event: &KeyEvent, tx: &mut Tx) -> bool {
@@ -2661,7 +2994,11 @@ fn on_key(state: &mut Sesh, event: &KeyEvent, tx: &mut Tx) -> bool {
                 state.command_selected = state.command_selected.saturating_sub(1);
             }
             Key::Enter => {
-                if let Some((_, command)) = state.commands().get(state.command_selected).cloned() {
+                let selected = state
+                    .commands()
+                    .get(state.command_selected)
+                    .map(|(_, command)| command.clone());
+                if let Some(command) = selected {
                     state.dispatch(command, tx);
                 }
             }
@@ -2716,6 +3053,7 @@ fn on_key(state: &mut Sesh, event: &KeyEvent, tx: &mut Tx) -> bool {
 }
 
 fn main() {
+    updater_install::maybe_run_apply_update_from_args();
     launch_trace::init();
     rune::prewarm_gpu();
     rune::fast_exit(window_state::finish);
@@ -2832,6 +3170,8 @@ fn main() {
     })
     .titlebar(rune::Titlebar::new(40.))
     .transparent(true)
+    .on_window_event(on_window_event)
+    .on_window_geometry(on_window_geometry)
     .maximized(saved.is_some_and(|state| state.maximized))
     .standard_menus()
     .on_close(|state, _| {
@@ -4626,5 +4966,40 @@ mod tests {
                 .count()
                 < 100
         );
+    }
+
+    #[test]
+    fn idle_poll_schedules_only_real_deadlines_and_defers_refresh_while_unfocused() {
+        let mut state = Sesh {
+            initialized: true,
+            refresh_due: 30.,
+            ..Default::default()
+        };
+        state.updates.supported = false;
+        assert_eq!(next_poll_due(&state), Some(30.));
+
+        let mut tx = Tx::default();
+        assert!(!on_window_event(
+            &mut state,
+            &WindowEvent::Focused(false),
+            &mut tx
+        ));
+        assert!(!state.window_focused);
+        assert_eq!(next_poll_due(&state), None);
+
+        assert!(!poll(&mut state, 35., &mut tx));
+        assert!(state.deferred_refresh_pending);
+        assert!(state.requests.is_empty());
+
+        assert!(!on_window_event(
+            &mut state,
+            &WindowEvent::Focused(true),
+            &mut tx
+        ));
+        assert!(state.window_focused);
+        assert!(!poll(&mut state, 35., &mut tx));
+        assert!(!state.deferred_refresh_pending);
+        assert_eq!(state.refresh_due, 65.);
+        assert_eq!(next_poll_due(&state), Some(65.));
     }
 }
