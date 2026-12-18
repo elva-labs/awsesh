@@ -7,11 +7,12 @@ import fs from "node:fs/promises";
 const launcher = path.join(import.meta.dir, "../script/run-terminal.ts");
 const binary = process.env.AWSESH_CLI_BINARY;
 
-async function runCli(args: string[], env: Record<string, string>) {
+async function runCli(args: string[], env: Record<string, string>, cwd?: string) {
   const command = binary
     ? [path.resolve(binary), ...args]
     : [process.execPath, "run", launcher, ...args];
   const result = Bun.spawn(command, {
+    cwd,
     env,
     stdin: "ignore",
     timeout: 10000,
@@ -583,6 +584,162 @@ describe("CLI", () => {
       expect(badRole.exitCode).toBe(1);
       expect(badRole.stderr).toContain("Role 'NonExistentRole' not found");
       expect(badRole.stderr).toContain("AWSAdministratorAccess");
+    } finally {
+      server.stop(true);
+    }
+  });
+
+  test("discovers awsesh.toml, shares trust across git worktrees, and blocks tampered targets", async () => {
+    const startUrl = "https://repo-org.awsapps.com/start";
+    const expiresAt = new Date(Date.now() + 3600000);
+    const environment = testEnv({ TZ: "UTC" });
+    const tokenKey = createHash("sha256").update(startUrl).digest("hex").slice(0, 16);
+    await Bun.write(path.join(environment.XDG_CONFIG_HOME, "awsesh/sessions/repo-org.json"), JSON.stringify({
+      name: "repo-org",
+      startUrl,
+      ssoRegion: "eu-north-1",
+      defaultRegion: "eu-north-1",
+    }));
+    await Bun.write(path.join(environment.XDG_DATA_HOME, `awsesh/storage/token/${tokenKey}.json`), JSON.stringify({
+      token: "repo-token",
+      startUrl,
+      expiresAt,
+    }));
+
+    // Create a repo with awsesh.toml and a linked git worktree (like an AI agent worktree).
+    const repoDir = path.join(homeDir, "monorepo");
+    const nestedDir = path.join(repoDir, "apps/web");
+    const wtGitDir = path.join(repoDir, ".git/worktrees/agent-1");
+    const worktreeDir = path.join(homeDir, "worktree-agent-1");
+    await fs.mkdir(nestedDir, { recursive: true });
+    await fs.mkdir(wtGitDir, { recursive: true });
+    await fs.mkdir(worktreeDir, { recursive: true });
+    await Bun.write(path.join(wtGitDir, "commondir"), "../..\n");
+    await Bun.write(path.join(worktreeDir, ".git"), `gitdir: ${wtGitDir}\n`);
+
+    const tomlConfig = `
+[defaults]
+start_url = "${startUrl}"
+sso_region = "eu-north-1"
+region = "eu-north-1"
+
+[targets.dev]
+account_id = "123456789012"
+role = "AWSAdministratorAccess"
+
+[targets.prod]
+account_id = "987654321098"
+role = "ReadOnly"
+region = "eu-west-1"
+`;
+    await Bun.write(path.join(repoDir, "awsesh.toml"), tomlConfig);
+    await Bun.write(path.join(worktreeDir, "awsesh.toml"), tomlConfig);
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+        switch (url.pathname) {
+          case "/assignment/accounts":
+            return Response.json({ accountList: [
+              { accountId: "123456789012", accountName: "Apps-Dev" },
+              { accountId: "987654321098", accountName: "Apps-Prod" },
+            ] });
+          case "/assignment/roles":
+            return Response.json({ roleList: [
+              { roleName: "AWSAdministratorAccess" },
+              { roleName: "ReadOnly" },
+            ] });
+          case "/federation/credentials":
+            return Response.json({ roleCredentials: {
+              accessKeyId: `KEY-${url.searchParams.get("role_name")}`,
+              secretAccessKey: "repo-secret",
+              sessionToken: "repo-session-token",
+              expiration: expiresAt.getTime(),
+            } });
+          default:
+            return new Response("Unexpected request", { status: 404 });
+        }
+      },
+    });
+    try {
+      const serviceEnv = testEnv({ AWS_ENDPOINT_URL: server.url.href });
+
+      // Untrusted target fails cleanly in non-TTY mode (headless agent).
+      const untrusted = await runCli(
+        ["exec", "dev", "--", process.execPath, "-e", "console.log('ran')"],
+        serviceEnv,
+        nestedDir,
+      );
+      expect(untrusted.exitCode).toBe(1);
+      expect(untrusted.stderr).toContain("Target 'dev' in awsesh.toml is not trusted yet");
+      expect(untrusted.stderr).toContain("awsesh trust");
+
+      // Inspect trust status as JSON.
+      const beforeList = await runCli(["trust", "--list", "--json"], serviceEnv, nestedDir);
+      expect(beforeList.exitCode).toBe(0);
+      expect(JSON.parse(beforeList.stdout).targets).toMatchObject([
+        { name: "dev", status: "untrusted" },
+        { name: "prod", status: "untrusted" },
+      ]);
+
+      // Approve targets in main repo checkout.
+      const approved = await runCli(["trust", "--yes"], serviceEnv, repoDir);
+      expect(approved.exitCode).toBe(0);
+      expect(approved.stdout).toContain("Trusted 2 targets");
+
+      // Running in the linked git worktree is immediately trusted and injects scoped env!
+      const inspectScript =
+        "console.log(JSON.stringify({ key: process.env.AWS_ACCESS_KEY_ID, region: process.env.AWS_REGION, accountId: process.env.AWS_ACCOUNT_ID, role: process.env.AWSESH_ROLE_NAME }))";
+      const wtExec = await runCli(
+        ["exec", "dev", "--", process.execPath, "-e", inspectScript],
+        serviceEnv,
+        worktreeDir,
+      );
+      expect(wtExec.exitCode).toBe(0);
+      expect(wtExec.stderr).toContain("awsesh: dev -> 123456789012 (AWSAdministratorAccess, eu-north-1)");
+      expect(JSON.parse(wtExec.stdout)).toEqual({
+        key: "KEY-AWSAdministratorAccess",
+        region: "eu-north-1",
+        accountId: "123456789012",
+        role: "AWSAdministratorAccess",
+      });
+
+      // CLI flags override role/region cleanly.
+      const overridden = await runCli(
+        ["exec", "dev", "--role", "ReadOnly", "--region", "eu-central-1", "--quiet", "--", process.execPath, "-e", inspectScript],
+        serviceEnv,
+        worktreeDir,
+      );
+      expect(overridden.exitCode).toBe(0);
+      expect(overridden.stderr).toBe("");
+      expect(JSON.parse(overridden.stdout)).toEqual({
+        key: "KEY-ReadOnly",
+        region: "eu-central-1",
+        accountId: "123456789012",
+        role: "ReadOnly",
+      });
+
+      // Modifying dev's account_id in the worktree invalidates trust immediately!
+      await Bun.write(
+        path.join(worktreeDir, "awsesh.toml"),
+        tomlConfig.replace("123456789012", "999999999999"),
+      );
+      const tampered = await runCli(
+        ["exec", "dev", "--", process.execPath, "-e", "console.log('should-not-run')"],
+        serviceEnv,
+        worktreeDir,
+      );
+      expect(tampered.exitCode).toBe(1);
+      expect(tampered.stderr).toContain("has changed since it was last approved");
+
+      // Revoking trust removes saved approvals.
+      const revoked = await runCli(["trust", "--revoke"], serviceEnv, repoDir);
+      expect(revoked.exitCode).toBe(0);
+      expect(revoked.stdout).toContain("Revoked trust");
+      const afterRevoke = await runCli(["trust", "--list", "--json"], serviceEnv, repoDir);
+      expect(JSON.parse(afterRevoke.stdout).targets[0].status).toBe("untrusted");
     } finally {
       server.stop(true);
     }
