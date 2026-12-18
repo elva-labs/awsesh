@@ -90,6 +90,7 @@ enum Action {
     DeleteSession,
     SelectSession,
     AccessSets,
+    ProjectTargets,
     Credentials,
     KillSession,
     CleanupSession,
@@ -125,6 +126,7 @@ impl Action {
             Self::DeleteSession => "Delete SSO Session",
             Self::SelectSession => "Open selected SSO session",
             Self::AccessSets => "Access Sets",
+            Self::ProjectTargets => "Project Targets",
             Self::Credentials => "View Credentials",
             Self::KillSession => "Kill Session Credentials",
             Self::CleanupSession => "Cleanup Session Credentials",
@@ -156,6 +158,7 @@ impl Action {
     fn category(&self) -> &'static str {
         match self {
             Self::AccessSets
+            | Self::ProjectTargets
             | Self::Credentials
             | Self::Settings
             | Self::Quit
@@ -178,6 +181,7 @@ impl Action {
     fn binding(&self) -> &'static str {
         match self {
             Self::AccessSets => "access_sets",
+            Self::ProjectTargets => "project_targets",
             Self::Credentials => "credentials",
             Self::Settings => "settings",
             Self::Quit => "quit",
@@ -205,8 +209,11 @@ impl Action {
         let mut actions = Vec::new();
         match picker.screen {
             Screen::Sessions => {
+                actions.push(Self::AccessSets);
+                if picker.project_config.is_some() {
+                    actions.push(Self::ProjectTargets);
+                }
                 actions.extend([
-                    Self::AccessSets,
                     Self::Credentials,
                     Self::Settings,
                     Self::Quit,
@@ -261,7 +268,10 @@ impl Action {
                     actions.push(Self::ToggleGroup);
                 }
             }
-            Screen::AccessSets(_) | Screen::Credentials(_) | Screen::Preferences(_) => {
+            Screen::AccessSets(_)
+            | Screen::ProjectTargets(_)
+            | Screen::Credentials(_)
+            | Screen::Preferences(_) => {
                 actions.extend([Self::BackToSessions, Self::Settings, Self::Quit]);
             }
             _ => actions.extend([Self::Settings, Self::Quit]),
@@ -309,6 +319,7 @@ impl Action {
                         actions::submit(state, cx)
                     }
                     Self::AccessSets => super::access_sets::open(state, cx),
+                    Self::ProjectTargets => super::projects::open(state, cx),
                     Self::Credentials => {
                         let mut picker = state.borrow_mut();
                         if matches!(picker.screen, Screen::Accounts) {

@@ -79,6 +79,10 @@ impl Workflow {
         }
     }
 
+    pub fn paths(&self) -> &SnapshotPaths {
+        &self.paths
+    }
+
     /// Use host-provided SSO operations while retaining workflow state.
     pub fn with_sso_backend(mut self, backend: Arc<dyn SsoBackend>) -> Self {
         self.sso_backend = Some(backend);

@@ -741,23 +741,27 @@ pub(super) fn render_sessions(picker: &mut Picker, preferred: Option<&str>) {
     } else {
         "No items found"
     };
+    let project_badge = super::projects::summary_badge(picker);
+    let mut hints = vec![
+        ("select", "Select"),
+        ("session_add", "Add"),
+        ("access_sets", "Access sets"),
+    ];
+    if project_badge.is_some() {
+        hints.push(("project_targets", "Project"));
+    }
+    hints.extend([("session_edit", "Edit"), ("quit", "Quit")]);
     render(
         picker,
         preferred,
         Page {
             title: "AWS SSO Sessions".into(),
             subtitle: format!("{} sessions", picker.snapshot.sessions.len()),
-            right_header: String::new(),
+            right_header: project_badge.unwrap_or_default(),
             placeholder: "Search...",
             empty: empty.into(),
             rows,
-            hints: vec![
-                ("select", "Select"),
-                ("session_add", "Add"),
-                ("access_sets", "Access sets"),
-                ("session_edit", "Edit"),
-                ("quit", "Quit"),
-            ],
+            hints,
         },
     );
 }

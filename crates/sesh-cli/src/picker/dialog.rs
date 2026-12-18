@@ -109,7 +109,10 @@ impl Dialog {
                     match picker.screen {
                         Screen::Preferences(_) => preferences::resize(&mut picker, cx.app()),
                         Screen::SessionForm(_) => sessions::resize(&picker, cx.app()),
-                        Screen::Roles { .. } | Screen::AccessSets(_) | Screen::Credentials(_)
+                        Screen::Roles { .. }
+                        | Screen::AccessSets(_)
+                        | Screen::ProjectTargets(_)
+                        | Screen::Credentials(_)
                             if picker.dialog.active() =>
                         {
                             let selected = picker.dialog.selected_id().map(str::to_owned);
