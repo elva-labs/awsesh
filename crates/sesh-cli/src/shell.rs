@@ -1,4 +1,10 @@
-use std::{env, ffi::OsStr, path::Path, process::Command};
+use std::{
+    collections::BTreeMap,
+    env,
+    ffi::{OsStr, OsString},
+    path::Path,
+    process::Command,
+};
 
 pub struct Script {
     fish: bool,
@@ -40,6 +46,24 @@ impl Script {
 pub fn execute(program: &OsStr, args: &[impl AsRef<OsStr>]) -> anyhow::Result<i32> {
     let mut command = Command::new(program);
     command.args(args);
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        Err(command.exec().into())
+    }
+    #[cfg(not(unix))]
+    {
+        Ok(command.status()?.code().unwrap_or(1))
+    }
+}
+
+pub fn execute_with_env(
+    program: &OsStr,
+    args: &[impl AsRef<OsStr>],
+    environment: &BTreeMap<OsString, OsString>,
+) -> anyhow::Result<i32> {
+    let mut command = Command::new(program);
+    command.args(args).env_clear().envs(environment);
     #[cfg(unix)]
     {
         use std::os::unix::process::CommandExt;

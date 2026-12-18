@@ -1,4 +1,5 @@
 mod access_sets;
+mod exec;
 mod migration;
 mod picker;
 mod sessions;
@@ -86,6 +87,8 @@ enum Command {
     Set,
     /// Directly set credentials for a specific account and role.
     Session,
+    /// Run a command with scoped AWS credentials in its environment.
+    Exec(exec::ExecArgs),
     /// Manage and use local AWS access sets.
     #[command(visible_aliases = ["access-sets", "profiles"], subcommand)]
     AccessSet(access_sets::AccessSet),
@@ -182,6 +185,9 @@ async fn run(cli: Cli) -> Result<i32> {
                     }
                 },
             );
+        }
+        Some(Command::Exec(args)) => {
+            return exec::run(&context, args, cli.eval).await;
         }
         Some(Command::AccessSet(command)) => {
             return access_sets::run(&context, command, cli.eval).await;
