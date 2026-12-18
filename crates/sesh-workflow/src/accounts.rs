@@ -369,7 +369,13 @@ impl Workflow {
             .data("preferredRegions.get", (name, account_id), || {
                 Ok(self.storage.preferred_region(name, account_id)?)
             })?
-            .unwrap_or_else(|| session.default_region.clone());
+            .map(|region| region.trim().to_owned())
+            .filter(|region| !region.is_empty())
+            .or_else(|| {
+                let default_region = session.default_region.trim();
+                (!default_region.is_empty()).then(|| default_region.to_owned())
+            })
+            .unwrap_or_else(|| session.sso_region.trim().to_owned());
         Ok(PreparedRole {
             session,
             token,

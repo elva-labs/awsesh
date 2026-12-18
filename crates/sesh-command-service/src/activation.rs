@@ -105,10 +105,12 @@ pub async fn direct(
         identity::open_console(&url, eval);
         return Ok(0);
     }
-    let region = options
-        .region
-        .filter(|region| !region.is_empty())
-        .unwrap_or_else(|| session.default_region.clone());
+    let region = resolve_region(
+        &context.storage,
+        &session,
+        &account.account_id,
+        options.region.as_deref(),
+    )?;
     let activation = Activation {
         session,
         account,
@@ -303,11 +305,12 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
         }
         return Ok(0);
     }
-    let region = request
-        .options
-        .region
-        .filter(|region| !region.is_empty())
-        .unwrap_or_else(|| session.default_region.clone());
+    let region = resolve_region(
+        &context.storage,
+        &session,
+        &account.account_id,
+        request.options.region.as_deref(),
+    )?;
     let activation = Activation {
         session,
         account,
@@ -355,6 +358,29 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
         platform::key_value("Expires", &platform::local_date(result.expiration), 2);
     }
     Ok(0)
+}
+
+pub(crate) fn resolve_region(
+    storage: &sesh_storage::Storage,
+    session: &Session,
+    account_id: &str,
+    explicit: Option<&str>,
+) -> Result<String> {
+    if let Some(region) = explicit.map(str::trim).filter(|region| !region.is_empty()) {
+        return Ok(region.to_owned());
+    }
+    if let Some(region) = storage
+        .preferred_region(&session.name, account_id)?
+        .map(|region| region.trim().to_owned())
+        .filter(|region| !region.is_empty())
+    {
+        return Ok(region);
+    }
+    let default_region = session.default_region.trim();
+    if !default_region.is_empty() {
+        return Ok(default_region.to_owned());
+    }
+    Ok(session.sso_region.trim().to_owned())
 }
 
 fn find_account<'a>(accounts: &'a [Account], name: &str) -> Option<&'a Account> {
@@ -477,5 +503,70 @@ impl Activation<'_> {
         }
         .write(io::stdout().lock())?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::resolve_region;
+    use sesh_storage::{Session, Storage};
+    use tempfile::tempdir;
+
+    fn sample_session(default_region: &str, sso_region: &str) -> Session {
+        Session {
+            name: "work".into(),
+            start_url: "https://example.awsapps.com/start".into(),
+            sso_region: sso_region.into(),
+            default_region: default_region.into(),
+            is_china: None,
+        }
+    }
+
+    #[test]
+    fn resolve_region_uses_explicit_then_preferred_then_default_then_sso() {
+        let root = tempdir().expect("temp dir");
+        let storage = Storage::new(root.path().join("config"), root.path().join("data"));
+        let session = sample_session("eu-north-1", "us-east-1");
+        storage.create_session(&session).expect("create session");
+
+        // Falls back to session.default_region when no explicit or preferred region is set.
+        assert_eq!(
+            resolve_region(&storage, &session, "123456789012", None).unwrap(),
+            "eu-north-1"
+        );
+
+        // Per-account preferred region overrides session.default_region.
+        storage
+            .set_preferred_region("work", "123456789012", "eu-west-1")
+            .expect("set preferred region");
+        assert_eq!(
+            resolve_region(&storage, &session, "123456789012", None).unwrap(),
+            "eu-west-1"
+        );
+
+        // Explicit flag overrides preferred region.
+        assert_eq!(
+            resolve_region(&storage, &session, "123456789012", Some("ap-southeast-1")).unwrap(),
+            "ap-southeast-1"
+        );
+
+        // Empty explicit flag falls back through the chain.
+        assert_eq!(
+            resolve_region(&storage, &session, "123456789012", Some("  ")).unwrap(),
+            "eu-west-1"
+        );
+    }
+
+    #[test]
+    fn resolve_region_falls_back_to_sso_region_when_default_region_is_empty() {
+        let root = tempdir().expect("temp dir");
+        let storage = Storage::new(root.path().join("config"), root.path().join("data"));
+        let session = sample_session("", "eu-central-1");
+        storage.create_session(&session).expect("create session");
+
+        assert_eq!(
+            resolve_region(&storage, &session, "123456789012", None).unwrap(),
+            "eu-central-1"
+        );
     }
 }
