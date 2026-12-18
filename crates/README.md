@@ -9,6 +9,7 @@
 | `sesh-storage`, `sesh-credentials` | Persisted application records, credential tracking, and updates to the explicitly selected AWS directory |
 | `sesh-sso` | Regional SSO portal and OIDC requests |
 | `sesh-profiles`, `sesh-profile-access` | Profile definitions, optimistic access-set edits, scoped command environments, and `credential_process` |
+| `sesh-projects` | Declarative `awsesh.toml` target discovery, validation, serialization, and worktree-aware trust storage shared across CLI, TUI, and Desktop |
 | `sesh-dispatch` | Desktop workflow request dispatch; also builds the Linux executable used for a WSL workspace |
 | `sesh-workspace`, `sesh-appearance` | Desktop workspace selection and WSL transport; local appearance preferences and theme resolution |
 | `sesh-node` | Node-API binding used by the TypeScript SDK on Node and Bun |

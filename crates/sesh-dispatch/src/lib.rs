@@ -4,8 +4,12 @@ use anyhow::{Context, Result, bail, ensure};
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sesh_core::SnapshotPaths;
+use sesh_projects::{
+    PROJECT_CONFIG_FILE, ProjectConfig, ResolvedTarget, TargetDraft, TrustStore,
+    write_project_config,
+};
 use sesh_workflow::{ProfileBinding, Session, Workflow};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Dispatches workflow operations against one workspace.
 #[derive(Clone)]
@@ -197,6 +201,23 @@ impl NativeService {
             )?),
             "clearAllCredentials" => response(workflow.clear_all_credentials(name)?),
             "signOut" => response(workflow.sign_out(require_name()?)?),
+            "listProjects" => {
+                let store = TrustStore::new(&workflow.paths().data_dir);
+                response(store.list_projects()?)
+            }
+            "inspectProject" => self.inspect_project(string("path")?),
+            "saveProject" => self.save_project(string("directory")?, args),
+            "trustProject" => {
+                self.trust_project(string("configFile")?, optional_string(args.get("target"))?)
+            }
+            "revokeProject" => {
+                let store = TrustStore::new(&workflow.paths().data_dir);
+                store.revoke_by_scope_key(
+                    string("scopeKey")?,
+                    optional_string(args.get("target"))?,
+                )?;
+                response(store.list_projects()?)
+            }
             _ => bail!("Unknown SDK operation"),
         }
     }
@@ -229,6 +250,66 @@ impl NativeService {
             .remove_access_set(name, &original_profiles)
             .await?;
         Ok(Value::Null)
+    }
+
+    fn inspect_project(&self, raw_path: &str) -> Result<Value> {
+        let path = Path::new(raw_path.trim());
+        ensure!(
+            !raw_path.trim().is_empty(),
+            "Project folder path is required"
+        );
+        let candidate = if path.is_dir() {
+            path.join(PROJECT_CONFIG_FILE)
+        } else {
+            path.to_path_buf()
+        };
+        if !candidate.exists() {
+            return Ok(Value::Null);
+        }
+        let config = ProjectConfig::load(&candidate)?;
+        let store = TrustStore::new(&self.workflow.paths().data_dir);
+        response(store.summarize_config(&config)?)
+    }
+
+    fn save_project(&self, directory: &str, args: &Map<String, Value>) -> Result<Value> {
+        let dir = Path::new(directory.trim());
+        ensure!(
+            !directory.trim().is_empty(),
+            "Project folder path is required"
+        );
+        let raw_targets = args
+            .get("targets")
+            .context("Expected a list of targets")?
+            .clone();
+        let drafts: Vec<TargetDraft> = serde_json::from_value(raw_targets)?;
+        let config = write_project_config(dir, &drafts)?;
+        let store = TrustStore::new(&self.workflow.paths().data_dir);
+        let approve = args.get("approve").and_then(Value::as_bool).unwrap_or(true);
+        if approve {
+            let all: Vec<&ResolvedTarget> = config.targets.values().collect();
+            store.approve_config(&config, &all)?;
+        }
+        let project = store.summarize_config(&config)?;
+        let projects = store.list_projects()?;
+        response(serde_json::json!({
+            "project": project,
+            "projects": projects,
+        }))
+    }
+
+    fn trust_project(&self, config_file: &str, target: Option<&str>) -> Result<Value> {
+        let config = ProjectConfig::load(Path::new(config_file))?;
+        let store = TrustStore::new(&self.workflow.paths().data_dir);
+        let selected: Vec<&ResolvedTarget> = match target {
+            Some(name) => vec![
+                config
+                    .target(name)
+                    .with_context(|| format!("Target '{name}' not found in {config_file}"))?,
+            ],
+            None => config.targets.values().collect(),
+        };
+        store.approve_config(&config, &selected)?;
+        response(store.list_projects()?)
     }
 }
 
@@ -264,4 +345,86 @@ fn profiles(value: Option<&Value>) -> Result<Vec<ProfileBinding>> {
 
 fn response(value: impl Serialize) -> Result<Value> {
     Ok(serde_json::to_value(value)?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[tokio::test]
+    async fn project_dispatch_round_trip_writes_toml_and_manages_trust() {
+        let root = tempdir().expect("temp dir");
+        let paths = SnapshotPaths {
+            config_dir: root.path().join("config"),
+            data_dir: root.path().join("data"),
+        };
+        let service = NativeService::new(paths, root.path().join("aws"));
+        let repo = root.path().join("test-monorepo");
+        fs::create_dir_all(repo.join(".git")).unwrap();
+
+        // Initially empty.
+        let initial = service.dispatch("listProjects", &json!({})).await.unwrap();
+        assert_eq!(initial, json!([]));
+
+        // Inspecting an empty repo returns null.
+        let inspected = service
+            .dispatch("inspectProject", &json!({"path": repo.to_string_lossy()}))
+            .await
+            .unwrap();
+        assert!(inspected.is_null());
+
+        // Saving creates awsesh.toml and approves trust automatically.
+        let saved = service
+            .dispatch(
+                "saveProject",
+                &json!({
+                    "directory": repo.to_string_lossy(),
+                    "approve": true,
+                    "targets": [
+                        {
+                            "name": "dev",
+                            "accountId": "123456789012",
+                            "role": "AWSAdministratorAccess",
+                            "region": "eu-north-1",
+                            "startUrl": "https://my-org.awsapps.com/start",
+                            "ssoRegion": "eu-north-1"
+                        }
+                    ]
+                }),
+            )
+            .await
+            .unwrap();
+        assert!(repo.join("awsesh.toml").is_file());
+        assert_eq!(saved["project"]["targets"][0]["status"], "trusted");
+        assert_eq!(saved["projects"].as_array().unwrap().len(), 1);
+
+        // Tampering with awsesh.toml shows `changed`, then trustProject re-approves.
+        let tampered = fs::read_to_string(repo.join("awsesh.toml"))
+            .unwrap()
+            .replace("123456789012", "987654321098");
+        fs::write(repo.join("awsesh.toml"), tampered).unwrap();
+        let after_tamper = service.dispatch("listProjects", &json!({})).await.unwrap();
+        assert_eq!(after_tamper[0]["targets"][0]["status"], "changed");
+
+        let retrusted = service
+            .dispatch(
+                "trustProject",
+                &json!({"configFile": repo.join("awsesh.toml").to_string_lossy()}),
+            )
+            .await
+            .unwrap();
+        assert_eq!(retrusted[0]["targets"][0]["status"], "trusted");
+
+        // Revoking removes the project from trusted storage without deleting awsesh.toml.
+        let scope_key = retrusted[0]["scopeKey"].as_str().unwrap();
+        let after_revoke = service
+            .dispatch("revokeProject", &json!({"scopeKey": scope_key}))
+            .await
+            .unwrap();
+        assert_eq!(after_revoke, json!([]));
+        assert!(repo.join("awsesh.toml").is_file());
+    }
 }

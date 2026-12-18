@@ -163,7 +163,7 @@ pub fn run(context: &Context, args: TrustArgs, eval: bool) -> Result<i32> {
     }
 
     let to_approve: Vec<&ResolvedTarget> = pending.into_iter().map(|(target, _)| target).collect();
-    store.approve(&config.scope, &to_approve)?;
+    store.approve_config(&config, &to_approve)?;
     if to_approve.len() == 1 {
         println!(
             "Trusted target '{}' in {}.",

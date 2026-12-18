@@ -343,7 +343,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Cont
             if let Some(config) = picker.project_config.clone() {
                 match dialog {
                     Screen::ProjectTargets(View::ConfirmTrust(target, _)) => {
-                        match store.approve(&config.scope, &[&target]) {
+                        match store.approve_config(&config, &[&target]) {
                             Ok(()) => {
                                 picker.toast(
                                     Variant::Success,
@@ -358,7 +358,7 @@ pub(super) fn handle_key(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>, key: Cont
                     }
                     Screen::ProjectTargets(View::ConfirmTrustAll) => {
                         let all: Vec<&ResolvedTarget> = config.targets.values().collect();
-                        match store.approve(&config.scope, &all) {
+                        match store.approve_config(&config, &all) {
                             Ok(()) => {
                                 picker.toast(
                                     Variant::Success,

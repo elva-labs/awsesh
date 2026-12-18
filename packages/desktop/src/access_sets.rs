@@ -420,7 +420,7 @@ impl Sesh {
         }
     }
 
-    fn load_access_accounts(&mut self) {
+    pub fn load_access_accounts(&mut self) {
         let Some(form) = &self.form else { return };
         if self.data.session.as_deref() == Some(form.field("sessionName")) {
             let editor = &mut self.access_sets.member;
@@ -564,6 +564,19 @@ impl Sesh {
             && let Some((_, edit)) = form.fields.iter_mut().find(|(key, _)| key == "roleName")
         {
             *edit = TextEdit::new(role);
+        }
+        if let Some(account_region) = editor
+            .selected_account(form)
+            .and_then(|account| account.region.as_deref())
+            .filter(|region| !region.is_empty())
+            .map(ToOwned::to_owned)
+            && let Some((_, edit)) = form
+                .fields
+                .iter_mut()
+                .find(|(key, _)| key == "projectRegion")
+            && edit.text.trim().is_empty()
+        {
+            *edit = TextEdit::new(&account_region);
         }
         let suggested = editor.suggested_alias(form);
         let Some((_, alias)) = form.fields.iter_mut().find(|(key, _)| key == "alias") else {

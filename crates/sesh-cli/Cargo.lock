@@ -1377,15 +1377,13 @@ dependencies = [
  "serde",
  "serde_json",
  "sesh-credentials",
+ "sesh-projects",
  "sesh-sso",
  "sesh-storage",
  "sesh-workflow",
- "sha2",
  "tempfile",
  "tokio",
- "toml",
  "unicode-width",
- "url",
 ]
 
 [[package]]
@@ -1436,6 +1434,20 @@ dependencies = [
  "serde_json",
  "tempfile",
  "thiserror",
+]
+
+[[package]]
+name = "sesh-projects"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "chrono",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tempfile",
+ "toml",
+ "url",
 ]
 
 [[package]]
