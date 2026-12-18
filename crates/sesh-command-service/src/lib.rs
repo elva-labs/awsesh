@@ -5,6 +5,7 @@ mod identity;
 mod login;
 mod platform;
 mod progress;
+pub mod project;
 pub mod resolve;
 mod select;
 mod shell;

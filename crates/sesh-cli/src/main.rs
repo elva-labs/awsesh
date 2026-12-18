@@ -5,6 +5,7 @@ mod picker;
 mod sessions;
 mod shell;
 mod snapshot;
+mod trust;
 
 use anyhow::{Result, bail, ensure};
 use clap::{
@@ -89,6 +90,8 @@ enum Command {
     Session,
     /// Run a command with scoped AWS credentials in its environment.
     Exec(exec::ExecArgs),
+    /// Review and approve targets defined in awsesh.toml.
+    Trust(trust::TrustArgs),
     /// Manage and use local AWS access sets.
     #[command(visible_aliases = ["access-sets", "profiles"], subcommand)]
     AccessSet(access_sets::AccessSet),
@@ -188,6 +191,9 @@ async fn run(cli: Cli) -> Result<i32> {
         }
         Some(Command::Exec(args)) => {
             return exec::run(&context, args, cli.eval).await;
+        }
+        Some(Command::Trust(args)) => {
+            return trust::run(&context, args, cli.eval);
         }
         Some(Command::AccessSet(command)) => {
             return access_sets::run(&context, command, cli.eval).await;

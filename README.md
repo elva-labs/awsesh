@@ -224,7 +224,9 @@ awsesh accounts --cached
 | `awsesh sessions` | List configured SSO sessions |
 | `awsesh accounts [session]` | List AWS accounts; use `--cached` to read only local data |
 | `awsesh credentials` | List active credentials tracked by awsesh |
-| `awsesh session <sso> <account> [role]` | Use a cached SSO login; omit the role only if the last selection matches this session and account |
+| `awsesh session <sso> <account> [role]` | Use a cached SSO login (or pass `--account-id <12-digit-id>`) |
+| `awsesh exec [target] -- <command>` | Run a command with scoped AWS credentials without mutating `~/.aws/credentials` |
+| `awsesh trust [target]` | Review and approve targets defined in `awsesh.toml` (shared across git worktrees) |
 | `awsesh auth <sso>` | Authenticate with SSO |
 | `awsesh access-set list/define/replace/remove/exec` | Manage and assume saved AWS access sets |
 | `awsesh migrate` | Migrate from old awsesh config |
@@ -244,8 +246,33 @@ Options:
   -h, --help              Show help
 ```
 
-`awsesh set` and `awsesh session` also accept `--region` (`-r`) and `--profile`
-(`-p`). Use `awsesh <command> --help` for that command’s arguments and options.
+`awsesh set` and `awsesh session` also accept `--region` (`-r`), `--profile`
+(`-p`), `--account-id`, `--start-url`, and `--role`. Use `awsesh <command> --help`
+for that command’s arguments and options.
+
+### Project Config (`awsesh.toml`) & Scoped `exec`
+
+Commit a declarative `awsesh.toml` (containing only non-secret account/role metadata) to your repository root or package directory:
+
+```toml
+[defaults]
+start_url = "https://my-org.awsapps.com/start"
+sso_region = "eu-north-1"
+region = "eu-north-1"
+
+[targets.dev]
+account_id = "123456789012"
+role = "AWSAdministratorAccess"
+```
+
+Review and trust the repository targets once, then run commands with scoped credentials (without touching `~/.aws/credentials`):
+
+```sh
+awsesh trust
+awsesh exec dev -- pnpm run deploy:dev
+```
+
+Trust approvals are keyed by the repository's shared Git common directory (`git_common_dir`), so linked Git worktrees (including headless AI agents) inherit the approval automatically while any modification to a target's account, role, region, or start URL invalidates trust until re-approved.
 
 ### Access Sets
 
