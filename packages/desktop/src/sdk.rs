@@ -30,6 +30,33 @@ pub struct AccessSet {
     pub profiles: Vec<AccessProfile>,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectTarget {
+    pub name: String,
+    pub account_id: String,
+    pub role: Option<String>,
+    pub region: Option<String>,
+    pub start_url: Option<String>,
+    pub sso_region: Option<String>,
+    pub status: String,
+    pub previous_account_id: Option<String>,
+    pub previous_role: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TrustedProject {
+    pub scope_key: String,
+    pub name: String,
+    pub directory: String,
+    pub config_file: Option<String>,
+    pub display_path: String,
+    pub file_exists: bool,
+    pub parse_error: Option<String>,
+    pub targets: Vec<ProjectTarget>,
+}
+
 #[derive(Clone, Default, Deserialize, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct Session {

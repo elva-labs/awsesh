@@ -3,6 +3,7 @@
 mod access_sets;
 mod launch_trace;
 mod platform;
+mod projects;
 mod sdk;
 mod select;
 mod theme;
@@ -29,6 +30,7 @@ enum Screen {
     Accounts,
     Credentials,
     AccessSets,
+    Projects,
     Settings,
 }
 
@@ -47,6 +49,14 @@ enum Command {
     EditAccessProfile(Option<String>),
     RemoveAccessProfile(String),
     AssumeAccessSet(String),
+    Projects,
+    SelectProject(String),
+    NewProject,
+    ChooseProjectFolder,
+    EditProjectTarget(Option<String>),
+    RemoveProjectTarget(String),
+    TrustProject(Option<String>),
+    RevokeProject(Option<String>),
     Settings,
     Refresh,
     LoadRoles,
@@ -327,6 +337,7 @@ struct Sesh {
     initialized: bool,
     screen: Screen,
     access_sets: access_sets::AccessSets,
+    projects: projects::Projects,
     appearance: theme::Appearance,
     selected: Option<usize>,
     marked: BTreeSet<String>,
@@ -396,6 +407,7 @@ impl Default for Sesh {
             initialized: false,
             screen: Screen::Accounts,
             access_sets: access_sets::AccessSets::default(),
+            projects: projects::Projects::default(),
             appearance: theme::Appearance::default(),
             selected: None,
             marked: BTreeSet::new(),
@@ -594,7 +606,12 @@ impl Sesh {
         if form.is_none()
             && matches!(
                 operation,
-                "snapshot" | "desktopStartup" | "selectSession" | "loadRoles" | "listAccessSets"
+                "snapshot"
+                    | "desktopStartup"
+                    | "selectSession"
+                    | "loadRoles"
+                    | "listAccessSets"
+                    | "listProjects"
             )
             && let Some(request) = self
                 .requests
@@ -822,6 +839,7 @@ impl Sesh {
                     | "wslStatus"
                     | "pollLogin"
                     | "listAccessSets"
+                    | "listProjects"
             )
         {
             self.error = false;
@@ -864,6 +882,11 @@ impl Sesh {
                     self.start_request();
                     return;
                 }
+                if request.operation == "listProjects" {
+                    self.projects.load_error = Some(error);
+                    self.start_request();
+                    return;
+                }
                 if let Some(id) = request.form {
                     self.requests.retain(|pending| pending.form != Some(id));
                 }
@@ -897,6 +920,7 @@ impl Sesh {
                 | "wslStatus"
                 | "pollLogin"
                 | "listAccessSets"
+                | "listProjects"
         ) {
             self.error = false;
             self.message.clear();
@@ -967,6 +991,86 @@ impl Sesh {
                     self.message = "Access set credentials set".into();
                     if self.screen == Screen::AccessSets {
                         self.request("listAccessSets", json!({}));
+                    }
+                }
+            }
+            "listProjects" => {
+                match serde_json::from_value::<Vec<sdk::TrustedProject>>(value) {
+                    Ok(projects) => {
+                        self.projects.list = Some(projects);
+                        self.projects.load_error = None;
+                        if let Some(draft) = &self.projects.draft
+                            && self.projects.list.as_ref().is_some_and(|list| {
+                                list.iter().any(|p| p.directory == draft.directory)
+                            })
+                        {
+                            self.projects.draft = None;
+                        }
+                        if self.projects.selected().is_none() {
+                            self.projects.selected = self
+                                .projects
+                                .visible()
+                                .first()
+                                .map(|project| projects::project_key(project).to_owned());
+                        }
+                    }
+                    Err(error) => {
+                        self.projects.load_error = Some(format!("Invalid projects: {error}"));
+                    }
+                }
+            }
+            "inspectProject" => {
+                let raw = request.args["path"].as_str().unwrap_or("");
+                self.receive_inspect_project(raw, value);
+            }
+            "saveProject" => {
+                let saved = serde_json::from_value::<sdk::TrustedProject>(value["project"].clone());
+                let list =
+                    serde_json::from_value::<Vec<sdk::TrustedProject>>(value["projects"].clone());
+                match (saved, list) {
+                    (Ok(project), Ok(projects)) => {
+                        self.projects.selected = Some(projects::project_key(&project).to_owned());
+                        self.projects.list = Some(projects);
+                        self.projects.draft = None;
+                        self.projects.load_error = None;
+                        self.message = "Saved awsesh.toml and approved trust".into();
+                    }
+                    (Err(error), _) | (_, Err(error)) => {
+                        self.error = true;
+                        self.message = format!("Invalid project save response: {error}");
+                        self.request("listProjects", json!({}));
+                    }
+                }
+            }
+            "trustProject" | "revokeProject" => {
+                match serde_json::from_value::<Vec<sdk::TrustedProject>>(value) {
+                    Ok(projects) => {
+                        self.projects.list = Some(projects);
+                        self.projects.load_error = None;
+                        if let Some(draft) = &self.projects.draft
+                            && self.projects.list.as_ref().is_some_and(|list| {
+                                list.iter().any(|p| p.directory == draft.directory)
+                            })
+                        {
+                            self.projects.draft = None;
+                        }
+                        if self.projects.selected().is_none() {
+                            self.projects.selected = self
+                                .projects
+                                .visible()
+                                .first()
+                                .map(|project| projects::project_key(project).to_owned());
+                        }
+                        self.message = if request.operation == "trustProject" {
+                            "Project trust approved".into()
+                        } else {
+                            "Project trust revoked".into()
+                        };
+                    }
+                    Err(error) => {
+                        self.error = true;
+                        self.message = format!("Invalid projects response: {error}");
+                        self.request("listProjects", json!({}));
                     }
                 }
             }
@@ -1053,6 +1157,7 @@ impl Sesh {
                     self.account_refreshes.clear();
                     self.data = Snapshot::default();
                     self.access_sets = access_sets::AccessSets::default();
+                    self.projects = projects::Projects::default();
                     self.initialized = false;
                     self.reset_search(tx);
                     self.account = None;
@@ -1506,7 +1611,7 @@ impl Sesh {
             let search: &[String] = match self.screen {
                 Screen::Accounts => &self.index.account_search,
                 Screen::Credentials => &self.index.credential_search,
-                Screen::AccessSets | Screen::Settings => &[],
+                Screen::AccessSets | Screen::Projects | Screen::Settings => &[],
             };
             let matches: Vec<_> = if words.is_empty() {
                 (0..search.len()).collect()
@@ -2075,6 +2180,7 @@ impl Sesh {
                     | "clearAllCredentials"
                     | "removeAccountGroup"
                     | "removeAccessSet"
+                    | "revokeProject"
             ),
         });
         self.error = false;
@@ -2093,6 +2199,8 @@ impl Sesh {
         tx.focus(
             if self.screen == Screen::AccessSets {
                 "access-set-search"
+            } else if self.screen == Screen::Projects {
+                "project-search"
             } else {
                 "account-search"
             },
@@ -2235,11 +2343,30 @@ impl Sesh {
                     self.request("assumeAccessSet", json!({"name": set, "sessionName": name}));
                 }
             }
+            Command::Projects => self.open_projects(tx),
+            Command::SelectProject(key) => {
+                tx.instant();
+                self.projects.selected = Some(key);
+                self.error = false;
+                self.message.clear();
+            }
+            Command::NewProject => self.new_project_form(tx),
+            Command::ChooseProjectFolder => self.choose_project_folder(),
+            Command::EditProjectTarget(None) if self.data.sessions.is_empty() => {
+                self.dispatch(Command::NewSession, tx);
+            }
+            Command::EditProjectTarget(name) => self.edit_project_target(name, tx),
+            Command::RemoveProjectTarget(name) => self.remove_project_target(&name, tx),
+            Command::TrustProject(target) => self.trust_project(target),
+            Command::RevokeProject(target) => self.revoke_project_form(target, tx),
             Command::Refresh => {
                 if !self.initialized {
                     self.request("desktopStartup", json!({}));
                 } else if self.screen == Screen::AccessSets {
                     self.request("listAccessSets", json!({}));
+                    self.request("snapshot", json!({"name": name}));
+                } else if self.screen == Screen::Projects {
+                    self.request("listProjects", json!({}));
                     self.request("snapshot", json!({"name": name}));
                 } else if self.screen == Screen::Accounts && self.authenticated() && let Some(name) = name {
                     self.refresh_accounts(name, true);
@@ -2349,6 +2476,32 @@ impl Sesh {
                 for (key, edit) in &form.fields {
                     args[key] = json!(if key == "startUrl" { sso_start_url(&edit.text) }
                         else if matches!(key.as_str(), "name" | "sessionName") { edit.text.to_owned() } else { edit.text.trim().to_owned() });
+                }
+                if operation == "inspectProject" {
+                    let directory = args["directory"].as_str().unwrap_or("").trim();
+                    if directory.is_empty() {
+                        self.error = true;
+                        self.message = "Enter or choose a project folder path.".into();
+                        return;
+                    }
+                    args["path"] = json!(directory);
+                }
+                if operation == "saveProject" {
+                    if form.args.get("replaceProjectTarget").is_some() {
+                        let target_name = form.field("targetName").trim();
+                        let account_id = form.field("accountId").trim();
+                        if target_name.is_empty() {
+                            self.error = true;
+                            self.message = "Enter a target name (e.g. dev or prod).".into();
+                            return;
+                        }
+                        if account_id.is_empty() {
+                            self.error = true;
+                            self.message = "Choose an AWS account first.".into();
+                            return;
+                        }
+                        args = projects::submission(args, &self.data.sessions);
+                    }
                 }
                 if operation == "saveAccessSet" {
                     let account_id = form.field("accountId").trim();

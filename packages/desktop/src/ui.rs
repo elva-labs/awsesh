@@ -675,6 +675,17 @@ fn toolbar(s: &Sesh, cx: &Cx<Sesh>, pane_width: f32, c: &crate::theme::Colors) -
                 Command::NewAccessSet,
                 c,
             ));
+    } else if s.screen == Screen::Projects {
+        status = status
+            .child(label("Projects", c.text))
+            .child(el().grow(1.))
+            .child(icon_button(
+                "create-project",
+                "Open or create project",
+                &PLUS,
+                Command::NewProject,
+                c,
+            ));
     } else {
         status = credential_toolbar(s, c);
     }
@@ -685,7 +696,7 @@ fn toolbar(s: &Sesh, cx: &Cx<Sesh>, pane_width: f32, c: &crate::theme::Colors) -
     }
     .motion(rune::tok::motion::SNAPPY);
     let toolbar = match s.screen {
-        Screen::AccessSets => {
+        Screen::AccessSets | Screen::Projects => {
             let sidebar_width = if open {
                 s.appearance.sidebar_width + 1.
             } else {
@@ -798,6 +809,7 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, theme_fingerprint: u64, c: &crate::theme::Co
         release.version.hash(&mut stamp);
         release.command.is_some().hash(&mut stamp);
     }
+    s.projects.list.as_ref().map(Vec::len).hash(&mut stamp);
     scrollable.hash(&mut stamp);
 
     rune::memo::memo("sidebar-pane", stamp.finish(), || {
@@ -910,6 +922,22 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, theme_fingerprint: u64, c: &crate::theme::Co
                 .map(|sets| small(sets.len().to_string(), c.muted)),
         )
         .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::AccessSets, tx));
+        let projects = sidebar_item(
+            "projects-navigation",
+            "Projects",
+            s.screen == Screen::Projects,
+            c,
+        )
+        .child(icon(&FOLDER, 17.).color(c.muted))
+        .focus_ring(2., 1., c.accent)
+        .child(label("Projects", c.text).grow(1.).min_w(0.))
+        .children(
+            s.projects
+                .list
+                .as_ref()
+                .map(|list| small(list.len().to_string(), c.muted)),
+        )
+        .on_press(|s: &mut Sesh, tx: &mut Tx| s.dispatch(Command::Projects, tx));
         let settings = sidebar_item(
             "settings-navigation",
             "Settings",
@@ -941,6 +969,7 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, theme_fingerprint: u64, c: &crate::theme::Co
                     .children(update)
                     .child(credentials)
                     .child(access_sets)
+                    .child(projects)
                     .child(settings),
             )
     })
@@ -1704,6 +1733,345 @@ fn access_set_workspace(
             c,
         ))
         .child(access_set_details(s, cx, k, c))
+}
+
+fn project_workspace(
+    s: &Sesh,
+    cx: &Cx<Sesh>,
+    width: f32,
+    width_limits: (f32, f32),
+    k: &Kit,
+    c: &crate::theme::Colors,
+) -> El {
+    let projects = &s.projects;
+    let mut list = col()
+        .key("project-scroll")
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .gap(LIST_ROW_GAP)
+        .padding(3.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .role("list")
+        .label("Trusted projects");
+    let visible = projects.visible();
+    if visible.is_empty() && (projects.list.is_some() || projects.load_error.is_some()) {
+        let (title, description) = if projects.list.is_none() {
+            ("Projects unavailable", "")
+        } else if projects.count() == 0 && projects.draft.is_none() {
+            (
+                "No projects yet",
+                "Open a repository folder to inspect or generate awsesh.toml and manage trust.",
+            )
+        } else {
+            ("No matching projects", "Try a different search.")
+        };
+        list = list.child(
+            col()
+                .gap(8.)
+                .padding(12.)
+                .child(label(title, c.text))
+                .child(text(description).font(SMALL).color(c.muted).wrap())
+                .child(button(
+                    "empty-new-project",
+                    "Open or create project…",
+                    Command::NewProject,
+                    c,
+                )),
+        );
+    }
+    for project in visible {
+        let key = crate::projects::project_key(project).to_owned();
+        let selected = projects.selected.as_deref() == Some(key.as_str());
+        let needs_trust = crate::projects::project_needs_trust(project);
+        let dot_color = if !project.file_exists || project.parse_error.is_some() {
+            c.danger
+        } else if needs_trust {
+            c.accent
+        } else {
+            c.muted
+        };
+        let count = project.targets.len();
+        list = list.child(
+            sidebar_item(
+                crate::projects::row_key(&key),
+                &format!("{}, {} targets", project.name, count),
+                selected,
+                c,
+            )
+            .fill(if selected {
+                c.selection
+            } else {
+                Color::TRANSPARENT
+            })
+            .focus_ring(2., 1., c.accent)
+            .child(icon(&FOLDER, 16.).color(dot_color))
+            .child(label(&project.name, c.text).grow(1.).min_w(0.))
+            .child(small(count.to_string(), c.muted))
+            .on_press(move |s: &mut Sesh, tx: &mut Tx| {
+                s.dispatch(Command::SelectProject(key.clone()), tx)
+            }),
+        );
+    }
+    let left = col()
+        .w(width)
+        .min_h(0.)
+        .pt(HEADER + 12.)
+        .px(12.)
+        .gap(12.)
+        .child(
+            TextInput::new(&projects.search)
+                .width(None)
+                .text_style(BODY)
+                .height(CONTROL_HEIGHT)
+                .placeholder("Search projects")
+                .label("Search projects")
+                .leading_icon(&SEARCH)
+                .on_edit(|s: &mut Sesh| &mut s.projects.search)
+                .on_change(|_: &mut Sesh, tx| tx.scroll_to_instant("project-scroll", 0., 0.))
+                .build(k)
+                .key("project-search"),
+        )
+        .children(projects.load_error.as_ref().map(|error| {
+            col()
+                .gap(6.)
+                .child(text(error).font(SMALL).color(c.danger).wrap().role("alert"))
+                .child(button("retry-projects", "Retry", Command::Refresh, c))
+        }))
+        .child(list);
+    row()
+        .grow(1.)
+        .min_w(0.)
+        .min_h(0.)
+        .child(left)
+        .child(pane_separator(
+            "project-list-resize",
+            "Project list width",
+            width,
+            width_limits,
+            1.,
+            Command::AccessSetListWidth,
+            c,
+        ))
+        .child(project_details(s, cx, c))
+}
+
+fn project_details(s: &Sesh, cx: &Cx<Sesh>, c: &crate::theme::Colors) -> El {
+    let selected = s.projects.selected();
+    let mut pane = col()
+        .key("project-details")
+        .grow(1.)
+        .h_full()
+        .min_w(0.)
+        .min_h(0.)
+        .gap(12.)
+        .fill(c.panel.alpha(0.25))
+        .role("region")
+        .label("Project details")
+        .child(
+            trailing_toolbar_band("project-heading", cx)
+                .w_full()
+                .pl(12.)
+                .children(selected.map(|project| {
+                    let needs_trust = crate::projects::project_needs_trust(project);
+                    row()
+                        .grow(1.)
+                        .min_w(0.)
+                        .center_y()
+                        .gap(8.)
+                        .child(label(&project.name, c.text).grow(1.).min_w(0.))
+                        .children(needs_trust.then(|| {
+                            button(
+                                "trust-all-project",
+                                "Trust all",
+                                Command::TrustProject(None),
+                                c,
+                            )
+                        }))
+                        .child(button(
+                            "add-project-target",
+                            "Add target…",
+                            Command::EditProjectTarget(None),
+                            c,
+                        ))
+                        .children((!project.scope_key.is_empty()).then(|| {
+                            button(
+                                "revoke-project-trust",
+                                "Revoke trust",
+                                Command::RevokeProject(None),
+                                c,
+                            )
+                        }))
+                })),
+        );
+
+    let Some(project) = selected else {
+        return pane.child(
+            col()
+                .grow(1.)
+                .center()
+                .gap(8.)
+                .padding(24.)
+                .child(label("Select or open a project", c.muted))
+                .child(
+                    text("Create awsesh.toml files visually and manage worktree-shared trust for CLI and AI agents.")
+                        .font(SMALL)
+                        .color(c.muted)
+                        .wrap(),
+                )
+                .child(button(
+                    "center-new-project",
+                    "Open or create project…",
+                    Command::NewProject,
+                    c,
+                )),
+        );
+    };
+
+    let mut content = col()
+        .key("project-targets-scroll")
+        .w_full()
+        .grow(1.)
+        .min_h(0.)
+        .px(16.)
+        .pb(16.)
+        .gap(10.)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        });
+
+    content = content.child(
+        col()
+            .gap(4.)
+            .child(
+                text(if project.display_path != "awsesh.toml" && !project.display_path.is_empty() {
+                    format!("{} ({})", project.directory, project.display_path)
+                } else {
+                    project.directory.clone()
+                })
+                .font(SMALL)
+                .color(c.muted)
+                .wrap(),
+            )
+            .children((!project.file_exists && !project.targets.is_empty()).then(|| {
+                text("awsesh.toml was not found at this path. You can revoke its saved trust or add targets to recreate it.")
+                    .font(SMALL)
+                    .color(c.danger)
+                    .wrap()
+            }))
+            .children(project.parse_error.as_ref().map(|error| {
+                text(format!("awsesh.toml error: {error}"))
+                    .font(SMALL)
+                    .color(c.danger)
+                    .wrap()
+                    .role("alert")
+            })),
+    );
+
+    if project.targets.is_empty() {
+        content = content.child(
+            col()
+                .gap(8.)
+                .padding(16.)
+                .radius(8.)
+                .fill(c.element)
+                .border(1., c.border)
+                .child(label("No targets yet", c.text))
+                .child(
+                    text("Add a target (such as dev or prod) to generate awsesh.toml and automatically approve trust for this repository and its git worktrees.")
+                        .font(SMALL)
+                        .color(c.muted)
+                        .wrap(),
+                )
+                .child(button(
+                    "empty-add-project-target",
+                    "Add first target…",
+                    Command::EditProjectTarget(None),
+                    c,
+                )),
+        );
+    } else {
+        for target in &project.targets {
+            let t_name = target.name.clone();
+            let status_color = match target.status.as_str() {
+                "trusted" => c.accent,
+                "changed" => c.danger,
+                _ => c.muted,
+            };
+            let status_label = match target.status.as_str() {
+                "trusted" => "Trusted",
+                "changed" => "Changed",
+                _ => "Untrusted",
+            };
+            let role_text = target.role.as_deref().unwrap_or("auto role");
+            let region_text = target.region.as_deref().unwrap_or("default region");
+            let mut card = col()
+                .key(format!("project-target-{}", target.name))
+                .w_full()
+                .padding(12.)
+                .gap(6.)
+                .radius(8.)
+                .fill(c.element)
+                .border(1., c.border)
+                .child(
+                    row()
+                        .w_full()
+                        .center_y()
+                        .gap(8.)
+                        .child(label(&target.name, c.text).grow(1.).min_w(0.))
+                        .child(text(status_label).font(SMALL).color(status_color))
+                        .children(
+                            (target.status != "trusted" && project.file_exists).then(|| {
+                                button(
+                                    format!("trust-target-{}", t_name),
+                                    "Trust",
+                                    Command::TrustProject(Some(t_name.clone())),
+                                    c,
+                                )
+                            }),
+                        )
+                        .child(button(
+                            format!("edit-target-{}", t_name),
+                            "Edit…",
+                            Command::EditProjectTarget(Some(t_name.clone())),
+                            c,
+                        ))
+                        .child(button(
+                            format!("remove-target-{}", t_name),
+                            "Remove",
+                            Command::RemoveProjectTarget(t_name.clone()),
+                            c,
+                        )),
+                )
+                .child(
+                    text(format!(
+                        "{} · {} · {}",
+                        target.account_id, role_text, region_text
+                    ))
+                    .font(SMALL)
+                    .color(c.muted)
+                    .wrap(),
+                );
+            if let Some(url) = &target.start_url {
+                card = card.child(text(url).font(SMALL).color(c.muted).wrap());
+            }
+            if let Some(prev_acct) = &target.previous_account_id {
+                let prev_role = target.previous_role.as_deref().unwrap_or("auto");
+                card = card.child(
+                    text(format!("Previously approved: {prev_acct} ({prev_role})"))
+                        .font(SMALL)
+                        .color(c.danger)
+                        .wrap(),
+                );
+            }
+            content = content.child(card);
+        }
+    }
+
+    pane = pane.child(content);
+    pane
 }
 
 fn access_set_details(s: &Sesh, cx: &Cx<Sesh>, k: &Kit, c: &crate::theme::Colors) -> El {
@@ -2719,7 +3087,7 @@ fn access_profile_picker(
     layers: &mut Vec<El>,
     c: &crate::theme::Colors,
 ) -> Option<El> {
-    if form.args.get("replaceAlias").is_none() {
+    if form.args.get("replaceAlias").is_none() && form.args.get("replaceProjectTarget").is_none() {
         return None;
     }
     let editor = &s.access_sets.member;
@@ -2951,7 +3319,8 @@ fn access_profile_picker(
 
 fn form(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -> Option<El> {
     let form = s.form.as_ref()?;
-    let profile_editor = form.args.get("replaceAlias").is_some();
+    let profile_editor =
+        form.args.get("replaceAlias").is_some() || form.args.get("replaceProjectTarget").is_some();
     let creating_set = form.creating_access_set();
     let mut sheet = col()
         .key("form-dialog")
@@ -2991,6 +3360,9 @@ fn form(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -> Op
             "renamed" => "New group name",
             "accessSetName" => "Access set name",
             "alias" => "Profile alias",
+            "directory" => "Project folder",
+            "targetName" => "Target name",
+            "projectRegion" => "AWS region",
             "sessionName" => "SSO session",
             "accountId" => "AWS account",
             "roleName" => "IAM role",
@@ -3009,6 +3381,9 @@ fn form(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -> Op
             .placeholder(match name.as_str() {
                 "startUrl" => "Organization short name or full URL".into(),
                 "accessSetName" => "e.g. production-support".into(),
+                "directory" => "/path/to/your/monorepo".into(),
+                "targetName" => "e.g. dev or prod".into(),
+                "projectRegion" => "e.g. eu-north-1".into(),
                 _ => String::new(),
             })
             .disabled(
@@ -3030,6 +3405,14 @@ fn form(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -> Op
             .build(k)
             .key(format!("form-{}-field-{index}", form.id));
         field = field.child(input);
+        if name == "directory" && cfg!(target_os = "macos") {
+            field = field.child(button(
+                "choose-project-folder",
+                "Choose folder…",
+                Command::ChooseProjectFolder,
+                c,
+            ));
+        }
         if name == "startUrl" {
             let resolved = crate::sso_start_url(&edit.text);
             if resolved != edit.text.trim() {
@@ -3059,6 +3442,10 @@ fn form(s: &Sesh, k: &Kit, layers: &mut Vec<El>, c: &crate::theme::Colors) -> Op
             "Saving…"
         } else if form.operation == "installUpdate" {
             "Update"
+        } else if form.operation == "inspectProject" {
+            "Open"
+        } else if form.operation == "saveProject" && !form.fields.is_empty() {
+            "Save & Trust"
         } else if form.destructive {
             "Confirm"
         } else {
@@ -3437,7 +3824,7 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
         .appearance
         .access_set_list_width
         .clamp(ACCESS_SET_LIST_MIN_WIDTH, access_set_list_max);
-    let toolbar_pane_width = if s.screen == Screen::AccessSets {
+    let toolbar_pane_width = if matches!(s.screen, Screen::AccessSets | Screen::Projects) {
         access_set_list_width
     } else {
         inspector_width
@@ -3492,6 +3879,14 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
         body = match s.screen {
             Screen::Settings => body.child(settings(s, k, &mut layers, &c)),
             Screen::AccessSets => body.child(access_set_workspace(
+                s,
+                cx,
+                access_set_list_width,
+                (ACCESS_SET_LIST_MIN_WIDTH, access_set_list_max),
+                k,
+                &c,
+            )),
+            Screen::Projects => body.child(project_workspace(
                 s,
                 cx,
                 access_set_list_width,
