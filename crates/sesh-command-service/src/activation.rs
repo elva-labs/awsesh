@@ -1,4 +1,8 @@
-use crate::{Context, RoleEnvironment, identity, platform, progress, select::select};
+use crate::{
+    Context, RoleEnvironment, identity, platform, progress,
+    resolve::{AccountQuery, resolve_account},
+    select::select,
+};
 use anyhow::Result;
 use chrono::SecondsFormat;
 use clap::Args;
@@ -24,14 +28,19 @@ pub struct Options {
     profile: Option<String>,
 }
 
-pub async fn direct(
-    context: &Context,
-    session_name: String,
-    account_name: String,
-    role: Option<String>,
-    options: Options,
-    eval: bool,
-) -> Result<i32> {
+pub struct DirectRequest {
+    pub sso_session: Option<String>,
+    pub account_name: Option<String>,
+    pub role_name: Option<String>,
+    pub account_id: Option<String>,
+    pub start_url: Option<String>,
+    pub role_flag: Option<String>,
+    pub options: Options,
+    pub eval: bool,
+}
+
+pub async fn direct(context: &Context, request: DirectRequest) -> Result<i32> {
+    let eval = request.eval;
     let info = |message: &str| {
         if eval {
             eprintln!("{message}");
@@ -39,56 +48,143 @@ pub async fn direct(
             platform::info(message);
         }
     };
-    let Some(session) = context.storage.session(&session_name)? else {
-        let status = platform::failure(&format!(
-            "SSO session '{}' not found.",
-            platform::display(&session_name)
-        ));
-        info("Run 'awsesh auth --list' to see available sessions.");
-        return Ok(status);
+
+    let (session, token, account, role) = if let Some(account_id) = request
+        .account_id
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        if request
+            .account_name
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+            || request
+                .role_name
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+        {
+            let status =
+                platform::failure("Unexpected positional arguments when using --account-id.");
+            info(
+                "Usage: awsesh session --account-id <12-digit-id> [--start-url <url>] [--role <role-name>]",
+            );
+            return Ok(status);
+        }
+        let positional_role = request.sso_session.filter(|value| !value.is_empty());
+        let flag_role = request.role_flag.filter(|value| !value.is_empty());
+        if positional_role.is_some() && flag_role.is_some() {
+            let status =
+                platform::failure("Specify the role either positionally or with --role, not both.");
+            return Ok(status);
+        }
+        let resolved = match resolve_account(
+            &context.storage,
+            &AccountQuery {
+                account_id: &account_id,
+                start_url: request.start_url.as_deref(),
+                sso_region: None,
+                session_name: None,
+            },
+        )
+        .await?
+        {
+            Ok(resolved) => resolved,
+            Err(failure) => return Ok(failure.report(eval)),
+        };
+        (
+            resolved.session,
+            resolved.token,
+            resolved.account,
+            flag_role.or(positional_role),
+        )
+    } else {
+        if request
+            .start_url
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            let status = platform::failure("--start-url requires --account-id.");
+            info(
+                "Usage: awsesh session --account-id <12-digit-id> --start-url <url> [--role <role-name>]",
+            );
+            return Ok(status);
+        }
+        let Some(session_name) = request.sso_session.filter(|value| !value.is_empty()) else {
+            let status = platform::failure("Missing SSO session or --account-id.");
+            info("Usage: awsesh session <sso-session> <account-name> [role-name]");
+            info("   or: awsesh session --account-id <12-digit-id> [--role <role-name>]");
+            return Ok(status);
+        };
+        let Some(account_name) = request.account_name.filter(|value| !value.is_empty()) else {
+            let status = platform::failure("Missing account name or --account-id.");
+            info("Usage: awsesh session <sso-session> <account-name> [role-name]");
+            info("   or: awsesh session --account-id <12-digit-id> [--role <role-name>]");
+            return Ok(status);
+        };
+        let positional_role = request.role_name.filter(|value| !value.is_empty());
+        let flag_role = request.role_flag.filter(|value| !value.is_empty());
+        if positional_role.is_some() && flag_role.is_some() {
+            let status =
+                platform::failure("Specify the role either positionally or with --role, not both.");
+            return Ok(status);
+        }
+        let Some(session) = context.storage.session(&session_name)? else {
+            let status = platform::failure(&format!(
+                "SSO session '{}' not found.",
+                platform::display(&session_name)
+            ));
+            info("Run 'awsesh auth --list' to see available sessions.");
+            return Ok(status);
+        };
+        let Some(token) = context.storage.get_token(&session.start_url)? else {
+            let name = platform::display(&session_name);
+            let status = platform::failure(&format!("No valid token found for '{name}'."));
+            info(&format!("Run 'awsesh auth {name}' to authenticate first."));
+            return Ok(status);
+        };
+        let client = AwsClient::new(&session.sso_region)?;
+        let accounts = client.list_accounts(&token.token).await?;
+        let Some(account) = find_account(&accounts, &account_name).cloned() else {
+            let status = platform::failure(&format!(
+                "Account '{}' not found.",
+                platform::display(&account_name)
+            ));
+            info(&format!(
+                "Available accounts: {}",
+                accounts
+                    .iter()
+                    .map(|account| platform::display(&account.name))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
+            return Ok(status);
+        };
+        (session, token, account, flag_role.or(positional_role))
     };
-    let Some(token) = context.storage.get_token(&session.start_url)? else {
-        let name = platform::display(&session_name);
-        let status = platform::failure(&format!("No valid token found for '{name}'."));
-        info(&format!("Run 'awsesh auth {name}' to authenticate first."));
-        return Ok(status);
-    };
+
     let client = AwsClient::new(&session.sso_region)?;
-    let accounts = client.list_accounts(&token.token).await?;
-    let Some(account) = find_account(&accounts, &account_name) else {
-        let status = platform::failure(&format!(
-            "Account '{}' not found.",
-            platform::display(&account_name)
-        ));
-        info(&format!(
-            "Available accounts: {}",
-            accounts
-                .iter()
-                .map(|account| platform::display(&account.name))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ));
-        return Ok(status);
-    };
-    let role = match role.filter(|role| !role.is_empty()) {
+    let role = match role {
         Some(role) => Some(role),
         None => {
             let last = context.storage.last_selected()?;
-            if last.session.as_deref() == Some(&session_name)
-                && last.account.as_deref() == Some(&account_name)
+            if last.session.as_deref() == Some(session.name.as_str())
+                && (last.account.as_deref() == Some(account.name.as_str())
+                    || last.account.as_deref() == Some(account.account_id.as_str()))
             {
                 last.role.filter(|role| !role.is_empty())
             } else {
-                None
+                context
+                    .storage
+                    .preferred_role(&session.name, &account.account_id)?
+                    .filter(|role| !role.is_empty())
             }
         }
     };
     let Some(role) = role else {
         let status = platform::failure("No role specified and no previously selected role found.");
         info(&format!(
-            "Usage: awsesh {} {} <role-name>",
-            platform::display(&session_name),
-            platform::display(&account_name)
+            "Usage: awsesh session --account-id {} --role <role-name>",
+            platform::display(&account.account_id)
         ));
         return Ok(status);
     };
@@ -96,11 +192,11 @@ pub async fn direct(
         .list_account_roles(&token.token, &account.account_id)
         .await?;
     if !roles.contains(&role) {
-        let status = role_not_found(&account_name, &role, &roles, eval);
+        let status = role_not_found(&account.name, &role, &roles, eval);
         return Ok(status);
     }
 
-    if options.browser {
+    if request.options.browser {
         let url = client.get_account_url(&account.account_id, &session.start_url, &role);
         identity::open_console(&url, eval);
         return Ok(0);
@@ -109,14 +205,14 @@ pub async fn direct(
         &context.storage,
         &session,
         &account.account_id,
-        options.region.as_deref(),
+        request.options.region.as_deref(),
     )?;
     let activation = Activation {
         session,
-        account,
+        account: &account,
         role,
         region,
-        profile: options.profile,
+        profile: request.options.profile,
     };
     let (result, credentials) = activation.write(context, &client, &token).await?;
     if eval {
@@ -133,8 +229,8 @@ pub async fn direct(
         ));
         platform::info(&format!(
             "Account: {} ({})",
-            platform::display(&account_name),
-            platform::display(&account.account_id)
+            platform::display(&activation.account.name),
+            platform::display(&activation.account.account_id)
         ));
         platform::info(&format!("Role: {}", platform::display(&activation.role)));
         println!();
@@ -147,6 +243,9 @@ pub struct SetRequest {
     pub session: Option<String>,
     pub account: Option<String>,
     pub role: Option<String>,
+    pub account_id: Option<String>,
+    pub start_url: Option<String>,
+    pub role_flag: Option<String>,
     pub options: Options,
     pub eval: bool,
     pub json: bool,
@@ -154,87 +253,175 @@ pub struct SetRequest {
 
 pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
     let quiet = request.eval || request.json;
-    let sessions = context.storage.sessions()?;
-    if sessions.is_empty() {
-        let status = platform::failure("No SSO sessions configured.");
-        hint("Run 'awsesh' to create a new session.", quiet);
-        return Ok(status);
-    }
-    let session_name = request.session.filter(|name| !name.is_empty());
-    let account_name = request.account.filter(|name| !name.is_empty());
-    let (explicit_session, explicit_account) = (session_name.is_some(), account_name.is_some());
-    let session = if let Some(name) = session_name {
-        let Some(session) = context.storage.session(&name)? else {
-            let status = platform::failure(&format!(
-                "SSO session '{}' not found.",
-                platform::display(&name)
-            ));
-            hint("Run 'awsesh sessions' to see available sessions.", quiet);
-            return Ok(status);
-        };
-        session
-    } else {
-        let mut sessions = sessions;
-        if sessions.len() == 1 {
-            sessions.remove(0)
+    let (session, token, account, explicit_session, explicit_account, requested_role) =
+        if let Some(account_id) = request
+            .account_id
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+        {
+            if request
+                .account
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+                || request
+                    .role
+                    .as_deref()
+                    .is_some_and(|value| !value.is_empty())
+            {
+                let status =
+                    platform::failure("Unexpected positional arguments when using --account-id.");
+                hint(
+                    "Usage: awsesh set --account-id <12-digit-id> [--start-url <url>] [--role <role-name>]",
+                    quiet,
+                );
+                return Ok(status);
+            }
+            let positional_role = request.session.filter(|value| !value.is_empty());
+            let flag_role = request.role_flag.filter(|value| !value.is_empty());
+            if positional_role.is_some() && flag_role.is_some() {
+                return Ok(platform::failure(
+                    "Specify the role either positionally or with --role, not both.",
+                ));
+            }
+            let resolved = match resolve_account(
+                &context.storage,
+                &AccountQuery {
+                    account_id: &account_id,
+                    start_url: request.start_url.as_deref(),
+                    sso_region: None,
+                    session_name: None,
+                },
+            )
+            .await?
+            {
+                Ok(resolved) => resolved,
+                Err(failure) => return Ok(failure.report(quiet)),
+            };
+            context.storage.set_last_session(&resolved.session.name)?;
+            (
+                resolved.session,
+                resolved.token,
+                resolved.account,
+                true,
+                true,
+                flag_role.or(positional_role),
+            )
         } else {
-            let last = context.storage.last_session()?;
-            sessions.sort_by(|left, right| {
-                (Some(&left.name) != last.as_ref())
-                    .cmp(&(Some(&right.name) != last.as_ref()))
-                    .then_with(|| platform::display_collation().compare(&left.name, &right.name))
-            });
-            let selected = select(
-                "SSO session",
-                &sessions,
-                |session| (&session.name, Some(&session.start_url)),
-                quiet,
-            )?;
-            let Some(session) = selected else {
+            if request
+                .start_url
+                .as_deref()
+                .is_some_and(|value| !value.trim().is_empty())
+            {
+                let status = platform::failure("--start-url requires --account-id.");
+                hint(
+                    "Usage: awsesh set --account-id <12-digit-id> --start-url <url> [--role <role-name>]",
+                    quiet,
+                );
+                return Ok(status);
+            }
+            let positional_role = request.role.filter(|value| !value.is_empty());
+            let flag_role = request.role_flag.filter(|value| !value.is_empty());
+            if positional_role.is_some() && flag_role.is_some() {
+                return Ok(platform::failure(
+                    "Specify the role either positionally or with --role, not both.",
+                ));
+            }
+            let sessions = context.storage.sessions()?;
+            if sessions.is_empty() {
+                let status = platform::failure("No SSO sessions configured.");
+                hint("Run 'awsesh' to create a new session.", quiet);
+                return Ok(status);
+            }
+            let session_name = request.session.filter(|name| !name.is_empty());
+            let account_name = request.account.filter(|name| !name.is_empty());
+            let (explicit_session, explicit_account) =
+                (session_name.is_some(), account_name.is_some());
+            let session = if let Some(name) = session_name {
+                let Some(session) = context.storage.session(&name)? else {
+                    let status = platform::failure(&format!(
+                        "SSO session '{}' not found.",
+                        platform::display(&name)
+                    ));
+                    hint("Run 'awsesh sessions' to see available sessions.", quiet);
+                    return Ok(status);
+                };
+                session
+            } else {
+                let mut sessions = sessions;
+                if sessions.len() == 1 {
+                    sessions.remove(0)
+                } else {
+                    let last = context.storage.last_session()?;
+                    sessions.sort_by(|left, right| {
+                        (Some(&left.name) != last.as_ref())
+                            .cmp(&(Some(&right.name) != last.as_ref()))
+                            .then_with(|| {
+                                platform::display_collation().compare(&left.name, &right.name)
+                            })
+                    });
+                    let selected = select(
+                        "SSO session",
+                        &sessions,
+                        |session| (&session.name, Some(&session.start_url)),
+                        quiet,
+                    )?;
+                    let Some(session) = selected else {
+                        return Ok(0);
+                    };
+                    session.clone()
+                }
+            };
+            context.storage.set_last_session(&session.name)?;
+            let Some(token) =
+                crate::authenticate(&context.workflow, &context.storage, &session, quiet).await?
+            else {
                 return Ok(0);
             };
-            session.clone()
-        }
-    };
-    context.storage.set_last_session(&session.name)?;
-    let Some(token) =
-        crate::authenticate(&context.workflow, &context.storage, &session, quiet).await?
-    else {
-        return Ok(0);
-    };
+            let client = AwsClient::new(&session.sso_region)?;
+            let mut accounts = client.list_accounts(&token.token).await?;
+            if accounts.is_empty() {
+                return Ok(platform::failure("No accounts found for this session."));
+            }
+            let account = if let Some(name) = account_name {
+                let Some(account) = find_account(&accounts, &name).cloned() else {
+                    let status = platform::failure(&format!(
+                        "Account '{}' not found.",
+                        platform::display(&name)
+                    ));
+                    hint("Run 'awsesh accounts' to see available accounts.", quiet);
+                    return Ok(status);
+                };
+                account
+            } else {
+                let last = context.storage.last_account(&session.name)?;
+                accounts.sort_by(|left, right| {
+                    (Some(&left.account_id) != last.as_ref())
+                        .cmp(&(Some(&right.account_id) != last.as_ref()))
+                        .then_with(|| {
+                            platform::display_collation().compare(&left.name, &right.name)
+                        })
+                });
+                let selected = select(
+                    "account",
+                    &accounts,
+                    |account| (&account.name, Some(&account.account_id)),
+                    quiet,
+                )?;
+                let Some(account) = selected else {
+                    return Ok(0);
+                };
+                account.clone()
+            };
+            (
+                session,
+                token,
+                account,
+                explicit_session,
+                explicit_account,
+                flag_role.or(positional_role),
+            )
+        };
     let client = AwsClient::new(&session.sso_region)?;
-    let mut accounts = client.list_accounts(&token.token).await?;
-    if accounts.is_empty() {
-        return Ok(platform::failure("No accounts found for this session."));
-    }
-    let account = if let Some(name) = account_name {
-        let Some(account) = find_account(&accounts, &name) else {
-            let status = platform::failure(&format!(
-                "Account '{}' not found.",
-                platform::display(&name)
-            ));
-            hint("Run 'awsesh accounts' to see available accounts.", quiet);
-            return Ok(status);
-        };
-        account
-    } else {
-        let last = context.storage.last_account(&session.name)?;
-        accounts.sort_by(|left, right| {
-            (Some(&left.account_id) != last.as_ref())
-                .cmp(&(Some(&right.account_id) != last.as_ref()))
-                .then_with(|| platform::display_collation().compare(&left.name, &right.name))
-        });
-        let selected = select(
-            "account",
-            &accounts,
-            |account| (&account.name, Some(&account.account_id)),
-            quiet,
-        )?;
-        let Some(account) = selected else {
-            return Ok(0);
-        };
-        account
-    };
     context
         .storage
         .set_last_account(&session.name, &account.account_id)?;
@@ -248,7 +435,7 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
             platform::display(&account.name)
         )));
     }
-    let role = if let Some(role) = request.role.filter(|role| !role.is_empty()) {
+    let role = if let Some(role) = requested_role {
         let lowercase = role.to_lowercase();
         let selected = roles
             .iter()
@@ -313,7 +500,7 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
     )?;
     let activation = Activation {
         session,
-        account,
+        account: &account,
         role,
         region,
         profile: request.options.profile,
@@ -383,8 +570,11 @@ pub(crate) fn resolve_region(
     Ok(session.sso_region.trim().to_owned())
 }
 
-fn find_account<'a>(accounts: &'a [Account], name: &str) -> Option<&'a Account> {
-    let name = name.to_lowercase();
+fn find_account<'a>(accounts: &'a [Account], query: &str) -> Option<&'a Account> {
+    if let Some(account) = accounts.iter().find(|account| account.account_id == query) {
+        return Some(account);
+    }
+    let name = query.to_lowercase();
     accounts
         .iter()
         .find(|account| account.name.to_lowercase() == name)

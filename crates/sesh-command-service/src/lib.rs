@@ -4,6 +4,7 @@ mod identity;
 mod login;
 mod platform;
 mod progress;
+pub mod resolve;
 mod select;
 mod shell;
 
@@ -60,23 +61,41 @@ enum Command {
     Auth(Auth),
     /// Directly set credentials for a specific account and role.
     Session {
-        /// Configured SSO session name.
-        sso_session: String,
-        /// AWS account name.
-        account_name: String,
+        /// Configured SSO session name (or role name when --account-id is used).
+        sso_session: Option<String>,
+        /// AWS account name or 12-digit account ID.
+        account_name: Option<String>,
         /// IAM role name. If omitted, use the last role for this session and account.
         role_name: Option<String>,
+        /// 12-digit AWS account ID (resolves the owning local SSO session automatically).
+        #[arg(long, visible_alias = "account")]
+        account_id: Option<String>,
+        /// SSO start URL to disambiguate when an account appears in multiple SSO organizations.
+        #[arg(long)]
+        start_url: Option<String>,
+        /// IAM role name.
+        #[arg(long = "role")]
+        role_flag: Option<String>,
         #[command(flatten)]
         options: activation::Options,
     },
     /// Set AWS credentials for an account and role.
     Set {
-        /// Configured SSO session name.
+        /// Configured SSO session name (or role name when --account-id is used).
         session: Option<String>,
-        /// AWS account to select.
+        /// AWS account name or 12-digit account ID.
         account: Option<String>,
         /// IAM role to select.
         role: Option<String>,
+        /// 12-digit AWS account ID (resolves the owning local SSO session automatically).
+        #[arg(long, visible_alias = "account")]
+        account_id: Option<String>,
+        /// SSO start URL to disambiguate when an account appears in multiple SSO organizations.
+        #[arg(long)]
+        start_url: Option<String>,
+        /// IAM role name.
+        #[arg(long = "role")]
+        role_flag: Option<String>,
         /// Output the resulting credential metadata as JSON.
         #[arg(short, long)]
         json: bool,
@@ -315,14 +334,22 @@ async fn run_command(args: Arguments) -> Result<i32> {
             sso_session,
             account_name,
             role_name,
+            account_id,
+            start_url,
+            role_flag,
             options,
         }) => activation::direct(
             &context,
-            sso_session,
-            account_name,
-            role_name,
-            options,
-            args.eval,
+            activation::DirectRequest {
+                sso_session,
+                account_name,
+                role_name,
+                account_id,
+                start_url,
+                role_flag,
+                options,
+                eval: args.eval,
+            },
         )
         .await
         .map_err(|error| anyhow!("Failed to set credentials: {error}")),
@@ -330,6 +357,9 @@ async fn run_command(args: Arguments) -> Result<i32> {
             session,
             account,
             role,
+            account_id,
+            start_url,
+            role_flag,
             json,
             options,
         }) => {
@@ -339,6 +369,9 @@ async fn run_command(args: Arguments) -> Result<i32> {
                     session,
                     account,
                     role,
+                    account_id,
+                    start_url,
+                    role_flag,
                     options,
                     eval: args.eval,
                     json,
