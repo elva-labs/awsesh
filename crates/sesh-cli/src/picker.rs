@@ -11,6 +11,7 @@ mod keybindings;
 mod palette;
 mod pointer;
 mod preferences;
+mod projects;
 mod sessions;
 mod startup;
 mod toasts;
@@ -90,6 +91,7 @@ enum Screen {
         intent: RoleIntent,
     },
     AccessSets(access_sets::View),
+    ProjectTargets(projects::View),
     Credentials(credentials::View),
     Preferences(preferences::View),
     Help(HelpView),
@@ -111,6 +113,7 @@ enum Operation {
 struct Picker {
     app: App,
     workflow: Workflow,
+    project_config: Option<sesh_command_service::project::ProjectConfig>,
     snapshot: Snapshot,
     account_order: Vec<usize>,
     screen: Screen,
@@ -198,6 +201,9 @@ impl Picker {
             Screen::AccessSets(_) => {
                 return access_sets::render(self, &self.app.clone(), preferred);
             }
+            Screen::ProjectTargets(_) => {
+                return projects::render(self, &self.app.clone(), preferred);
+            }
             Screen::SessionForm(_)
             | Screen::ConfirmDelete(_)
             | Screen::Startup(_)
@@ -234,6 +240,7 @@ impl Picker {
             ("browser_open", "Open AWS Console"),
             ("credentials", "View credentials"),
             ("access_sets", "View access sets"),
+            ("project_targets", "View project targets (awsesh.toml)"),
             ("access_set_add", "Add an access set or profile"),
             ("access_set_edit", "Edit an access-set profile"),
             ("access_set_delete", "Delete an access set or profile"),
@@ -499,6 +506,7 @@ impl Picker {
                 Screen::Startup(_) => Some(startup::handle_key),
                 Screen::Roles { .. } => Some(account_view::role_key),
                 Screen::AccessSets(_) => Some(access_sets::handle_key),
+                Screen::ProjectTargets(_) => Some(projects::handle_key),
                 Screen::Credentials(_) => Some(credentials::handle_key),
                 Screen::Preferences(_) => Some(preferences::handle_key),
                 _ => None,
@@ -540,6 +548,7 @@ impl Picker {
                 Screen::SessionForm(_)
                 | Screen::Startup(_)
                 | Screen::AccessSets(_)
+                | Screen::ProjectTargets(_)
                 | Screen::Credentials(_)
                 | Screen::Preferences(_)
                 | Screen::Help(_) => return false,
@@ -565,6 +574,9 @@ impl Picker {
             } else if picker.keybindings.matches("access_sets", key) {
                 drop(picker);
                 access_sets::open(state, cx);
+            } else if picker.keybindings.matches("project_targets", key) {
+                drop(picker);
+                projects::open(state, cx);
             } else if picker.keybindings.matches("credentials", key) {
                 drop(picker);
                 credentials::open(state, cx);
@@ -758,6 +770,7 @@ pub fn pick(workflow: Workflow, session: Option<&str>) -> Result<Option<Selectio
     let picker = Rc::new(RefCell::new(Picker {
         app: app.clone(),
         workflow,
+        project_config: projects::discover_cwd(),
         account_order: account_view::account_order(&snapshot),
         snapshot,
         screen: Screen::Sessions,

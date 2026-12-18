@@ -557,6 +557,7 @@ pub(super) fn submit(state: &Rc<RefCell<Picker>>, cx: &mut Cx<'_>) {
         | Screen::Help(_)
         | Screen::Roles { .. }
         | Screen::AccessSets(_)
+        | Screen::ProjectTargets(_)
         | Screen::Credentials(_)
         | Screen::Preferences(_) => {}
         Screen::ConfirmDelete(name) => {

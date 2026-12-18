@@ -28,6 +28,7 @@ const DEFAULTS: &[(&str, &[&str])] = &[
     ("session_edit", &["e"]),
     ("session_delete", &["d"]),
     ("access_sets", &["s"]),
+    ("project_targets", &["t"]),
     ("access_set_add", &["a"]),
     ("access_set_edit", &["e"]),
     ("access_set_delete", &["d"]),
