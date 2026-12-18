@@ -1,4 +1,5 @@
 mod activation;
+pub mod exec;
 pub mod help;
 mod identity;
 mod login;

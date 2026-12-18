@@ -456,4 +456,135 @@ describe("CLI", () => {
       server.stop(true);
     }
   });
+
+  test("awsesh exec injects scoped credentials without mutating ~/.aws/credentials or whoami", async () => {
+    const startUrl = "https://exec-org.awsapps.com/start";
+    const expiresAt = new Date(Date.now() + 3600000);
+    const environment = testEnv({ TZ: "UTC" });
+    const tokenKey = createHash("sha256").update(startUrl).digest("hex").slice(0, 16);
+    await Bun.write(path.join(environment.XDG_CONFIG_HOME, "awsesh/sessions/exec-org.json"), JSON.stringify({
+      name: "exec-org",
+      startUrl,
+      ssoRegion: "eu-north-1",
+      defaultRegion: "eu-north-1",
+    }));
+    await Bun.write(path.join(environment.XDG_DATA_HOME, `awsesh/storage/token/${tokenKey}.json`), JSON.stringify({
+      token: "exec-token",
+      startUrl,
+      expiresAt,
+    }));
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const url = new URL(request.url);
+        switch (url.pathname) {
+          case "/assignment/accounts":
+            return Response.json({ accountList: [
+              { accountId: "123456789012", accountName: "Apps-Dev" },
+            ] });
+          case "/assignment/roles":
+            return Response.json({ roleList: [{ roleName: "AWSAdministratorAccess" }] });
+          case "/federation/credentials":
+            if (url.searchParams.get("role_name") !== "AWSAdministratorAccess") {
+              return new Response("Forbidden", { status: 403 });
+            }
+            return Response.json({ roleCredentials: {
+              accessKeyId: "ASIA-SCOPED-KEY",
+              secretAccessKey: "scoped-secret",
+              sessionToken: "scoped-session-token",
+              expiration: expiresAt.getTime(),
+            } });
+          default:
+            return new Response("Unexpected request", { status: 404 });
+        }
+      },
+    });
+    try {
+      const credentialsFile = path.join(homeDir, ".aws", "credentials");
+      const serviceEnv = testEnv({
+        AWS_ENDPOINT_URL: server.url.href,
+        AWS_PROFILE: "stale-prod-profile",
+        AWS_CONFIG_FILE: "/tmp/stale-config",
+      });
+
+      const inspectScript =
+        "console.log(JSON.stringify({ key: process.env.AWS_ACCESS_KEY_ID, secret: process.env.AWS_SECRET_ACCESS_KEY, token: process.env.AWS_SESSION_TOKEN, region: process.env.AWS_REGION, defaultRegion: process.env.AWS_DEFAULT_REGION, accountId: process.env.AWS_ACCOUNT_ID, profile: process.env.AWS_PROFILE ?? null, configFile: process.env.AWS_CONFIG_FILE ?? null }))";
+      const result = await runCli(
+        [
+          "exec",
+          "--account",
+          "123456789012",
+          "--role",
+          "AWSAdministratorAccess",
+          "--region",
+          "eu-west-1",
+          "--",
+          process.execPath,
+          "-e",
+          inspectScript,
+        ],
+        serviceEnv,
+      );
+      expect(result.exitCode).toBe(0);
+      expect(result.stderr).toContain("awsesh: 123456789012 (AWSAdministratorAccess, eu-west-1)");
+      expect(JSON.parse(result.stdout)).toEqual({
+        key: "ASIA-SCOPED-KEY",
+        secret: "scoped-secret",
+        token: "scoped-session-token",
+        region: "eu-west-1",
+        defaultRegion: "eu-west-1",
+        accountId: "123456789012",
+        profile: null,
+        configFile: null,
+      });
+
+      // ~/.aws/credentials and `awsesh whoami` remain completely untouched.
+      expect(await Bun.file(credentialsFile).exists()).toBe(false);
+      const whoami = await runCli(["whoami"], testEnv());
+      expect(whoami.exitCode).toBe(0);
+      expect(whoami.stdout).toContain("No AWS credentials currently configured");
+
+      // --quiet suppresses stderr banner and child exit status is preserved.
+      const exitResult = await runCli(
+        [
+          "exec",
+          "--quiet",
+          "--account-id",
+          "123456789012",
+          "--role",
+          "AWSAdministratorAccess",
+          "--",
+          process.execPath,
+          "-e",
+          "process.exit(42)",
+        ],
+        serviceEnv,
+      );
+      expect(exitResult.exitCode).toBe(42);
+      expect(exitResult.stderr).toBe("");
+
+      // Invalid role lists available roles cleanly.
+      const badRole = await runCli(
+        [
+          "exec",
+          "--account-id",
+          "123456789012",
+          "--role",
+          "NonExistentRole",
+          "--",
+          process.execPath,
+          "-e",
+          "process.exit(0)",
+        ],
+        serviceEnv,
+      );
+      expect(badRole.exitCode).toBe(1);
+      expect(badRole.stderr).toContain("Role 'NonExistentRole' not found");
+      expect(badRole.stderr).toContain("AWSAdministratorAccess");
+    } finally {
+      server.stop(true);
+    }
+  });
 });
