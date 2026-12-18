@@ -1,5 +1,6 @@
 use crate::{
     Context, RoleEnvironment, identity, platform, progress,
+    project::resolve_trusted_target,
     resolve::{AccountQuery, resolve_account},
     select::select,
 };
@@ -10,7 +11,7 @@ use serde::Serialize;
 use sesh_credentials::{RoleCredentials, SetCredentialOptions, SetCredentialResult};
 use sesh_sso::{Account, AwsClient};
 use sesh_storage::{Session, TokenCache};
-use std::io;
+use std::{env, io};
 
 #[derive(Args, Default)]
 pub struct Options {
@@ -32,6 +33,7 @@ pub struct DirectRequest {
     pub sso_session: Option<String>,
     pub account_name: Option<String>,
     pub role_name: Option<String>,
+    pub target: Option<String>,
     pub account_id: Option<String>,
     pub start_url: Option<String>,
     pub role_flag: Option<String>,
@@ -49,11 +51,71 @@ pub async fn direct(context: &Context, request: DirectRequest) -> Result<i32> {
         }
     };
 
-    let (session, token, account, role) = if let Some(account_id) = request
+    let target_name = request
+        .target
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let account_id_flag = request
         .account_id
         .map(|value| value.trim().to_owned())
-        .filter(|value| !value.is_empty())
-    {
+        .filter(|value| !value.is_empty());
+
+    if target_name.is_some() && account_id_flag.is_some() {
+        return Ok(platform::failure(
+            "Specify either --target or --account-id, not both.",
+        ));
+    }
+
+    let (session, token, account, role, target_region) = if let Some(target_name) = target_name {
+        if request
+            .sso_session
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+            || request
+                .account_name
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+            || request
+                .role_name
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+        {
+            let status = platform::failure("Unexpected positional arguments when using --target.");
+            info("Usage: awsesh session --target <name> [--role <role-name>] [-r <region>] [-e]");
+            return Ok(status);
+        }
+        let cwd = env::current_dir()?;
+        let (_, target) = match resolve_trusted_target(&context.paths.data_dir, &cwd, &target_name)?
+        {
+            Ok(found) => found,
+            Err(status) => return Ok(status),
+        };
+        let resolved = match resolve_account(
+            &context.storage,
+            &AccountQuery {
+                account_id: &target.account_id,
+                start_url: request.start_url.as_deref().or(target.start_url.as_deref()),
+                sso_region: target.sso_region.as_deref(),
+                session_name: None,
+            },
+        )
+        .await?
+        {
+            Ok(resolved) => resolved,
+            Err(failure) => return Ok(failure.report(eval)),
+        };
+        let role = request
+            .role_flag
+            .filter(|value| !value.is_empty())
+            .or(target.role);
+        (
+            resolved.session,
+            resolved.token,
+            resolved.account,
+            role,
+            target.region,
+        )
+    } else if let Some(account_id) = account_id_flag {
         if request
             .account_name
             .as_deref()
@@ -96,6 +158,7 @@ pub async fn direct(context: &Context, request: DirectRequest) -> Result<i32> {
             resolved.token,
             resolved.account,
             flag_role.or(positional_role),
+            None,
         )
     } else {
         if request
@@ -103,22 +166,24 @@ pub async fn direct(context: &Context, request: DirectRequest) -> Result<i32> {
             .as_deref()
             .is_some_and(|value| !value.trim().is_empty())
         {
-            let status = platform::failure("--start-url requires --account-id.");
+            let status = platform::failure("--start-url requires --account-id or --target.");
             info(
                 "Usage: awsesh session --account-id <12-digit-id> --start-url <url> [--role <role-name>]",
             );
             return Ok(status);
         }
         let Some(session_name) = request.sso_session.filter(|value| !value.is_empty()) else {
-            let status = platform::failure("Missing SSO session or --account-id.");
+            let status = platform::failure("Missing SSO session, --account-id, or --target.");
             info("Usage: awsesh session <sso-session> <account-name> [role-name]");
             info("   or: awsesh session --account-id <12-digit-id> [--role <role-name>]");
+            info("   or: awsesh session --target <name> [--role <role-name>]");
             return Ok(status);
         };
         let Some(account_name) = request.account_name.filter(|value| !value.is_empty()) else {
-            let status = platform::failure("Missing account name or --account-id.");
+            let status = platform::failure("Missing account name, --account-id, or --target.");
             info("Usage: awsesh session <sso-session> <account-name> [role-name]");
             info("   or: awsesh session --account-id <12-digit-id> [--role <role-name>]");
+            info("   or: awsesh session --target <name> [--role <role-name>]");
             return Ok(status);
         };
         let positional_role = request.role_name.filter(|value| !value.is_empty());
@@ -159,7 +224,7 @@ pub async fn direct(context: &Context, request: DirectRequest) -> Result<i32> {
             ));
             return Ok(status);
         };
-        (session, token, account, flag_role.or(positional_role))
+        (session, token, account, flag_role.or(positional_role), None)
     };
 
     let client = AwsClient::new(&session.sso_region)?;
@@ -205,7 +270,11 @@ pub async fn direct(context: &Context, request: DirectRequest) -> Result<i32> {
         &context.storage,
         &session,
         &account.account_id,
-        request.options.region.as_deref(),
+        request
+            .options
+            .region
+            .as_deref()
+            .or(target_region.as_deref()),
     )?;
     let activation = Activation {
         session,
@@ -243,6 +312,7 @@ pub struct SetRequest {
     pub session: Option<String>,
     pub account: Option<String>,
     pub role: Option<String>,
+    pub target: Option<String>,
     pub account_id: Option<String>,
     pub start_url: Option<String>,
     pub role_flag: Option<String>,
@@ -253,174 +323,246 @@ pub struct SetRequest {
 
 pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
     let quiet = request.eval || request.json;
-    let (session, token, account, explicit_session, explicit_account, requested_role) =
-        if let Some(account_id) = request
-            .account_id
-            .map(|value| value.trim().to_owned())
-            .filter(|value| !value.is_empty())
-        {
-            if request
+    let target_name = request
+        .target
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+    let account_id_flag = request
+        .account_id
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty());
+
+    if target_name.is_some() && account_id_flag.is_some() {
+        return Ok(platform::failure(
+            "Specify either --target or --account-id, not both.",
+        ));
+    }
+
+    let (
+        session,
+        token,
+        account,
+        explicit_session,
+        explicit_account,
+        requested_role,
+        target_region,
+    ) = if let Some(target_name) = target_name {
+        if request
+            .session
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+            || request
                 .account
                 .as_deref()
                 .is_some_and(|value| !value.is_empty())
-                || request
-                    .role
-                    .as_deref()
-                    .is_some_and(|value| !value.is_empty())
-            {
-                let status =
-                    platform::failure("Unexpected positional arguments when using --account-id.");
-                hint(
-                    "Usage: awsesh set --account-id <12-digit-id> [--start-url <url>] [--role <role-name>]",
-                    quiet,
-                );
-                return Ok(status);
-            }
-            let positional_role = request.session.filter(|value| !value.is_empty());
-            let flag_role = request.role_flag.filter(|value| !value.is_empty());
-            if positional_role.is_some() && flag_role.is_some() {
-                return Ok(platform::failure(
-                    "Specify the role either positionally or with --role, not both.",
-                ));
-            }
-            let resolved = match resolve_account(
-                &context.storage,
-                &AccountQuery {
-                    account_id: &account_id,
-                    start_url: request.start_url.as_deref(),
-                    sso_region: None,
-                    session_name: None,
-                },
-            )
-            .await?
-            {
-                Ok(resolved) => resolved,
-                Err(failure) => return Ok(failure.report(quiet)),
-            };
-            context.storage.set_last_session(&resolved.session.name)?;
-            (
-                resolved.session,
-                resolved.token,
-                resolved.account,
-                true,
-                true,
-                flag_role.or(positional_role),
-            )
-        } else {
-            if request
-                .start_url
+            || request
+                .role
                 .as_deref()
-                .is_some_and(|value| !value.trim().is_empty())
-            {
-                let status = platform::failure("--start-url requires --account-id.");
-                hint(
-                    "Usage: awsesh set --account-id <12-digit-id> --start-url <url> [--role <role-name>]",
-                    quiet,
-                );
-                return Ok(status);
-            }
-            let positional_role = request.role.filter(|value| !value.is_empty());
-            let flag_role = request.role_flag.filter(|value| !value.is_empty());
-            if positional_role.is_some() && flag_role.is_some() {
-                return Ok(platform::failure(
-                    "Specify the role either positionally or with --role, not both.",
+                .is_some_and(|value| !value.is_empty())
+        {
+            let status = platform::failure("Unexpected positional arguments when using --target.");
+            hint(
+                "Usage: awsesh set --target <name> [--role <role-name>] [-r <region>] [--json]",
+                quiet,
+            );
+            return Ok(status);
+        }
+        let cwd = env::current_dir()?;
+        let (_, target) = match resolve_trusted_target(&context.paths.data_dir, &cwd, &target_name)?
+        {
+            Ok(found) => found,
+            Err(status) => return Ok(status),
+        };
+        let resolved = match resolve_account(
+            &context.storage,
+            &AccountQuery {
+                account_id: &target.account_id,
+                start_url: request.start_url.as_deref().or(target.start_url.as_deref()),
+                sso_region: target.sso_region.as_deref(),
+                session_name: None,
+            },
+        )
+        .await?
+        {
+            Ok(resolved) => resolved,
+            Err(failure) => return Ok(failure.report(quiet)),
+        };
+        context.storage.set_last_session(&resolved.session.name)?;
+        let role = request
+            .role_flag
+            .filter(|value| !value.is_empty())
+            .or(target.role);
+        (
+            resolved.session,
+            resolved.token,
+            resolved.account,
+            true,
+            true,
+            role,
+            target.region,
+        )
+    } else if let Some(account_id) = account_id_flag {
+        if request
+            .account
+            .as_deref()
+            .is_some_and(|value| !value.is_empty())
+            || request
+                .role
+                .as_deref()
+                .is_some_and(|value| !value.is_empty())
+        {
+            let status =
+                platform::failure("Unexpected positional arguments when using --account-id.");
+            hint(
+                "Usage: awsesh set --account-id <12-digit-id> [--start-url <url>] [--role <role-name>]",
+                quiet,
+            );
+            return Ok(status);
+        }
+        let positional_role = request.session.filter(|value| !value.is_empty());
+        let flag_role = request.role_flag.filter(|value| !value.is_empty());
+        if positional_role.is_some() && flag_role.is_some() {
+            return Ok(platform::failure(
+                "Specify the role either positionally or with --role, not both.",
+            ));
+        }
+        let resolved = match resolve_account(
+            &context.storage,
+            &AccountQuery {
+                account_id: &account_id,
+                start_url: request.start_url.as_deref(),
+                sso_region: None,
+                session_name: None,
+            },
+        )
+        .await?
+        {
+            Ok(resolved) => resolved,
+            Err(failure) => return Ok(failure.report(quiet)),
+        };
+        context.storage.set_last_session(&resolved.session.name)?;
+        (
+            resolved.session,
+            resolved.token,
+            resolved.account,
+            true,
+            true,
+            flag_role.or(positional_role),
+            None,
+        )
+    } else {
+        if request
+            .start_url
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            let status = platform::failure("--start-url requires --account-id or --target.");
+            hint(
+                "Usage: awsesh set --account-id <12-digit-id> --start-url <url> [--role <role-name>]",
+                quiet,
+            );
+            return Ok(status);
+        }
+        let positional_role = request.role.filter(|value| !value.is_empty());
+        let flag_role = request.role_flag.filter(|value| !value.is_empty());
+        if positional_role.is_some() && flag_role.is_some() {
+            return Ok(platform::failure(
+                "Specify the role either positionally or with --role, not both.",
+            ));
+        }
+        let sessions = context.storage.sessions()?;
+        if sessions.is_empty() {
+            let status = platform::failure("No SSO sessions configured.");
+            hint("Run 'awsesh' to create a new session.", quiet);
+            return Ok(status);
+        }
+        let session_name = request.session.filter(|name| !name.is_empty());
+        let account_name = request.account.filter(|name| !name.is_empty());
+        let (explicit_session, explicit_account) = (session_name.is_some(), account_name.is_some());
+        let session = if let Some(name) = session_name {
+            let Some(session) = context.storage.session(&name)? else {
+                let status = platform::failure(&format!(
+                    "SSO session '{}' not found.",
+                    platform::display(&name)
                 ));
-            }
-            let sessions = context.storage.sessions()?;
-            if sessions.is_empty() {
-                let status = platform::failure("No SSO sessions configured.");
-                hint("Run 'awsesh' to create a new session.", quiet);
+                hint("Run 'awsesh sessions' to see available sessions.", quiet);
                 return Ok(status);
-            }
-            let session_name = request.session.filter(|name| !name.is_empty());
-            let account_name = request.account.filter(|name| !name.is_empty());
-            let (explicit_session, explicit_account) =
-                (session_name.is_some(), account_name.is_some());
-            let session = if let Some(name) = session_name {
-                let Some(session) = context.storage.session(&name)? else {
-                    let status = platform::failure(&format!(
-                        "SSO session '{}' not found.",
-                        platform::display(&name)
-                    ));
-                    hint("Run 'awsesh sessions' to see available sessions.", quiet);
-                    return Ok(status);
-                };
-                session
-            } else {
-                let mut sessions = sessions;
-                if sessions.len() == 1 {
-                    sessions.remove(0)
-                } else {
-                    let last = context.storage.last_session()?;
-                    sessions.sort_by(|left, right| {
-                        (Some(&left.name) != last.as_ref())
-                            .cmp(&(Some(&right.name) != last.as_ref()))
-                            .then_with(|| {
-                                platform::display_collation().compare(&left.name, &right.name)
-                            })
-                    });
-                    let selected = select(
-                        "SSO session",
-                        &sessions,
-                        |session| (&session.name, Some(&session.start_url)),
-                        quiet,
-                    )?;
-                    let Some(session) = selected else {
-                        return Ok(0);
-                    };
-                    session.clone()
-                }
             };
-            context.storage.set_last_session(&session.name)?;
-            let Some(token) =
-                crate::authenticate(&context.workflow, &context.storage, &session, quiet).await?
-            else {
-                return Ok(0);
-            };
-            let client = AwsClient::new(&session.sso_region)?;
-            let mut accounts = client.list_accounts(&token.token).await?;
-            if accounts.is_empty() {
-                return Ok(platform::failure("No accounts found for this session."));
-            }
-            let account = if let Some(name) = account_name {
-                let Some(account) = find_account(&accounts, &name).cloned() else {
-                    let status = platform::failure(&format!(
-                        "Account '{}' not found.",
-                        platform::display(&name)
-                    ));
-                    hint("Run 'awsesh accounts' to see available accounts.", quiet);
-                    return Ok(status);
-                };
-                account
+            session
+        } else {
+            let mut sessions = sessions;
+            if sessions.len() == 1 {
+                sessions.remove(0)
             } else {
-                let last = context.storage.last_account(&session.name)?;
-                accounts.sort_by(|left, right| {
-                    (Some(&left.account_id) != last.as_ref())
-                        .cmp(&(Some(&right.account_id) != last.as_ref()))
+                let last = context.storage.last_session()?;
+                sessions.sort_by(|left, right| {
+                    (Some(&left.name) != last.as_ref())
+                        .cmp(&(Some(&right.name) != last.as_ref()))
                         .then_with(|| {
                             platform::display_collation().compare(&left.name, &right.name)
                         })
                 });
                 let selected = select(
-                    "account",
-                    &accounts,
-                    |account| (&account.name, Some(&account.account_id)),
+                    "SSO session",
+                    &sessions,
+                    |session| (&session.name, Some(&session.start_url)),
                     quiet,
                 )?;
-                let Some(account) = selected else {
+                let Some(session) = selected else {
                     return Ok(0);
                 };
-                account.clone()
-            };
-            (
-                session,
-                token,
-                account,
-                explicit_session,
-                explicit_account,
-                flag_role.or(positional_role),
-            )
+                session.clone()
+            }
         };
+        context.storage.set_last_session(&session.name)?;
+        let Some(token) =
+            crate::authenticate(&context.workflow, &context.storage, &session, quiet).await?
+        else {
+            return Ok(0);
+        };
+        let client = AwsClient::new(&session.sso_region)?;
+        let mut accounts = client.list_accounts(&token.token).await?;
+        if accounts.is_empty() {
+            return Ok(platform::failure("No accounts found for this session."));
+        }
+        let account = if let Some(name) = account_name {
+            let Some(account) = find_account(&accounts, &name).cloned() else {
+                let status = platform::failure(&format!(
+                    "Account '{}' not found.",
+                    platform::display(&name)
+                ));
+                hint("Run 'awsesh accounts' to see available accounts.", quiet);
+                return Ok(status);
+            };
+            account
+        } else {
+            let last = context.storage.last_account(&session.name)?;
+            accounts.sort_by(|left, right| {
+                (Some(&left.account_id) != last.as_ref())
+                    .cmp(&(Some(&right.account_id) != last.as_ref()))
+                    .then_with(|| platform::display_collation().compare(&left.name, &right.name))
+            });
+            let selected = select(
+                "account",
+                &accounts,
+                |account| (&account.name, Some(&account.account_id)),
+                quiet,
+            )?;
+            let Some(account) = selected else {
+                return Ok(0);
+            };
+            account.clone()
+        };
+        (
+            session,
+            token,
+            account,
+            explicit_session,
+            explicit_account,
+            flag_role.or(positional_role),
+            None,
+        )
+    };
     let client = AwsClient::new(&session.sso_region)?;
     context
         .storage
@@ -496,7 +638,11 @@ pub async fn set(context: &Context, request: SetRequest) -> Result<i32> {
         &context.storage,
         &session,
         &account.account_id,
-        request.options.region.as_deref(),
+        request
+            .options
+            .region
+            .as_deref()
+            .or(target_region.as_deref()),
     )?;
     let activation = Activation {
         session,

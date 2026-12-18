@@ -4,6 +4,7 @@ use clap::Args;
 use serde::Serialize;
 use sesh_command_service::project::{
     PROJECT_CONFIG_FILE, ProjectConfig, ResolvedTarget, TrustStatus, TrustStore,
+    print_target_summary,
 };
 use std::{
     env,
@@ -179,36 +180,7 @@ pub fn run(context: &Context, args: TrustArgs, eval: bool) -> Result<i32> {
     Ok(0)
 }
 
-pub fn prompt_inline_trust(
-    target: &ResolvedTarget,
-    status: &TrustStatus,
-    config_display_path: &str,
-) -> Result<bool> {
-    if !io::stdin().is_terminal() || !io::stderr().is_terminal() {
-        return Ok(false);
-    }
-    let mut stderr = io::stderr().lock();
-    match status {
-        TrustStatus::Untrusted => writeln!(
-            stderr,
-            "Target '{}' in {} is not yet trusted:\n",
-            display(&target.name),
-            display(config_display_path)
-        )?,
-        TrustStatus::Changed { .. } => writeln!(
-            stderr,
-            "Target '{}' in {} has changed since it was last trusted:\n",
-            display(&target.name),
-            display(config_display_path)
-        )?,
-        TrustStatus::Trusted => return Ok(true),
-    }
-    print_target_summary(&mut stderr, target, status)?;
-    let prompt = format!("Trust target '{}'? [y/N] ", display(&target.name));
-    read_confirmation(&mut stderr, &prompt)
-}
-
-pub fn report_unknown_target(config: &ProjectConfig, name: &str) -> i32 {
+fn report_unknown_target(config: &ProjectConfig, name: &str) -> i32 {
     let status = sesh_command_service::failure(&format!(
         "Target '{}' not found in {}.",
         display(name),
@@ -230,45 +202,6 @@ fn status_label(status: &TrustStatus) -> &'static str {
         TrustStatus::Untrusted => "untrusted",
         TrustStatus::Changed { .. } => "changed",
     }
-}
-
-fn print_target_summary(
-    output: &mut impl Write,
-    target: &ResolvedTarget,
-    status: &TrustStatus,
-) -> io::Result<()> {
-    writeln!(
-        output,
-        "  {} [{}]",
-        display(&target.name),
-        status_label(status)
-    )?;
-    writeln!(output, "    Account:    {}", display(&target.account_id))?;
-    if let Some(role) = &target.role {
-        writeln!(output, "    Role:       {}", display(role))?;
-    }
-    if let Some(region) = &target.region {
-        writeln!(output, "    Region:     {}", display(region))?;
-    }
-    if let Some(start_url) = &target.start_url {
-        writeln!(output, "    Start URL:  {}", display(start_url))?;
-    }
-    if let Some(sso_region) = &target.sso_region {
-        writeln!(output, "    SSO Region: {}", display(sso_region))?;
-    }
-    if let TrustStatus::Changed {
-        previous_account_id,
-        previous_role,
-    } = status
-    {
-        writeln!(
-            output,
-            "    Previous:   {} ({})",
-            display(previous_account_id),
-            display(previous_role.as_deref().unwrap_or("unspecified role"))
-        )?;
-    }
-    writeln!(output)
 }
 
 fn read_confirmation(output: &mut impl Write, prompt: &str) -> Result<bool> {

@@ -1,15 +1,11 @@
-use crate::{Context, shell, snapshot::display, trust};
+use crate::{Context, shell, snapshot::display};
 use anyhow::{Context as _, Result, ensure};
 use clap::Args;
 use sesh_command_service::{
     exec::{ScopedCredentialsRequest, build_scoped_environment, fetch_scoped_credentials},
-    project::{PROJECT_CONFIG_FILE, ProjectConfig, TrustStatus, TrustStore},
+    project::resolve_trusted_target,
 };
-use std::{
-    env,
-    ffi::OsString,
-    io::{self, IsTerminal},
-};
+use std::{env, ffi::OsString};
 
 #[derive(Args)]
 pub struct ExecArgs {
@@ -63,78 +59,39 @@ pub async fn run(context: &Context, args: ExecArgs, eval: bool) -> Result<i32> {
         ));
     }
 
-    let (account_id, role, region, start_url, sso_region, label) = if let Some(target_name) =
-        target_name
-    {
-        let cwd = env::current_dir()?;
-        let Some(config) = ProjectConfig::discover(&cwd)? else {
-            let status = sesh_command_service::failure(&format!(
-                "No {PROJECT_CONFIG_FILE} found in {} or any parent directory.",
-                display(&cwd.to_string_lossy())
-            ));
-            eprintln!(
-                "Add an {PROJECT_CONFIG_FILE} file or pass --account-id <12-digit-id> directly."
+    let (account_id, role, region, start_url, sso_region, label) =
+        if let Some(target_name) = target_name {
+            let cwd = env::current_dir()?;
+            let (_, target) =
+                match resolve_trusted_target(&context.paths.data_dir, &cwd, target_name)? {
+                    Ok(found) => found,
+                    Err(status) => return Ok(status),
+                };
+            (
+                target.account_id,
+                args.role.clone().or(target.role),
+                args.region.clone().or(target.region),
+                args.start_url.clone().or(target.start_url),
+                target.sso_region,
+                Some(target.name),
+            )
+        } else if let Some(account_id) = explicit_account_id {
+            (
+                account_id.to_owned(),
+                args.role.clone(),
+                args.region.clone(),
+                args.start_url.clone(),
+                None,
+                None,
+            )
+        } else {
+            let status = sesh_command_service::failure(
+                "Specify a target from awsesh.toml or --account-id <12-digit-id>.",
             );
+            eprintln!("Usage: awsesh exec <target> -- <command>");
+            eprintln!("   or: awsesh exec --account-id <12-digit-id> --role <role> -- <command>");
             return Ok(status);
         };
-        let Some(target) = config.target(target_name) else {
-            return Ok(trust::report_unknown_target(&config, target_name));
-        };
-
-        let store = TrustStore::new(&context.paths.data_dir);
-        let trust_status = store.status(&config.scope, target)?;
-        if trust_status != TrustStatus::Trusted {
-            if io::stdin().is_terminal() && io::stderr().is_terminal() {
-                if !trust::prompt_inline_trust(target, &trust_status, &config.scope.display_path)? {
-                    eprintln!(
-                        "Aborted; target '{}' was not trusted.",
-                        display(&target.name)
-                    );
-                    return Ok(1);
-                }
-                store.approve(&config.scope, &[target])?;
-            } else {
-                let reason = match trust_status {
-                    TrustStatus::Changed { .. } => "has changed since it was last approved",
-                    _ => "is not trusted yet",
-                };
-                let status = sesh_command_service::failure(&format!(
-                    "Target '{}' in {} {reason}.",
-                    display(&target.name),
-                    display(&config.scope.display_path)
-                ));
-                eprintln!(
-                    "Run 'awsesh trust' in a terminal to review and approve targets for this repository."
-                );
-                return Ok(status);
-            }
-        }
-
-        (
-            target.account_id.clone(),
-            args.role.clone().or_else(|| target.role.clone()),
-            args.region.clone().or_else(|| target.region.clone()),
-            args.start_url.clone().or_else(|| target.start_url.clone()),
-            target.sso_region.clone(),
-            Some(target.name.clone()),
-        )
-    } else if let Some(account_id) = explicit_account_id {
-        (
-            account_id.to_owned(),
-            args.role.clone(),
-            args.region.clone(),
-            args.start_url.clone(),
-            None,
-            None,
-        )
-    } else {
-        let status = sesh_command_service::failure(
-            "Specify a target from awsesh.toml or --account-id <12-digit-id>.",
-        );
-        eprintln!("Usage: awsesh exec <target> -- <command>");
-        eprintln!("   or: awsesh exec --account-id <12-digit-id> --role <role> -- <command>");
-        return Ok(status);
-    };
 
     let credentials = match fetch_scoped_credentials(
         &context.storage,
