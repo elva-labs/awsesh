@@ -343,4 +343,117 @@ describe("CLI", () => {
       server.stop(true);
     }
   });
+
+  test("resolves accounts by 12-digit --account-id and disambiguates with --start-url", async () => {
+    const startUrlA = "https://org-a.awsapps.com/start";
+    const startUrlB = "https://org-b.awsapps.com/start";
+    const expiresAt = new Date(Date.now() + 3600000);
+    const environment = testEnv({ TZ: "UTC" });
+    const keyA = createHash("sha256").update(startUrlA).digest("hex").slice(0, 16);
+    const keyB = createHash("sha256").update(startUrlB).digest("hex").slice(0, 16);
+    await Bun.write(path.join(environment.XDG_CONFIG_HOME, "awsesh/sessions/org-a.json"), JSON.stringify({
+      name: "org-a",
+      startUrl: startUrlA,
+      ssoRegion: "eu-north-1",
+      defaultRegion: "eu-north-1",
+    }));
+    await Bun.write(path.join(environment.XDG_CONFIG_HOME, "awsesh/sessions/org-b.json"), JSON.stringify({
+      name: "org-b",
+      startUrl: startUrlB,
+      ssoRegion: "us-east-1",
+      defaultRegion: "us-west-2",
+    }));
+    await Bun.write(path.join(environment.XDG_DATA_HOME, `awsesh/storage/token/${keyA}.json`), JSON.stringify({
+      token: "token-a",
+      startUrl: startUrlA,
+      expiresAt,
+    }));
+    await Bun.write(path.join(environment.XDG_DATA_HOME, `awsesh/storage/token/${keyB}.json`), JSON.stringify({
+      token: "token-b",
+      startUrl: startUrlB,
+      expiresAt,
+    }));
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        const token = request.headers.get("x-amz-sso_bearer_token");
+        switch (new URL(request.url).pathname) {
+          case "/assignment/accounts":
+            if (token === "token-a") {
+              return Response.json({ accountList: [
+                { accountId: "111111111111", accountName: "Shared" },
+                { accountId: "222222222222", accountName: "Only-A" },
+              ] });
+            }
+            return Response.json({ accountList: [
+              { accountId: "111111111111", accountName: "Shared-B" },
+              { accountId: "333333333333", accountName: "Only-B" },
+            ] });
+          case "/assignment/roles":
+            return Response.json({ roleList: [{ roleName: "Admin" }] });
+          case "/federation/credentials":
+            return Response.json({ roleCredentials: {
+              accessKeyId: token === "token-a" ? "KEY-A" : "KEY-B",
+              secretAccessKey: "secret",
+              sessionToken: "sess-tok",
+              expiration: expiresAt.getTime(),
+            } });
+          default:
+            return new Response("Unexpected request", { status: 404 });
+        }
+      },
+    });
+    try {
+      const serviceEnv = testEnv({ AWS_ENDPOINT_URL: server.url.href });
+
+      // Invalid account ID fails cleanly.
+      const invalid = await runCli(["session", "--account-id", "1234", "--role", "Admin"], serviceEnv);
+      expect(invalid.exitCode).toBe(1);
+      expect(invalid.stderr).toContain("Invalid AWS account ID");
+
+      // Auto-discovers org-b from cold cache without passing a local session name.
+      const autoB = await runCli(["-e", "session", "--account-id", "333333333333", "Admin"], serviceEnv);
+      expect(autoB.exitCode).toBe(0);
+      expect(autoB.stderr).toBe("");
+      expect(autoB.stdout).toContain("export AWSESH_SESSION_NAME='org-b'");
+      expect(autoB.stdout).toContain("export AWSESH_ACCOUNT_ID='333333333333'");
+      expect(autoB.stdout).toContain("export AWS_REGION='us-west-2'");
+      expect(autoB.stdout).toContain("export AWS_ACCESS_KEY_ID='KEY-B'");
+
+      // Ambiguous account across both orgs fails and prompts for --start-url.
+      const ambiguous = await runCli(["session", "--account-id", "111111111111", "--role", "Admin"], serviceEnv);
+      expect(ambiguous.exitCode).toBe(1);
+      expect(ambiguous.stderr).toContain("matches multiple local SSO sessions");
+
+      // --start-url (with trailing slash) disambiguates cleanly in `set --json` using --account alias.
+      const disambiguated = await runCli(
+        ["set", "--account", "111111111111", "--start-url", `${startUrlA}/`, "--role", "Admin", "--json"],
+        serviceEnv,
+      );
+      expect(disambiguated.exitCode).toBe(0);
+      expect(JSON.parse(disambiguated.stdout)).toMatchObject({
+        sessionName: "org-a",
+        accountId: "111111111111",
+        roleName: "Admin",
+        region: "eu-north-1",
+      });
+
+      // Missing SSO organization prints a clear setup error.
+      const unknownOrg = await runCli(
+        ["session", "--account-id", "111111111111", "--start-url", "https://missing.awsapps.com/start", "--role", "Admin"],
+        serviceEnv,
+      );
+      expect(unknownOrg.exitCode).toBe(1);
+      expect(unknownOrg.stderr).toContain("No local SSO session configured for");
+
+      // Positional 12-digit account ID also matches in `session <sso> <account-id> <role>`.
+      const positionalId = await runCli(["-e", "session", "org-a", "222222222222", "Admin"], serviceEnv);
+      expect(positionalId.exitCode).toBe(0);
+      expect(positionalId.stdout).toContain("export AWSESH_ACCOUNT_NAME='Only-A'");
+    } finally {
+      server.stop(true);
+    }
+  });
 });
