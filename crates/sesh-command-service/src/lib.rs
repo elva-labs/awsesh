@@ -69,6 +69,9 @@ enum Command {
         account_name: Option<String>,
         /// IAM role name. If omitted, use the last role for this session and account.
         role_name: Option<String>,
+        /// Target name from awsesh.toml.
+        #[arg(long)]
+        target: Option<String>,
         /// 12-digit AWS account ID (resolves the owning local SSO session automatically).
         #[arg(long, visible_alias = "account")]
         account_id: Option<String>,
@@ -89,6 +92,9 @@ enum Command {
         account: Option<String>,
         /// IAM role to select.
         role: Option<String>,
+        /// Target name from awsesh.toml.
+        #[arg(long)]
+        target: Option<String>,
         /// 12-digit AWS account ID (resolves the owning local SSO session automatically).
         #[arg(long, visible_alias = "account")]
         account_id: Option<String>,
@@ -336,6 +342,7 @@ async fn run_command(args: Arguments) -> Result<i32> {
             sso_session,
             account_name,
             role_name,
+            target,
             account_id,
             start_url,
             role_flag,
@@ -346,6 +353,7 @@ async fn run_command(args: Arguments) -> Result<i32> {
                 sso_session,
                 account_name,
                 role_name,
+                target,
                 account_id,
                 start_url,
                 role_flag,
@@ -359,6 +367,7 @@ async fn run_command(args: Arguments) -> Result<i32> {
             session,
             account,
             role,
+            target,
             account_id,
             start_url,
             role_flag,
@@ -371,6 +380,7 @@ async fn run_command(args: Arguments) -> Result<i32> {
                     session,
                     account,
                     role,
+                    target,
                     account_id,
                     start_url,
                     role_flag,

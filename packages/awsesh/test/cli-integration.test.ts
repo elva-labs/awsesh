@@ -721,6 +721,26 @@ region = "eu-west-1"
         role: "ReadOnly",
       });
 
+      // `--target` works in `awsesh session -e` and `awsesh set --json` using the shared worktree trust!
+      const sessionTarget = await runCli(["-e", "session", "--target", "dev"], serviceEnv, worktreeDir);
+      expect(sessionTarget.exitCode).toBe(0);
+      expect(sessionTarget.stderr).toBe("");
+      expect(sessionTarget.stdout).toContain("export AWS_REGION='eu-north-1'");
+      expect(sessionTarget.stdout).toContain("export AWSESH_ACCOUNT_ID='123456789012'");
+      expect(sessionTarget.stdout).toContain("export AWSESH_ROLE_NAME='AWSAdministratorAccess'");
+
+      const setTarget = await runCli(["set", "--target", "prod", "--json"], serviceEnv, worktreeDir);
+      expect(setTarget.exitCode).toBe(0);
+      expect(JSON.parse(setTarget.stdout)).toMatchObject({
+        accountId: "987654321098",
+        roleName: "ReadOnly",
+        region: "eu-west-1",
+      });
+
+      const conflict = await runCli(["session", "--target", "dev", "--account-id", "123456789012"], serviceEnv, worktreeDir);
+      expect(conflict.exitCode).toBe(1);
+      expect(conflict.stderr).toContain("Specify either --target or --account-id, not both");
+
       // Modifying dev's account_id in the worktree invalidates trust immediately!
       await Bun.write(
         path.join(worktreeDir, "awsesh.toml"),
