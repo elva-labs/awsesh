@@ -89,9 +89,15 @@ impl ProjectConfig {
         let mut current = canonical.as_path();
         loop {
             let candidate = current.join(PROJECT_CONFIG_FILE);
-            if let Ok(metadata) = fs::metadata(&candidate) {
+            if let Ok(link_meta) = fs::symlink_metadata(&candidate) {
+                let target_meta = fs::metadata(&candidate).with_context(|| {
+                    format!(
+                        "{} exists but could not be opened (broken symlink or inaccessible)",
+                        candidate.display()
+                    )
+                })?;
                 ensure!(
-                    metadata.is_file(),
+                    target_meta.is_file() && !link_meta.is_dir(),
                     "{} exists but is not a regular file",
                     candidate.display()
                 );
@@ -142,7 +148,13 @@ impl ProjectConfig {
             .map(validate_region)
             .transpose()
             .with_context(|| format!("invalid [defaults].region in {}", canonical.display()))?;
-        let default_role = clean_optional_text(raw.defaults.role.as_deref());
+        let default_role = raw
+            .defaults
+            .role
+            .as_deref()
+            .map(validate_role_name)
+            .transpose()
+            .with_context(|| format!("invalid [defaults].role in {}", canonical.display()))?;
 
         let mut targets = BTreeMap::new();
         for (name, target) in raw.targets {
@@ -183,7 +195,15 @@ impl ProjectConfig {
                 })?),
                 None => default_region.clone(),
             };
-            let role = clean_optional_text(target.role.as_deref()).or_else(|| default_role.clone());
+            let role = match target.role.as_deref() {
+                Some(role) => Some(validate_role_name(role).with_context(|| {
+                    format!(
+                        "invalid role for target '{name}' in {}",
+                        canonical.display()
+                    )
+                })?),
+                None => default_role.clone(),
+            };
 
             targets.insert(
                 name.clone(),
@@ -211,11 +231,16 @@ impl ProjectConfig {
     }
 }
 
-fn clean_optional_text(value: Option<&str>) -> Option<String> {
-    value
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-        .map(ToOwned::to_owned)
+fn validate_role_name(raw: &str) -> Result<String> {
+    let role = raw.trim();
+    ensure!(
+        (1..=64).contains(&role.len())
+            && role
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"_+=,.@-".contains(&b)),
+        "invalid IAM role name '{role}': expected 1-64 characters from [A-Za-z0-9_+=,.@-]"
+    );
+    Ok(role.to_owned())
 }
 
 fn validate_target_name(name: &str) -> Result<()> {
@@ -569,6 +594,14 @@ region = "eu-west-1"
         )
         .unwrap();
         assert!(ProjectConfig::load(&http_url).is_err());
+
+        let bad_role = root.path().join("bad-role.toml");
+        fs::write(
+            &bad_role,
+            "[targets.dev]\naccount_id = \"123456789012\"\nrole = \"Admin\\nEvil\"\n",
+        )
+        .unwrap();
+        assert!(ProjectConfig::load(&bad_role).is_err());
     }
 
     #[test]
