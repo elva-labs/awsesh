@@ -286,4 +286,61 @@ describe("CLI", () => {
       server.stop(true);
     }
   });
+
+  test("exports non-empty AWS_REGION in --eval mode without -r using preferred region or ssoRegion fallback", async () => {
+    const startUrl = "https://region-fallback.awsapps.com/start";
+    const expiresAt = new Date(Date.now() + 3600000);
+    const environment = testEnv({ TZ: "UTC" });
+    const tokenKey = createHash("sha256").update(startUrl).digest("hex").slice(0, 16);
+    await Bun.write(path.join(environment.XDG_CONFIG_HOME, "awsesh/sessions/fallback.json"), JSON.stringify({
+      name: "fallback",
+      startUrl,
+      ssoRegion: "eu-central-1",
+      defaultRegion: "",
+    }));
+    await Bun.write(path.join(environment.XDG_DATA_HOME, `awsesh/storage/token/${tokenKey}.json`), JSON.stringify({
+      token: "fixture-token",
+      startUrl,
+      expiresAt,
+    }));
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch(request) {
+        switch (new URL(request.url).pathname) {
+          case "/assignment/accounts":
+            return Response.json({ accountList: [{ accountId: "123456789012", accountName: "Dev" }] });
+          case "/assignment/roles":
+            return Response.json({ roleList: [{ roleName: "Developer" }] });
+          case "/federation/credentials":
+            return Response.json({ roleCredentials: {
+              accessKeyId: "fixture-key",
+              secretAccessKey: "fixture-secret",
+              sessionToken: "fixture-token",
+              expiration: expiresAt.getTime(),
+            } });
+          default:
+            return new Response("Unexpected fixture request", { status: 404 });
+        }
+      },
+    });
+    try {
+      const serviceEnv = testEnv({ AWS_ENDPOINT_URL: server.url.href });
+      const fallbackEval = await runCli(["-e", "session", "fallback", "Dev", "Developer"], serviceEnv);
+      expect(fallbackEval.exitCode).toBe(0);
+      expect(fallbackEval.stderr).toBe("");
+      expect(fallbackEval.stdout).toContain("export AWS_REGION='eu-central-1'");
+
+      await Bun.write(
+        path.join(environment.XDG_DATA_HOME, "awsesh/storage/preference/preferred-regions.json"),
+        JSON.stringify({ fallback: { "123456789012": "eu-north-1" } }),
+      );
+      const preferredEval = await runCli(["-e", "set", "fallback", "Dev", "Developer"], serviceEnv);
+      expect(preferredEval.exitCode).toBe(0);
+      expect(preferredEval.stderr).toBe("");
+      expect(preferredEval.stdout).toContain("export AWS_REGION='eu-north-1'");
+    } finally {
+      server.stop(true);
+    }
+  });
 });
