@@ -86,10 +86,10 @@ Platform prerequisites:
 `dev:desktop` runs a debug build. On Windows the debug build keeps a console
 window for diagnostics; release builds do not.
 
-Rune and its upstream platform patches are pinned to the same Git revision in
-`Cargo.toml`. Keep those revisions together when upgrading the framework.
-The lockfile also keeps `gpu-allocator` on the same Windows bindings as
-`wgpu-hal`; preserve that alignment when updating Windows dependencies.
+`rune` and `rune-kit` are pinned to the same Git revision in `Cargo.toml`
+(across the shared and target-specific dependency tables); keep those revisions
+aligned when upgrading the framework. Rune ships zero vendored crates and
+requires no `[patch.crates-io]` entries.
 
 ### Verification and previews
 
@@ -97,15 +97,16 @@ The lockfile also keeps `gpu-allocator` on the same Windows bindings as
 cd packages/desktop
 cargo test --locked
 cargo run -- --preview
-cargo run -- --scene expanded --size 1200x780 --snap expanded.png --chrome
-cargo run -- --scene folded --size 1200x780 --snap folded.png --chrome
+cargo run --features rune/tooling -- --scene expanded --size 1200x780 --snap expanded.png --chrome
+cargo run --features rune/tooling -- --scene folded --size 1200x780 --snap folded.png --chrome
 ```
 
 `--preview` and the named snapshot scenes use sample data, skip workspace access,
 and do not save window geometry. Other scenes include `settings`,
 `credentials`, `credentials-selected`, `authenticated`, `session-form`,
 `commands` and `large` (1,000 accounts across ten groups). Headless snapshot and
-script tooling requires `--features rune/tooling` when building or running.
+script tooling requires `--features rune/tooling` when building or running
+(in both debug and release builds, since `Cargo.toml` sets `default-features = false`).
 `--chrome` checks that app controls clear the native macOS buttons.
 Rune also accepts `--script`, `--video`, `--tree` and `--trace` for deterministic
 interaction and motion inspection. With `rune/tooling` enabled, use

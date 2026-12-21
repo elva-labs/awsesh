@@ -800,7 +800,7 @@ fn sidebar(s: &Sesh, cx: &Cx<Sesh>, theme_fingerprint: u64, c: &crate::theme::Co
     }
     scrollable.hash(&mut stamp);
 
-    rune::memo::memo("sidebar-pane", stamp.finish(), || {
+    rune::memo::memo("sidebar", stamp.finish(), || {
         let mut organizations = col()
             .w_full()
             .gap(SIDEBAR_ROW_GAP)
@@ -2254,16 +2254,21 @@ fn inspector(
                 .hover(c.control_hover)
                 .on_press(move |s: &mut Sesh, tx: &mut Tx| s.dispatch(command.clone(), tx));
         }
-        let roles = select::options(&account.roles);
-        let role = Combobox::new("role", &s.roles, &roles, |s: &mut Sesh| &mut s.roles)
-            .label("Role")
-            .placeholder("Select a role")
-            .current(s.role.as_deref())
-            .width(width - 36.)
-            .trigger(trigger)
-            .disabled(!choose_role)
-            .on_choose(|s: &mut Sesh, role, tx| s.dispatch(Command::SelectRole(role.into()), tx))
-            .build(k, layers);
+        let role = if choose_role {
+            let roles = select::options(&account.roles);
+            Combobox::new("role", &s.roles, &roles, |s: &mut Sesh| &mut s.roles)
+                .label("Role")
+                .placeholder("Select a role")
+                .current(s.role.as_deref())
+                .width(width - 36.)
+                .trigger(trigger)
+                .on_choose(|s: &mut Sesh, role, tx| {
+                    s.dispatch(Command::SelectRole(role.into()), tx)
+                })
+                .build(k, layers)
+        } else {
+            el().key("role-trigger").child(trigger)
+        };
         let preferred = account.preferred_role == s.role && s.role.is_some();
         panel = panel.child(
             col().gap(6.).child(label("Role", c.text)).child(
@@ -3513,7 +3518,7 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
     let default_label = s.default_credential_label();
     let status =
         rune::memo::memo(
-            "status-bar-pane",
+            "status-bar",
             (
                 theme_fingerprint,
                 s.initialized,

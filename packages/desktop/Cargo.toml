@@ -12,12 +12,13 @@ path = "src/main.rs"
 embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "7ef18eff12cd8e255715015061509fa46f07d5f1", default-features = false, features = ["cpu-boot", "tt-hinting"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
 
 [dependencies]
 anyhow = "1"
-rune = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", default-features = false, features = ["accessibility", "embedded-fonts", "metal-backend"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232", default-features = false }
+rune = { git = "https://github.com/anomalyco/rune", rev = "7ef18eff12cd8e255715015061509fa46f07d5f1", default-features = false, features = ["accessibility", "desktop-shell", "embedded-sans", "icons", "layer-effects", "partial-damage", "retained-paint", "text-edit", "virtual-list"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "7ef18eff12cd8e255715015061509fa46f07d5f1", default-features = false, features = ["extra-widgets", "menu"] }
 chrono = "0.4"
 raw-window-handle = "0.6"
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
@@ -39,23 +40,64 @@ tokio = { version = "1", features = ["macros"] }
 libc = "0.2"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSResponder", "NSView", "NSWindow"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "7ef18eff12cd8e255715015061509fa46f07d5f1", default-features = false, features = ["aat", "metal-backend"] }
 
 [profile.release]
+opt-level = "s"
 strip = true
 lto = "thin"
 panic = "abort"
 
-[patch.crates-io]
-wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
-winit = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
-parley_engine = { git = "https://github.com/anomalyco/rune", rev = "d1bc8097ac0fc9231a1e20c6ba032f9107046232" }
+[profile.release.build-override]
+opt-level = 0
+debug = 0
+
+# Keep compute-dense inner-loop Rune leaf crates at -O3 while optimizing the binary for size (-Os).
+[profile.release.package.rune-cpu-boot]
+opt-level = 3
+
+[profile.release.package.rune-layout]
+opt-level = 3
+
+[profile.release.package.rune-motion]
+opt-level = 3
+
+[profile.release.package.rune-paint]
+opt-level = 3
+
+[profile.release.package.rune-shape]
+opt-level = 3
+
+[profile.release.package.rune-svg]
+opt-level = 3
 
 [profile.dev]
 debug = "line-tables-only"
+split-debuginfo = "unpacked"
 
 [profile.dev.package."*"]
 debug = false
 
-# Optimize the UI runtime while keeping desktop code unoptimized for debugging.
-[profile.dev.package.rune]
-opt-level = 1
+[profile.dev.build-override]
+opt-level = 0
+debug = 0
+
+# Optimize compute-heavy Rune leaf crates while keeping desktop code unoptimized for debugging.
+# Uses opt-level = 2 rather than 1 to avoid the rustc 1.99.1 aarch64 PartialEq miscompile.
+[profile.dev.package.rune-layout]
+opt-level = 2
+
+[profile.dev.package.rune-motion]
+opt-level = 2
+
+[profile.dev.package.rune-paint]
+opt-level = 2
+
+[profile.dev.package.rune-shape]
+opt-level = 2
+
+[profile.dev.package.rune-svg]
+opt-level = 2
+
+[profile.dev.package.rune-text]
+opt-level = 2
