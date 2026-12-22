@@ -1,0 +1,78 @@
+namespace sesh_themes
+
+priv fn minimal_valid_theme_json() -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_str("{\"defs\":{\"bg\":\"#123\",\"fg\":{\"dark\":\"#fff\",\"light\":0}},\"theme\":{")
+    let tokens = color_tokens()
+    for i in 0..tokens.len() {
+        if i > 0 { b.push_byte(',') }
+        let tok = tokens[i].clone()
+        b.push_byte('"')
+        b.push_str(tok)
+        b.push_str("\":")
+        if tok == "background" {
+            b.push_str("\"bg\"")
+        } else if tok == "text" {
+            b.push_str("\"fg\"")
+        } else if tok == "border" {
+            b.push_str("\"transparent\"")
+        } else {
+            b.push_str("\"#aabbcc\"")
+        }
+    }
+    b.push_str("}}")
+    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+}
+
+test "resolves shorthand hex, ANSI codes, transparent, and light/dark defs" {
+    let palettes = resolve_theme_json(minimal_valid_theme_json())?
+    assert palettes.dark.get_view("background") is .Some(v) && v.to_owned() == "#112233"
+    assert palettes.dark.get_view("text") is .Some(v) && v.to_owned() == "#ffffff"
+    assert palettes.light.get_view("text") is .Some(v) && v.to_owned() == "#000000"
+    assert palettes.dark.get_view("border") is .Some(v) && v.to_owned() == "#00000000"
+    assert palettes.has_selected_list_item_text
+    assert palettes.subtle_opacity == 0.6
+}
+
+test "detects circular theme references cleanly" {
+    let bad = "{\"defs\":{\"a\":\"b\",\"b\":\"a\"},\"theme\":{\"primary\":\"a\"}}"
+    let r = try resolve_theme_json(bad)
+    assert r.is_err()
+}
+
+test "validates custom theme directory in-memory via MemFs" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/themes")?
+        std.sys.write_text("/themes/custom.json", minimal_valid_theme_json())?
+        let names = check_theme_directory("/themes")?
+        assert names == ["custom"]
+    }
+}
+
+test "ANSI 256 color table always emits valid 7-byte #rrggbb hex" (seed: u64, mut random: std.Tape) {
+    let code = random.pick(256).to_u8()
+    let hex = ansi_color(code)
+    assert hex.len() == 7
+    assert normalize_hex(hex) is .Some(norm) && norm == hex
+}
+
+test "3-digit shorthand hex expansion doubles every channel" (seed: u64, mut random: std.Tape) {
+    let digits = "0123456789abcdef"
+    let r = digits.byte(random.pick(16))
+    let g = digits.byte(random.pick(16))
+    let b = digits.byte(random.pick(16))
+    let short = std.bytes.Bytes.new()
+    short.push_byte('#')
+    short.push_byte(r)
+    short.push_byte(g)
+    short.push_byte(b)
+    let raw = short.to_str()?
+    let .Some(expanded) = normalize_hex(raw) else {
+        assert false
+        return
+    }
+    assert expanded.len() == 7
+    assert expanded.byte(1) == r && expanded.byte(2) == r
+    assert expanded.byte(3) == g && expanded.byte(4) == g
+    assert expanded.byte(5) == b && expanded.byte(6) == b
+}

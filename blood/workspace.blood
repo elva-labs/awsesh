@@ -1,0 +1,3 @@
+Workspace {
+    members: ["sesh_verify", "sesh_themes"]
+}

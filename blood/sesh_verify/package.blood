@@ -1,0 +1,4 @@
+Package {
+    name: "sesh_verify"
+    entry: "sesh_verify.main"
+}

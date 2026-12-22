@@ -1,0 +1,4 @@
+Package {
+    name: "sesh_themes"
+    entry: "sesh_themes.main"
+}

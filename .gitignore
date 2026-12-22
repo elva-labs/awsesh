@@ -6,6 +6,7 @@ bun.lockb
 dist/
 build/
 target/
+.blood/
 # The executable and Node addon dependency graphs are locked for distribution.
 crates/*/Cargo.lock
 !crates/sesh-cli/Cargo.lock

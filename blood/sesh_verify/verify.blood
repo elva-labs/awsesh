@@ -1,0 +1,724 @@
+namespace sesh_verify
+
+/// Error returned when a binary or archive fails verification.
+@derive(Eq, Show)
+pub struct VerifyError {
+    pub message: str
+}
+
+/// Target Linux CPU architecture for ELF release checks.
+@derive(Copy, Eq, Show)
+pub enum Arch {
+    X64
+    Arm64
+}
+
+priv const ELF_CLASS_64: u8 = 2
+priv const ELF_DATA_LSB: u8 = 1
+priv const ET_EXEC: u16 = 2
+priv const ET_DYN: u16 = 3
+priv const EM_X86_64: u16 = 62
+priv const EM_AARCH64: u16 = 183
+priv const PT_LOAD: u32 = 1
+priv const PT_INTERP: u32 = 3
+priv const PF_X: u32 = 1
+priv const SHT_DYNAMIC: u32 = 6
+priv const SHT_NOTE: u32 = 7
+priv const SHT_GNU_VERNEED: u32 = 0x6ffffffe
+priv const DT_NULL: u64 = 0
+priv const DT_NEEDED: u64 = 1
+priv const NT_GNU_PROPERTY_TYPE_0: u32 = 5
+priv const GNU_PROPERTY_X86_ISA_1_NEEDED: u32 = 0xc0008002
+priv const X86_ISA_ABOVE_BASELINE: u32 = 0x0e
+
+priv const PE_MACHINE_X64: u16 = 0x8664
+priv const PE32_PLUS_MAGIC: u16 = 0x20b
+priv const PE_SUBSYSTEM_GUI: u16 = 2
+
+priv fn fail_msg(message: str) -> VerifyError {
+    VerifyError { message: message.clone() }
+}
+
+priv fn read_u16_le(data: [u8], at: u64) -> Option<u16> {
+    if at + 2 > data.len() {
+        return .None
+    }
+    let lo = data[at].to_u16()
+    let hi = data[at + 1].to_u16()
+    .Some(lo | (hi << 8))
+}
+
+priv fn read_u32_le(data: [u8], at: u64) -> Option<u32> {
+    if at + 4 > data.len() {
+        return .None
+    }
+    let b0 = data[at].to_u32()
+    let b1 = data[at + 1].to_u32()
+    let b2 = data[at + 2].to_u32()
+    let b3 = data[at + 3].to_u32()
+    .Some(b0 | (b1 << 8) | (b2 << 16) | (b3 << 24))
+}
+
+priv fn read_u64_le(data: [u8], at: u64) -> Option<u64> {
+    let .Some(lo) = read_u32_le(data, at) else { return .None }
+    let .Some(hi) = read_u32_le(data, at + 4) else { return .None }
+    .Some(lo.to_u64() | (hi.to_u64() << 32))
+}
+
+priv fn read_cstr(data: [u8], start: u64, limit: u64) -> Option<str> {
+    if start >= limit || limit > data.len() {
+        return .None
+    }
+    let end = std.bytes.find_byte(data, start, limit, 0)
+    let slice = data[start..end]
+    let text = try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
+}
+
+priv fn path_basename(path: str) -> str {
+    let bytes = std.bytes.of_str(path)
+    let mut_last: u64 = 0
+    let found = false
+    for i in 0..bytes.len() {
+        if bytes[i] == '/' || bytes[i] == '\\' {
+            mut_last = i + 1
+            found = true
+        }
+    }
+    if !found {
+        return path.clone()
+    }
+    let tail = bytes.view_of()[mut_last..bytes.len()]
+    try { std.text.from_utf8_slice(tail)? } catch { std.Malformed { .. } => path.clone() }
+}
+
+priv fn slice_contains_str(xs: [str], target: str) -> bool {
+    for item in xs {
+        if item == target {
+            return true
+        }
+    }
+    false
+}
+
+priv fn is_system_library(name: str) -> bool {
+    name == "libc.so.6"
+        || name == "libdl.so.2"
+        || name == "libgcc_s.so.1"
+        || name == "libm.so.6"
+        || name == "libpthread.so.0"
+        || name == "libresolv.so.2"
+        || name == "librt.so.1"
+        || name == "libutil.so.1"
+}
+
+priv fn expected_machine(arch: Arch) -> u16 {
+    match arch {
+        .X64 => EM_X86_64
+        .Arm64 => EM_AARCH64
+    }
+}
+
+priv fn expected_loader(arch: Arch) -> str {
+    match arch {
+        .X64 => "ld-linux-x86-64.so.2"
+        .Arm64 => "ld-linux-aarch64.so.1"
+    }
+}
+
+priv fn arch_name(arch: Arch) -> str {
+    match arch {
+        .X64 => "x64"
+        .Arm64 => "arm64"
+    }
+}
+
+/// Checks whether a GLIBC symbol version string (e.g. "2.17") is <= 2.17.
+pub fn is_allowed_glibc_version(version: str) -> bool {
+    let parts = version.split(".")
+    if parts.len() < 2 {
+        return false
+    }
+    let nums: Vec<u64> = []
+    for part in parts {
+        if part.is_empty() {
+            return false
+        }
+        let parsed = try { std.num.parse_u64(part)? } catch {
+            std.Malformed { .. } => return false
+            std.Overflow { .. } => return false
+        }
+        nums.push(parsed)
+    }
+    let major = nums[0]
+    let minor = nums[1]
+    if major < 2 {
+        return true
+    }
+    if major > 2 {
+        return false
+    }
+    if minor < 17 {
+        return true
+    }
+    if minor > 17 {
+        return false
+    }
+    // 2.17.x where x > 0 exceeds 2.17
+    for i in 2..nums.len() {
+        if nums[i] > 0 {
+            return false
+        }
+    }
+    true
+}
+
+priv fn check_elf64_header(data: [u8], arch: Arch) -> (u64, u16, u16, u64, u16, u16) fails { VerifyError } {
+    if data.len() < 64 {
+        fail fail_msg("file too small for ELF64 header")
+    }
+    if data[0] != 0x7f || data[1] != 'E' || data[2] != 'L' || data[3] != 'F' {
+        fail fail_msg("missing ELF magic")
+    }
+    if data[4] != ELF_CLASS_64 {
+        fail fail_msg("expected Class: ELF64")
+    }
+    if data[5] != ELF_DATA_LSB {
+        fail fail_msg("expected Data: 2's complement, little endian")
+    }
+    let .Some(machine) = read_u16_le(data, 18) else {
+        fail fail_msg("truncated ELF header")
+    }
+    if machine != expected_machine(arch) {
+        fail fail_msg("expected Machine for ${arch_name(arch)}")
+    }
+    let .Some(e_phoff) = read_u64_le(data, 32) else { fail fail_msg("truncated e_phoff") }
+    let .Some(e_shoff) = read_u64_le(data, 40) else { fail fail_msg("truncated e_shoff") }
+    let .Some(e_phentsize) = read_u16_le(data, 54) else { fail fail_msg("truncated e_phentsize") }
+    let .Some(e_phnum) = read_u16_le(data, 56) else { fail fail_msg("truncated e_phnum") }
+    let .Some(e_shentsize) = read_u16_le(data, 58) else { fail fail_msg("truncated e_shentsize") }
+    let .Some(e_shnum) = read_u16_le(data, 60) else { fail fail_msg("truncated e_shnum") }
+    (e_phoff, e_phentsize, e_phnum, e_shoff, e_shentsize, e_shnum)
+}
+
+/// Verifies a Linux ELF64 binary's architecture, loader, DT_NEEDED dependencies,
+/// and GLIBC <= 2.17 symbol versions directly from raw bytes (zero readelf calls).
+pub fn verify_elf_abi(data: [u8], arch: Arch, sibling_names: [str]) -> Vec<str> fails { VerifyError } {
+    let (e_phoff, e_phentsize, e_phnum, e_shoff, e_shentsize, e_shnum) = check_elf64_header(data, arch)?
+    let loader = expected_loader(arch)
+
+    // 1. Check PT_INTERP program header if present.
+    if e_phnum > 0 && e_phentsize >= 56 {
+        let ph_size = e_phentsize.to_u64()
+        let ph_count = e_phnum.to_u64()
+        if e_phoff + ph_size * ph_count > data.len() {
+            fail fail_msg("invalid ELF program header table bounds")
+        }
+        for i in 0..ph_count {
+            let off = e_phoff + i * ph_size
+            let .Some(p_type) = read_u32_le(data, off) else { continue }
+            if p_type == PT_INTERP {
+                let .Some(p_offset) = read_u64_le(data, off + 8) else {
+                    fail fail_msg("truncated PT_INTERP")
+                }
+                let .Some(p_filesz) = read_u64_le(data, off + 32) else {
+                    fail fail_msg("truncated PT_INTERP size")
+                }
+                let .Some(interp) = read_cstr(data, p_offset, p_offset + p_filesz) else {
+                    fail fail_msg("invalid PT_INTERP string")
+                }
+                if path_basename(interp) != loader {
+                    fail fail_msg("unexpected program interpreter: $interp")
+                }
+            }
+        }
+    }
+
+    let needed: Vec<str> = []
+    if e_shnum == 0 || e_shentsize < 64 {
+        return needed
+    }
+    let sh_size = e_shentsize.to_u64()
+    let sh_count = e_shnum.to_u64()
+    if e_shoff + sh_size * sh_count > data.len() {
+        fail fail_msg("invalid ELF section header table bounds")
+    }
+
+    // 2. Walk SHT_DYNAMIC (DT_NEEDED) and SHT_GNU_VERNEED (GLIBC_* versions).
+    for i in 0..sh_count {
+        let sh = e_shoff + i * sh_size
+        let .Some(sh_type) = read_u32_le(data, sh + 4) else { continue }
+        let .Some(sh_offset) = read_u64_le(data, sh + 24) else { continue }
+        let .Some(sh_size_bytes) = read_u64_le(data, sh + 32) else { continue }
+        let .Some(sh_link) = read_u32_le(data, sh + 40) else { continue }
+
+        if sh_type == SHT_DYNAMIC {
+            let strtab_idx = sh_link.to_u64()
+            if strtab_idx >= sh_count {
+                fail fail_msg("SHT_DYNAMIC has out-of-range sh_link")
+            }
+            let str_sh = e_shoff + strtab_idx * sh_size
+            let .Some(str_off) = read_u64_le(data, str_sh + 24) else {
+                fail fail_msg("invalid dynstr section")
+            }
+            let .Some(str_sz) = read_u64_le(data, str_sh + 32) else {
+                fail fail_msg("invalid dynstr size")
+            }
+            let str_end = str_off + str_sz
+            let end = sh_offset + sh_size_bytes
+            if end > data.len() || str_end > data.len() {
+                fail fail_msg("SHT_DYNAMIC or dynstr exceeds file bounds")
+            }
+            let pos = sh_offset
+            while pos + 16 <= end {
+                let .Some(d_tag) = read_u64_le(data, pos) else { break }
+                let .Some(d_val) = read_u64_le(data, pos + 8) else { break }
+                if d_tag == DT_NULL {
+                    break
+                }
+                if d_tag == DT_NEEDED {
+                    let .Some(lib) = read_cstr(data, str_off + d_val, str_end) else {
+                        fail fail_msg("invalid DT_NEEDED string offset")
+                    }
+                    let allowed = is_system_library(lib) || lib == loader || slice_contains_str(sibling_names, lib)
+                    if !allowed {
+                        fail fail_msg("unverified dynamic dependency: $lib")
+                    }
+                    if !needed.contains(lib) {
+                        needed.push(lib)
+                    }
+                }
+                pos += 16
+            }
+        } else if sh_type == SHT_GNU_VERNEED {
+            let strtab_idx = sh_link.to_u64()
+            if strtab_idx >= sh_count {
+                fail fail_msg("SHT_GNU_VERNEED has out-of-range sh_link")
+            }
+            let str_sh = e_shoff + strtab_idx * sh_size
+            let .Some(str_off) = read_u64_le(data, str_sh + 24) else {
+                fail fail_msg("invalid verneed strtab")
+            }
+            let .Some(str_sz) = read_u64_le(data, str_sh + 32) else {
+                fail fail_msg("invalid verneed strtab size")
+            }
+            let str_end = str_off + str_sz
+            let sec_end = sh_offset + sh_size_bytes
+            if sec_end > data.len() || str_end > data.len() {
+                fail fail_msg("SHT_GNU_VERNEED exceeds file bounds")
+            }
+            let vn_off = sh_offset
+            while vn_off + 16 <= sec_end {
+                let .Some(vn_cnt) = read_u16_le(data, vn_off + 2) else { break }
+                let .Some(vn_aux) = read_u32_le(data, vn_off + 8) else { break }
+                let .Some(vn_next) = read_u32_le(data, vn_off + 12) else { break }
+                let aux_off = vn_off + vn_aux.to_u64()
+                for _ in 0..vn_cnt.to_u64() {
+                    if aux_off + 16 > sec_end {
+                        fail fail_msg("truncated Elf64_Vernaux record")
+                    }
+                    let .Some(vna_name) = read_u32_le(data, aux_off + 8) else { break }
+                    let .Some(vna_next) = read_u32_le(data, aux_off + 12) else { break }
+                    let .Some(sym_ver) = read_cstr(data, str_off + vna_name.to_u64(), str_end) else {
+                        fail fail_msg("invalid vernaux version name")
+                    }
+                    if sym_ver.starts_with("GLIBC_") {
+                        let ver = sym_ver[6..sym_ver.len()]
+                        if !is_allowed_glibc_version(ver) {
+                            fail fail_msg("requires GLIBC_$ver; maximum is GLIBC_2.17")
+                        }
+                    }
+                    if vna_next == 0 {
+                        break
+                    }
+                    aux_off += vna_next.to_u64()
+                }
+                if vn_next == 0 {
+                    break
+                }
+                vn_off += vn_next.to_u64()
+            }
+        }
+    }
+
+    needed.sort()
+    needed
+}
+
+priv fn align_up(v: u64, align: u64) -> u64 {
+    if align <= 1 {
+        return v
+    }
+    let rem = v % align
+    if rem == 0 { v } else { v + (align - rem) }
+}
+
+/// Verifies that no ELF GNU property note declares an x86-64 ISA level above baseline (v2/v3/v4).
+pub fn verify_elf_cpu_notes(data: [u8], arch: Arch) fails { VerifyError } {
+    let (_, _, _, e_shoff, e_shentsize, e_shnum) = check_elf64_header(data, arch)?
+    if arch is .Arm64 || e_shnum == 0 || e_shentsize < 64 {
+        return
+    }
+    let sh_size = e_shentsize.to_u64()
+    let sh_count = e_shnum.to_u64()
+    if e_shoff + sh_size * sh_count > data.len() {
+        fail fail_msg("invalid ELF section header table bounds")
+    }
+    for i in 0..sh_count {
+        let sh = e_shoff + i * sh_size
+        let .Some(sh_type) = read_u32_le(data, sh + 4) else { continue }
+        if sh_type != SHT_NOTE {
+            continue
+        }
+        let .Some(sh_offset) = read_u64_le(data, sh + 24) else { continue }
+        let .Some(sh_size_bytes) = read_u64_le(data, sh + 32) else { continue }
+        let .Some(sh_addralign) = read_u64_le(data, sh + 48) else { continue }
+        let note_align: u64 = if sh_addralign >= 8 { 8 } else { 4 }
+        let sec_end = sh_offset + sh_size_bytes
+        if sec_end > data.len() {
+            fail fail_msg("SHT_NOTE exceeds file bounds")
+        }
+        let pos = sh_offset
+        while pos + 12 <= sec_end {
+            let .Some(namesz) = read_u32_le(data, pos) else { break }
+            let .Some(descsz) = read_u32_le(data, pos + 4) else { break }
+            let .Some(ntype) = read_u32_le(data, pos + 8) else { break }
+            let name_off = pos + 12
+            let desc_off = pos + align_up(12 + namesz.to_u64(), note_align)
+            let next_pos = desc_off + align_up(descsz.to_u64(), note_align)
+            if desc_off + descsz.to_u64() > sec_end {
+                break
+            }
+            if ntype == NT_GNU_PROPERTY_TYPE_0 && namesz >= 4 {
+                if data[name_off] == 'G' && data[name_off + 1] == 'N' && data[name_off + 2] == 'U' && data[name_off + 3] == 0 {
+                    let prop_pos = desc_off
+                    let prop_end = desc_off + descsz.to_u64()
+                    while prop_pos + 8 <= prop_end {
+                        let .Some(pr_type) = read_u32_le(data, prop_pos) else { break }
+                        let .Some(pr_datasz) = read_u32_le(data, prop_pos + 4) else { break }
+                        let val_off = prop_pos + 8
+                        if val_off + pr_datasz.to_u64() > prop_end {
+                            break
+                        }
+                        if pr_type == GNU_PROPERTY_X86_ISA_1_NEEDED && pr_datasz >= 4 {
+                            let .Some(isa_mask) = read_u32_le(data, val_off) else { break }
+                            if (isa_mask & X86_ISA_ABOVE_BASELINE) != 0 {
+                                fail fail_msg("requires an x86-64 ISA level above baseline")
+                            }
+                        }
+                        prop_pos = val_off + align_up(pr_datasz.to_u64(), 8)
+                    }
+                }
+            }
+            if next_pos <= pos {
+                break
+            }
+            pos = next_pos
+        }
+    }
+}
+
+/// Validates a bundled x86_64 Linux WSL SDK helper executable (mirrors verify-windows.ts).
+pub fn verify_linux_helper(data: [u8]) fails { VerifyError } {
+    if data.len() < 64
+        || data[0] != 0x7f
+        || data[1] != 'E'
+        || data[2] != 'L'
+        || data[3] != 'F'
+        || data[4] != ELF_CLASS_64
+        || data[5] != ELF_DATA_LSB
+        || data[6] != 1
+    {
+        fail fail_msg("Missing or invalid x86_64 Linux SDK helper")
+    }
+    let .Some(e_type) = read_u16_le(data, 16) else { fail fail_msg("Missing or invalid x86_64 Linux SDK helper executable") }
+    let .Some(e_machine) = read_u16_le(data, 18) else { fail fail_msg("Missing or invalid x86_64 Linux SDK helper executable") }
+    let .Some(e_version) = read_u32_le(data, 20) else { fail fail_msg("Missing or invalid x86_64 Linux SDK helper executable") }
+    if (e_type != ET_EXEC && e_type != ET_DYN) || e_machine != EM_X86_64 || e_version != 1 {
+        fail fail_msg("Missing or invalid x86_64 Linux SDK helper executable")
+    }
+    let .Some(phoff) = read_u64_le(data, 32) else { fail fail_msg("Linux SDK helper has invalid ELF program headers") }
+    let .Some(phentsize) = read_u16_le(data, 54) else { fail fail_msg("Linux SDK helper has invalid ELF program headers") }
+    let .Some(phnum) = read_u16_le(data, 56) else { fail fail_msg("Linux SDK helper has invalid ELF program headers") }
+    if phentsize != 56 || phnum == 0 || phoff < 64 || phoff + phentsize.to_u64() * phnum.to_u64() > data.len() {
+        fail fail_msg("Linux SDK helper has invalid ELF program headers")
+    }
+    let has_exec = false
+    for i in 0..phnum.to_u64() {
+        let off = phoff + i * 56
+        let .Some(kind) = read_u32_le(data, off) else { continue }
+        let .Some(flags) = read_u32_le(data, off + 4) else { continue }
+        let .Some(file_off) = read_u64_le(data, off + 8) else { continue }
+        let .Some(file_sz) = read_u64_le(data, off + 32) else { continue }
+        if file_off + file_sz > data.len() {
+            fail fail_msg("Linux SDK helper segment exceeds file size")
+        }
+        if kind == PT_LOAD && (flags & PF_X) != 0 && file_sz > 0 {
+            has_exec = true
+        }
+    }
+    if !has_exec {
+        fail fail_msg("Linux SDK helper has no executable PT_LOAD segment")
+    }
+}
+
+/// Validates a PE32+ x86_64 GUI executable and extracts its UTF-16LE AWSESHReleaseVersion using SIMD search.
+pub fn verify_pe_release_version(data: [u8]) -> str fails { VerifyError } {
+    if data.len() < 0x40 || data[0] != 'M' || data[1] != 'Z' {
+        fail fail_msg("Not a PE image")
+    }
+    let .Some(pe_u32) = read_u32_le(data, 0x3c) else { fail fail_msg("Truncated PE header offset") }
+    let pe = pe_u32.to_u64()
+    let .Some(sig) = read_u32_le(data, pe) else { fail fail_msg("Missing PE signature") }
+    if sig != 0x00004550 {
+        fail fail_msg("Missing PE signature")
+    }
+    let .Some(machine) = read_u16_le(data, pe + 4) else { fail fail_msg("Missing PE machine") }
+    if machine != PE_MACHINE_X64 {
+        fail fail_msg("PE image is not x86_64")
+    }
+    let optional = pe + 24
+    let .Some(magic) = read_u16_le(data, optional) else { fail fail_msg("Missing PE optional header") }
+    if magic != PE32_PLUS_MAGIC {
+        fail fail_msg("PE image is not PE32+")
+    }
+    let .Some(subsystem) = read_u16_le(data, optional + 0x44) else { fail fail_msg("Missing PE subsystem") }
+    if subsystem != PE_SUBSYSTEM_GUI {
+        fail fail_msg("PE image subsystem is not Windows GUI (2)")
+    }
+    let key = encode_utf16le_ascii("AWSESHReleaseVersion")
+    let at = std.bytes.find(data, 0, data.len(), key.view_of())
+    if at >= data.len() {
+        fail fail_msg("Missing AWSESHReleaseVersion VERSIONINFO field")
+    }
+    let cursor = at + key.len()
+    while cursor < data.len() && data[cursor] == 0 {
+        cursor += 1
+    }
+    let out = std.bytes.Bytes.new()
+    while cursor + 1 < data.len() {
+        let lo = data[cursor]
+        let hi = data[cursor + 1]
+        if lo == 0 && hi == 0 {
+            let text = try { out.to_str()? } catch { std.Malformed { .. } => fail fail_msg("Non-UTF8 release version") }
+            if text.is_empty() {
+                fail fail_msg("Empty AWSESHReleaseVersion field")
+            }
+            return text
+        }
+        if hi != 0 {
+            fail fail_msg("Non-ASCII character in AWSESHReleaseVersion")
+        }
+        out.push_byte(lo)
+        cursor += 2
+    }
+    fail fail_msg("Unterminated AWSESHReleaseVersion field")
+}
+
+priv fn encode_utf16le_ascii(s: str) -> std.bytes.Bytes {
+    let raw = std.bytes.of_str(s)
+    let out = std.bytes.Bytes.with_capacity(raw.len() * 2)
+    for b in raw {
+        out.push_byte(b)
+        out.push_byte(0)
+    }
+    out
+}
+
+/// Reads and validates ZIP central directory member names (exact Windows release layout, no traversal).
+pub fn verify_windows_zip_names(data: [u8]) -> Vec<str> fails { VerifyError } {
+    if data.len() < 22 {
+        fail fail_msg("Missing ZIP end of central directory")
+    }
+    let lower: u64 = if data.len() > 22 + 0xffff { data.len() - 22 - 0xffff } else { 0 }
+    let pos = data.len() - 22
+    let eocd: Option<u64> = .None
+    loop {
+        if read_u32_le(data, pos) is .Some(sig) && sig == 0x06054b50 {
+            eocd = .Some(pos)
+            break
+        }
+        if pos == lower {
+            break
+        }
+        pos -= 1
+    }
+    let .Some(eocd_off) = eocd else {
+        fail fail_msg("Missing ZIP end of central directory")
+    }
+    let .Some(count) = read_u16_le(data, eocd_off + 10) else { fail fail_msg("Truncated EOCD") }
+    let .Some(cd_off_u32) = read_u32_le(data, eocd_off + 16) else { fail fail_msg("Truncated EOCD") }
+    let offset = cd_off_u32.to_u64()
+    let names: Vec<str> = []
+    let seen: Set<str> = Set.new()
+    for _ in 0..count.to_u64() {
+        let .Some(sig) = read_u32_le(data, offset) else {
+            fail fail_msg("Invalid ZIP central directory record")
+        }
+        if sig != 0x02014b50 {
+            fail fail_msg("Invalid ZIP central directory record")
+        }
+        let .Some(name_len) = read_u16_le(data, offset + 28) else { fail fail_msg("Truncated CD header") }
+        let .Some(extra_len) = read_u16_le(data, offset + 30) else { fail fail_msg("Truncated CD header") }
+        let .Some(comment_len) = read_u16_le(data, offset + 32) else { fail fail_msg("Truncated CD header") }
+        let name_start = offset + 46
+        let name_end = name_start + name_len.to_u64()
+        if name_end > data.len() {
+            fail fail_msg("ZIP member name exceeds archive size")
+        }
+        let name = try { std.text.from_utf8_slice(data[name_start..name_end])? } catch {
+            std.Malformed { .. } => fail fail_msg("Non-UTF8 ZIP member name")
+        }
+        if name.contains("\\") {
+            fail fail_msg("Backslash path in package: $name")
+        }
+        if name.starts_with("/") {
+            fail fail_msg("Unsafe package path: $name")
+        }
+        let trimmed = if name.ends_with("/") { name[0..name.len() - 1].clone() } else { name.clone() }
+        for part in trimmed.split("/") {
+            if part.is_empty() || part == "." || part == ".." {
+                fail fail_msg("Unsafe package path: $name")
+            }
+        }
+        if !seen.insert(name.clone()) {
+            fail fail_msg("Duplicate package path: $name")
+        }
+        names.push(name)
+        offset = name_end + extra_len.to_u64() + comment_len.to_u64()
+    }
+    names.sort()
+    let expected: Vec<str> = ["Sesh/LICENSE", "Sesh/awsesh-sdk-linux-x64", "Sesh/sesh.exe"]
+    if names != expected {
+        let joined = std.text.join(names, ", ")
+        fail fail_msg("Unexpected package contents: $joined")
+    }
+    names
+}
+
+priv fn parse_arch(raw: str) -> Option<Arch> {
+    if raw == "x64" {
+        return .Some(.X64)
+    }
+    if raw == "arm64" {
+        return .Some(.Arm64)
+    }
+    .None
+}
+
+priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { VerifyError } {
+    try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail fail_msg("$path: unable to read file")
+    }
+}
+
+priv fn write_line(line: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1)
+    out.push_str(line)
+    out.push_byte('\n')
+    let wrote = try {
+        std.sys.Stdio.write_out(out.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !wrote {
+        std.sys.Stdio.eprintln("warning: failed to write output")
+    }
+}
+
+/// Runs the CLI command against injected Fs/Stdio services (directly testable with MemFs).
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 2 {
+        std.sys.Stdio.eprintln("Usage: sesh-verify <abi|cpu-notes> <x64|arm64> <files...> | <linux-helper|pe-version|zip-names> <file>")
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "abi" || cmd == "cpu-notes" {
+        if args.len() < 3 {
+            std.sys.Stdio.eprintln("Usage: sesh-verify $cmd <x64|arm64> <files...>")
+            return 2
+        }
+        let .Some(arch) = parse_arch(args[1]) else {
+            std.sys.Stdio.eprintln("Unknown architecture: ${args[1]} (expected x64 or arm64)")
+            return 2
+        }
+        let siblings: Vec<str> = []
+        for i in 2..args.len() {
+            siblings.push(path_basename(args[i]))
+        }
+        for i in 2..args.len() {
+            let file = args[i]
+            let data = try { read_file_bytes(file)? } catch {
+                VerifyError { message } => {
+                    std.sys.Stdio.eprintln(message)
+                    return 1
+                }
+            }
+            if cmd == "abi" {
+                let libs = try { verify_elf_abi(data.view_of(), arch, siblings.view_of())? } catch {
+                    VerifyError { message } => {
+                        std.sys.Stdio.eprintln("$file: $message")
+                        return 1
+                    }
+                }
+                let dep_text = if libs.is_empty() { "none" } else { std.text.join(libs, ", ") }
+                write_line("$file: ${arch_name(arch)}, GLIBC <= 2.17; dependencies: $dep_text")
+            } else {
+                try { verify_elf_cpu_notes(data.view_of(), arch)? } catch {
+                    VerifyError { message } => {
+                        std.sys.Stdio.eprintln("$file: $message")
+                        return 1
+                    }
+                }
+                write_line("$file: no GNU property declares a higher CPU baseline")
+            }
+        }
+        return 0
+    }
+    if cmd == "linux-helper" {
+        let file = args[1]
+        let data = try { read_file_bytes(file)? } catch {
+            VerifyError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        try { verify_linux_helper(data.view_of())? } catch {
+            VerifyError { message } => { std.sys.Stdio.eprintln("$file: $message"); return 1 }
+        }
+        write_line("$file: valid x86_64 Linux SDK helper")
+        return 0
+    }
+    if cmd == "pe-version" {
+        let file = args[1]
+        let data = try { read_file_bytes(file)? } catch {
+            VerifyError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        let ver = try { verify_pe_release_version(data.view_of())? } catch {
+            VerifyError { message } => { std.sys.Stdio.eprintln("$file: $message"); return 1 }
+        }
+        if args.len() >= 3 && ver != args[2] {
+            std.sys.Stdio.eprintln("$file: expected version ${args[2]}, found $ver")
+            return 1
+        }
+        write_line("$file: PE32+ GUI version $ver")
+        return 0
+    }
+    if cmd == "zip-names" {
+        let file = args[1]
+        let data = try { read_file_bytes(file)? } catch {
+            VerifyError { message } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        let names = try { verify_windows_zip_names(data.view_of())? } catch {
+            VerifyError { message } => { std.sys.Stdio.eprintln("$file: $message"); return 1 }
+        }
+        let joined = std.text.join(names, ", ")
+        write_line("$file: valid Windows ZIP ($joined)")
+        return 0
+    }
+    std.sys.Stdio.eprintln("Unknown command: $cmd")
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args.view_of())
+}
