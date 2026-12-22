@@ -12,13 +12,13 @@ path = "src/main.rs"
 embed-resource = "3"
 
 [target.'cfg(windows)'.dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "7ef18eff12cd8e255715015061509fa46f07d5f1", default-features = false, features = ["cpu-boot", "tt-hinting"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["cpu-boot", "tt-hinting"] }
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Graphics_Dwm", "Win32_System_LibraryLoader", "Win32_UI_Controls", "Win32_UI_WindowsAndMessaging"] }
 
 [dependencies]
 anyhow = "1"
-rune = { git = "https://github.com/anomalyco/rune", rev = "7ef18eff12cd8e255715015061509fa46f07d5f1", default-features = false, features = ["accessibility", "desktop-shell", "embedded-sans", "icons", "layer-effects", "partial-damage", "retained-paint", "text-edit", "virtual-list"] }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "7ef18eff12cd8e255715015061509fa46f07d5f1", default-features = false, features = ["extra-widgets", "menu"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["accessibility", "desktop-shell", "embedded-sans", "icons", "layer-effects", "partial-damage", "retained-paint", "text-edit", "virtual-list"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["extra-widgets", "menu"] }
 chrono = "0.4"
 raw-window-handle = "0.6"
 reqwest = { version = "0.12.28", default-features = false, features = ["json", "rustls-tls"] }
@@ -40,7 +40,7 @@ tokio = { version = "1", features = ["macros"] }
 libc = "0.2"
 objc2 = "0.6.5"
 objc2-app-kit = { version = "0.3", default-features = false, features = ["std", "NSAppearance", "NSResponder", "NSView", "NSWindow"] }
-rune = { git = "https://github.com/anomalyco/rune", rev = "7ef18eff12cd8e255715015061509fa46f07d5f1", default-features = false, features = ["aat", "metal-backend"] }
+rune = { git = "https://github.com/anomalyco/rune", rev = "080b6271e3f0d3e15b2d7c0a718265217a6a8084", default-features = false, features = ["aat", "metal-backend"] }
 
 [profile.release]
 opt-level = "s"
