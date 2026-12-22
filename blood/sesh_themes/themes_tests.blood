@@ -3,10 +3,9 @@ namespace sesh_themes
 priv fn minimal_valid_theme_json() -> str {
     let b = std.bytes.Bytes.new()
     b.push_str("{\"defs\":{\"bg\":\"#123\",\"fg\":{\"dark\":\"#fff\",\"light\":0}},\"theme\":{")
-    let tokens = color_tokens()
-    for i in 0..tokens.len() {
+    for i in 0..TOKEN_COUNT {
         if i > 0 { b.push_byte(',') }
-        let tok = tokens[i].clone()
+        let tok = token_name(i)
         b.push_byte('"')
         b.push_str(tok)
         b.push_str("\":")
@@ -24,20 +23,30 @@ priv fn minimal_valid_theme_json() -> str {
     try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
 }
 
-test "resolves shorthand hex, ANSI codes, transparent, and light/dark defs" {
-    let palettes = resolve_theme_json(minimal_valid_theme_json())?
-    assert palettes.dark.get_view("background") is .Some(v) && v.to_owned() == "#112233"
-    assert palettes.dark.get_view("text") is .Some(v) && v.to_owned() == "#ffffff"
-    assert palettes.light.get_view("text") is .Some(v) && v.to_owned() == "#000000"
-    assert palettes.dark.get_view("border") is .Some(v) && v.to_owned() == "#00000000"
-    assert palettes.has_selected_list_item_text
-    assert palettes.subtle_opacity == 0.6
+priv fn parse_once(raw: str) -> ResolvedPalettes fails { Problem } {
+    let doc = std.json.Doc.new()
+    let refs: Vec<str> = Vec.with_capacity(16)
+    resolve_theme_bytes_with(raw, mut doc, mut refs)?
 }
 
-test "detects circular theme references cleanly" {
+test "resolves shorthand hex, ANSI codes, transparent, and light/dark defs" {
+    let palettes = parse_once(minimal_valid_theme_json())?
+    // 10 = background, 7 = text, 14 = border
+    assert palettes.dark[10] == "#112233"
+    assert palettes.dark[7] == "#ffffff"
+    assert palettes.light[7] == "#000000"
+    assert palettes.dark[14] == "#00000000"
+    assert palettes.has_selected_list_item_text
+    assert palettes.subtle_opacity == 0.6
+    let encoded = encode_palettes_json(palettes)
+    assert encoded.contains("\"background\":\"#112233\"")
+    assert encoded.contains("\"hasSelectedListItemText\":true")
+}
+
+test "detects circular theme references with typed CircularReference fault" {
     let bad = "{\"defs\":{\"a\":\"b\",\"b\":\"a\"},\"theme\":{\"primary\":\"a\"}}"
-    let r = try resolve_theme_json(bad)
-    assert r.is_err()
+    let r = try parse_once(bad)
+    assert r is .Err(Problem { kind: .CircularReference, .. })
 }
 
 test "validates custom theme directory in-memory via MemFs" {
@@ -53,7 +62,7 @@ test "ANSI 256 color table always emits valid 7-byte #rrggbb hex" (seed: u64, mu
     let code = random.pick(256).to_u8()
     let hex = ansi_color(code)
     assert hex.len() == 7
-    assert normalize_hex(hex) is .Some(norm) && norm == hex
+    assert normalize_hex_bytes(hex) is .Some(norm) && norm == hex
 }
 
 test "3-digit shorthand hex expansion doubles every channel" (seed: u64, mut random: std.Tape) {
@@ -67,7 +76,7 @@ test "3-digit shorthand hex expansion doubles every channel" (seed: u64, mut ran
     short.push_byte(g)
     short.push_byte(b)
     let raw = short.to_str()?
-    let .Some(expanded) = normalize_hex(raw) else {
+    let .Some(expanded) = normalize_hex_bytes(raw) else {
         assert false
         return
     }

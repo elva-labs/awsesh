@@ -1,0 +1,34 @@
+namespace sesh_ffi
+
+/// C-ABI entry point: returns 0 if `json` is a valid awsesh theme document, non-zero otherwise.
+@export("sesh_blood_validate_theme")
+pub fn validate_theme_c(json: [u8]) -> i32 {
+    let doc = std.json.Doc.new()
+    let refs: Vec<str> = Vec.with_capacity(16)
+    let r = try sesh_themes.resolve_theme_bytes_with(json, mut doc, mut refs)
+    if r.is_ok() { 0 } else { 1 }
+}
+
+/// C-ABI entry point: returns 0 if `elf` is a valid x86_64 Linux WSL SDK helper executable.
+@export("sesh_blood_verify_linux_helper")
+pub fn verify_linux_helper_c(elf: [u8]) -> i32 {
+    let r = try sesh_verify.verify_linux_helper(elf)
+    if r.is_ok() { 0 } else { 1 }
+}
+
+/// C-ABI entry point: validates a PE32+ GUI executable and writes its AWSESHReleaseVersion into `out`.
+/// Returns the byte length written (>= 0), or -1 on error / insufficient output buffer.
+@export("sesh_blood_verify_pe_version")
+pub fn verify_pe_version_c(pe: [u8], mut out: [u8]) -> i32 {
+    let ver = try { sesh_verify.verify_pe_release_version(pe)? } catch {
+        sesh_verify.Problem { .. } => return -1
+    }
+    let bytes = std.bytes.of_str(ver)
+    if bytes.len() > out.len() {
+        return -1
+    }
+    for i in 0..bytes.len() {
+        out[i] = bytes[i]
+    }
+    bytes.len().to_i32()
+}

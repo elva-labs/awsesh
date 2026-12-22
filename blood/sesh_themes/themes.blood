@@ -1,103 +1,165 @@
 namespace sesh_themes
 
-/// Error returned when a theme JSON document or palette token is invalid.
-@derive(Eq, Show)
-pub struct ThemeError {
-    pub message: str
+/// Machine-readable error category (inspired by anomalyco/thorn).
+@derive(std.Json, Copy, Eq, Show)
+pub enum Fault {
+    InvalidJson
+    InvalidSchema
+    InvalidColor
+    CircularReference
+    DepthExceeded
+    MissingReference
+    ReservedName
+    Io
+    Usage
 }
 
-/// Resolved light and dark palettes for a single theme.
+/// Structured theme resolution error serializable for `--json` CLI output.
+@derive(std.Json, Eq, Show)
+pub struct Problem {
+    pub kind: Fault = .InvalidSchema
+    pub message: str
+    @std.Json(omit_empty: true) pub target: str = ""
+}
+
+/// Resolved light and dark palettes for a single theme in fixed TOKEN_NAMES order (52 slots).
 pub struct ResolvedPalettes {
-    pub light: Map<str, str>
-    pub dark: Map<str, str>
+    pub light: Vec<str>
+    pub dark: Vec<str>
     pub has_selected_list_item_text: bool
     pub subtle_opacity: f64
 }
 
-priv fn fail_theme(message: str) -> ThemeError {
-    ThemeError { message: message.clone() }
+@derive(std.Json)
+priv struct CheckReport {
+    pub ok: bool
+    pub directory: str
+    pub count: u64
+    pub themes: Vec<str>
 }
 
-priv fn color_tokens() -> Vec<str> {
-    [
-        "primary",
-        "secondary",
-        "accent",
-        "error",
-        "warning",
-        "success",
-        "info",
-        "text",
-        "textMuted",
-        "selectedListItemText",
-        "background",
-        "backgroundPanel",
-        "backgroundElement",
-        "backgroundMenu",
-        "border",
-        "borderActive",
-        "borderSubtle",
-        "diffAdded",
-        "diffRemoved",
-        "diffContext",
-        "diffHunkHeader",
-        "diffHighlightAdded",
-        "diffHighlightRemoved",
-        "diffAddedBg",
-        "diffRemovedBg",
-        "diffContextBg",
-        "diffLineNumber",
-        "diffAddedLineNumberBg",
-        "diffRemovedLineNumberBg",
-        "markdownText",
-        "markdownHeading",
-        "markdownLink",
-        "markdownLinkText",
-        "markdownCode",
-        "markdownBlockQuote",
-        "markdownEmph",
-        "markdownStrong",
-        "markdownHorizontalRule",
-        "markdownListItem",
-        "markdownListEnumeration",
-        "markdownImage",
-        "markdownImageText",
-        "markdownCodeBlock",
-        "syntaxComment",
-        "syntaxKeyword",
-        "syntaxFunction",
-        "syntaxVariable",
-        "syntaxString",
-        "syntaxNumber",
-        "syntaxType",
-        "syntaxOperator",
-        "syntaxPunctuation",
-    ]
+@derive(std.Json)
+priv struct BenchReport {
+    pub ok: bool
+    pub themes: u64
+    pub iters: u64
+    pub resolutions: u64
+    pub checksum: str
 }
 
+pub const TOKEN_COUNT: u64 = 52
+priv const IDX_SELECTED_LIST_ITEM_TEXT: u64 = 9
+priv const IDX_BACKGROUND: u64 = 10
+priv const IDX_BACKGROUND_ELEMENT: u64 = 12
+priv const IDX_BACKGROUND_MENU: u64 = 13
+
+@cold
+priv fn problem(kind: Fault, message: str) -> Problem {
+    Problem { kind, message: message.clone() }
+}
+
+@cold
+priv fn problem_for(kind: Fault, target: str, message: str) -> Problem {
+    Problem { kind, message: message.clone(), target: target.clone() }
+}
+
+/// Canonical 52 color token names matching crates/sesh-appearance/src/catalog.rs.
+pub fn token_name(index: u64) -> str {
+    match index {
+        0 => "primary"
+        1 => "secondary"
+        2 => "accent"
+        3 => "error"
+        4 => "warning"
+        5 => "success"
+        6 => "info"
+        7 => "text"
+        8 => "textMuted"
+        9 => "selectedListItemText"
+        10 => "background"
+        11 => "backgroundPanel"
+        12 => "backgroundElement"
+        13 => "backgroundMenu"
+        14 => "border"
+        15 => "borderActive"
+        16 => "borderSubtle"
+        17 => "diffAdded"
+        18 => "diffRemoved"
+        19 => "diffContext"
+        20 => "diffHunkHeader"
+        21 => "diffHighlightAdded"
+        22 => "diffHighlightRemoved"
+        23 => "diffAddedBg"
+        24 => "diffRemovedBg"
+        25 => "diffContextBg"
+        26 => "diffLineNumber"
+        27 => "diffAddedLineNumberBg"
+        28 => "diffRemovedLineNumberBg"
+        29 => "markdownText"
+        30 => "markdownHeading"
+        31 => "markdownLink"
+        32 => "markdownLinkText"
+        33 => "markdownCode"
+        34 => "markdownBlockQuote"
+        35 => "markdownEmph"
+        36 => "markdownStrong"
+        37 => "markdownHorizontalRule"
+        38 => "markdownListItem"
+        39 => "markdownListEnumeration"
+        40 => "markdownImage"
+        41 => "markdownImageText"
+        42 => "markdownCodeBlock"
+        43 => "syntaxComment"
+        44 => "syntaxKeyword"
+        45 => "syntaxFunction"
+        46 => "syntaxVariable"
+        47 => "syntaxString"
+        48 => "syntaxNumber"
+        49 => "syntaxType"
+        50 => "syntaxOperator"
+        51 => "syntaxPunctuation"
+        _ => ""
+    }
+}
+
+@inline(always)
 priv fn is_ascii_hex(b: u8) -> bool {
     (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
 }
 
+@inline(always)
 priv fn hex_digit(n: u8) -> u8 {
     if n < 10 { '0' + n } else { 'a' + (n - 10) }
 }
 
+@inline(always)
 priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
     out.push_byte(hex_digit(b >> 4))
     out.push_byte(hex_digit(b & 0x0f))
 }
 
 /// Converts an ANSI 256-color index (0..=255) to its normalized lowercase #rrggbb hex string.
+@inline
 pub fn ansi_color(code: u8) -> str {
     if code < 16 {
-        let basic: Vec<str> = [
-            "#000000", "#800000", "#008000", "#808000",
-            "#000080", "#800080", "#008080", "#c0c0c0",
-            "#808080", "#ff0000", "#00ff00", "#ffff00",
-            "#0000ff", "#ff00ff", "#00ffff", "#ffffff",
-        ]
-        return basic[code.to_u64()].clone()
+        return match code {
+            0 => "#000000"
+            1 => "#800000"
+            2 => "#008000"
+            3 => "#808000"
+            4 => "#000080"
+            5 => "#800080"
+            6 => "#008080"
+            7 => "#c0c0c0"
+            8 => "#808080"
+            9 => "#ff0000"
+            10 => "#00ff00"
+            11 => "#ffff00"
+            12 => "#0000ff"
+            13 => "#ff00ff"
+            14 => "#00ffff"
+            _ => "#ffffff"
+        }
     }
     let out = std.bytes.Bytes.with_capacity(7)
     out.push_byte('#')
@@ -121,17 +183,18 @@ pub fn ansi_color(code: u8) -> str {
     try { out.to_str()? } catch { std.Malformed { .. } => "#000000" }
 }
 
-/// Normalizes a hex color literal (#rgb, #rgba, #rrggbb, #rrggbbaa) or returns .None if not hex.
-pub fn normalize_hex(color: str) -> Option<str> {
-    let bytes = std.bytes.of_str(color)
-    if bytes.len() < 4 || bytes[0] != '#' {
+/// Normalizes raw hex bytes (#rgb, #rgba, #rrggbb, #rrggbbaa) without intermediate clones.
+@inline
+pub fn normalize_hex_bytes(bytes: [u8]) -> Option<str> {
+    let n = bytes.len()
+    if n < 4 || bytes[0] != '#' {
         return .None
     }
-    let hex_len = bytes.len() - 1
+    let hex_len = n - 1
     if hex_len != 3 && hex_len != 4 && hex_len != 6 && hex_len != 8 {
         return .None
     }
-    for i in 1..bytes.len() {
+    for i in 1..n {
         if !is_ascii_hex(bytes[i]) {
             return .None
         }
@@ -139,139 +202,160 @@ pub fn normalize_hex(color: str) -> Option<str> {
     if hex_len <= 4 {
         let out = std.bytes.Bytes.with_capacity(1 + hex_len * 2)
         out.push_byte('#')
-        for i in 1..bytes.len() {
+        for i in 1..n {
             out.push_byte(bytes[i])
             out.push_byte(bytes[i])
         }
         let text = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
         return .Some(text)
     }
-    .Some(color.clone())
+    let text = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => return .None }
+    .Some(text)
 }
 
-priv fn resolve_color(
-    start: Option<view std.json.Value>,
-    tokens: std.json.Value,
-    defs: Option<view std.json.Value>,
+@inline
+priv fn resolve_doc_color(
+    start: Option<std.json.DocNode>,
+    tokens: std.json.DocNode,
+    defs: Option<std.json.DocNode>,
     mode: str,
-) -> str fails { ThemeError } {
+    mut refs: Vec<str>,
+) -> str fails { Problem } {
+    refs.clear()
     let current = start
-    let refs: Vec<str> = []
     loop {
         let .Some(val) = current else {
-            fail fail_theme("Theme colors must be hex, ANSI, references or light/dark variants")
+            fail problem(.InvalidColor, "Theme colors must be hex, ANSI, references or light/dark variants")
         }
-        if val.is_number() {
-            let .Some(n) = val.as_f64() else {
-                fail fail_theme("ANSI colors must be integers from 0 to 255")
+        match val.kind() {
+            .Number => {
+                if val.as_u64() is .Some(code) && code <= 255 {
+                    return ansi_color(code.to_u8())
+                }
+                let .Some(n) = val.as_f64() else {
+                    fail problem(.InvalidColor, "ANSI colors must be integers from 0 to 255")
+                }
+                if n < 0.0 || n > 255.0 {
+                    fail problem(.InvalidColor, "ANSI colors must be integers from 0 to 255")
+                }
+                let whole = n.to_u64()
+                if whole.to_f64() != n {
+                    fail problem(.InvalidColor, "ANSI colors must be integers from 0 to 255")
+                }
+                return ansi_color(whole.to_u8())
             }
-            if n < 0.0 || n > 255.0 {
-                fail fail_theme("ANSI colors must be integers from 0 to 255")
+            .Object => {
+                current = val.get(mode)
+                continue
             }
-            let whole = n.to_u64()
-            if whole.to_f64() != n {
-                fail fail_theme("ANSI colors must be integers from 0 to 255")
+            .Str => {
+                let .Some(raw) = val.as_str_bytes() else {
+                    fail problem(.InvalidColor, "Theme colors must be hex, ANSI, references or light/dark variants")
+                }
+                if raw.len() > 0 && raw[0] == '#' {
+                    if normalize_hex_bytes(raw) is .Some(normalized) {
+                        return normalized
+                    }
+                }
+                if std.bytes.eq(raw, b"transparent") || std.bytes.eq(raw, b"none") {
+                    return "#00000000"
+                }
+                let color = try { std.text.from_utf8_slice(raw)? } catch {
+                    std.Malformed { .. } => fail problem(.InvalidColor, "Invalid UTF-8 in theme color")
+                }
+                if refs.contains(color) {
+                    refs.push(color)
+                    let chain = std.text.join(refs, " -> ")
+                    fail problem(.CircularReference, "Circular theme reference: $chain")
+                }
+                if refs.len() >= 128 {
+                    fail problem(.DepthExceeded, "Theme references are too deeply nested")
+                }
+                let next_in_defs: Option<std.json.DocNode> = match defs {
+                    .Some(d) => d.get(color)
+                    .None => .None
+                }
+                let next: Option<std.json.DocNode> = match next_in_defs {
+                    .Some(v) => .Some(v)
+                    .None => tokens.get(color)
+                }
+                if next.is_none() {
+                    fail problem(.MissingReference, "Color reference \"$color\" not found in defs or theme")
+                }
+                refs.push(color.clone())
+                current = next
+                continue
             }
-            return ansi_color(whole.to_u8())
+            _ => fail problem(.InvalidColor, "Theme colors must be hex, ANSI, references or light/dark variants")
         }
-        if val.is_object() {
-            current = val.get_view(mode)
-            continue
-        }
-        if val.as_str_view() is .Some(raw_view) {
-            let color = raw_view.to_owned()
-            if color == "transparent" || color == "none" {
-                return "#00000000"
-            }
-            if normalize_hex(color) is .Some(normalized) {
-                return normalized
-            }
-            if refs.contains(color) {
-                refs.push(color)
-                let chain = std.text.join(refs, " -> ")
-                fail fail_theme("Circular theme reference: $chain")
-            }
-            if refs.len() >= 128 {
-                fail fail_theme("Theme references are too deeply nested")
-            }
-            let next_in_defs: Option<view std.json.Value> = match defs {
-                .Some(d) => d.get_view(color)
-                .None => .None
-            }
-            let next: Option<view std.json.Value> = match next_in_defs {
-                .Some(v) => .Some(v)
-                .None => tokens.get_view(color)
-            }
-            if next.is_none() {
-                fail fail_theme("Color reference \"$color\" not found in defs or theme")
-            }
-            refs.push(color)
-            current = next
-            continue
-        }
-        fail fail_theme("Theme colors must be hex, ANSI, references or light/dark variants")
     }
 }
 
-priv fn resolve_mode(
-    tokens: std.json.Value,
-    defs: Option<view std.json.Value>,
+priv fn resolve_doc_mode(
+    tokens: std.json.DocNode,
+    defs: Option<std.json.DocNode>,
     mode: str,
-) -> Map<str, str> fails { ThemeError } {
-    let out: Map<str, str> = Map.new()
-    for token in color_tokens() {
-        let fallback = if token == "selectedListItemText" {
-            "background"
-        } else if token == "backgroundMenu" {
-            "backgroundElement"
-        } else {
-            token.clone()
-        }
-        let val: Option<view std.json.Value> = match tokens.get_view(token) {
+    mut refs: Vec<str>,
+) -> Vec<str> fails { Problem } {
+    let out: Vec<str> = Vec.with_capacity(TOKEN_COUNT)
+    for i in 0..TOKEN_COUNT {
+        let name = token_name(i)
+        let primary = tokens.get(name)
+        let val: Option<std.json.DocNode> = match primary {
             .Some(v) => .Some(v)
-            .None => tokens.get_view(fallback)
+            .None => if i == IDX_SELECTED_LIST_ITEM_TEXT {
+                tokens.get(token_name(IDX_BACKGROUND))
+            } else if i == IDX_BACKGROUND_MENU {
+                tokens.get(token_name(IDX_BACKGROUND_ELEMENT))
+            } else {
+                .None
+            }
         }
-        let resolved = resolve_color(val, tokens, defs, mode)?
-        out.insert(token.clone(), move resolved)
+        let resolved = resolve_doc_color(val, tokens, defs, mode, mut refs)?
+        out.push(move resolved)
     }
     out
 }
 
-/// Parses and resolves a theme JSON string into validated light and dark palettes.
-pub fn resolve_theme_json(raw: str) -> ResolvedPalettes fails { ThemeError } {
-    let text = if raw.starts_with("\u{feff}") { raw[3..raw.len()].clone() } else { raw.clone() }
-    let doc = try { std.json.Value.parse(text)? } catch {
-        std.json.Bad { .. } => fail fail_theme("Invalid JSON in theme document")
+/// Parses and resolves theme JSON bytes reusing a caller-owned std.json.Doc tape arena.
+pub fn resolve_theme_bytes_with(bytes: [u8], mut doc: std.json.Doc, mut refs: Vec<str>) -> ResolvedPalettes fails { Problem } {
+    let payload: [u8] = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        bytes[3..bytes.len()]
+    } else {
+        bytes
     }
-    if !doc.is_object() {
-        fail fail_theme("A theme must contain a theme object")
+    try { doc.parse_bytes_into(payload)? } catch {
+        std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
     }
-    let .Some(tokens_view) = doc.get_view("theme") else {
-        fail fail_theme("A theme must contain a theme object")
+    let root = doc.root()
+    if !root.is_object() {
+        fail problem(.InvalidSchema, "A theme must contain a theme object")
     }
-    if !tokens_view.is_object() {
-        fail fail_theme("A theme must contain a theme object")
+    let .Some(tokens) = root.get("theme") else {
+        fail problem(.InvalidSchema, "A theme must contain a theme object")
     }
-    let defs = doc.get_view("defs")
+    if !tokens.is_object() {
+        fail problem(.InvalidSchema, "A theme must contain a theme object")
+    }
+    let defs = root.get("defs")
     if defs is .Some(d) && !d.is_object() {
-        fail fail_theme("Theme definitions must be an object")
+        fail problem(.InvalidSchema, "Theme definitions must be an object")
     }
-    let opacity: f64 = match tokens_view.get_view("subtleOpacity") {
+    let opacity: f64 = match tokens.get("subtleOpacity") {
         .Some(v) => {
             let .Some(num) = v.as_f64() else {
-                fail fail_theme("Theme subtleOpacity must be between 0 and 1")
+                fail problem(.InvalidSchema, "Theme subtleOpacity must be between 0 and 1")
             }
             if num < 0.0 || num > 1.0 {
-                fail fail_theme("Theme subtleOpacity must be between 0 and 1")
+                fail problem(.InvalidSchema, "Theme subtleOpacity must be between 0 and 1")
             }
             num
         }
         .None => 0.6
     }
-    let has_selected = tokens_view.get_view("selectedListItemText").is_some()
-    let tokens = tokens_view.to_owned()
-    let light = resolve_mode(tokens, defs, "light")?
-    let dark = resolve_mode(tokens, defs, "dark")?
+    let has_selected = tokens.get("selectedListItemText").is_some()
+    let light = resolve_doc_mode(tokens, defs, "light", mut refs)?
+    let dark = resolve_doc_mode(tokens, defs, "dark", mut refs)?
     ResolvedPalettes {
         light
         dark
@@ -280,58 +364,113 @@ pub fn resolve_theme_json(raw: str) -> ResolvedPalettes fails { ThemeError } {
     }
 }
 
-/// Encodes resolved palettes into canonical JSON matching sesh-appearance's schema.
+priv fn push_palette_json(mut out: std.bytes.Bytes, colors: Vec<str>, has_selected: bool, opacity: f64) {
+    out.push_byte('{')
+    for i in 0..TOKEN_COUNT {
+        if i > 0 { out.push_byte(',') }
+        out.push_byte('"')
+        out.push_str(token_name(i))
+        out.push_str("\":\"")
+        out.push_str(colors[i])
+        out.push_byte('"')
+    }
+    out.push_str(",\"hasSelectedListItemText\":")
+    out.push_str(if has_selected { "true" } else { "false" })
+    out.push_str(",\"subtleOpacity\":")
+    out.push_str(std.json.Value.from_f64(opacity).encode())
+    out.push_byte('}')
+}
+
+/// Serializes resolved palettes directly into a reusable Bytes buffer (zero intermediate Value tree).
+pub fn encode_palettes_into(p: ResolvedPalettes, mut out: std.bytes.Bytes) {
+    out.clear()
+    out.push_str("{\"light\":")
+    push_palette_json(mut out, p.light, p.has_selected_list_item_text, p.subtle_opacity)
+    out.push_str(",\"dark\":")
+    push_palette_json(mut out, p.dark, p.has_selected_list_item_text, p.subtle_opacity)
+    out.push_byte('}')
+}
+
 pub fn encode_palettes_json(p: ResolvedPalettes) -> str {
-    let light_obj = build_palette_object(p.light, p.has_selected_list_item_text, p.subtle_opacity)
-    let dark_obj = build_palette_object(p.dark, p.has_selected_list_item_text, p.subtle_opacity)
-    let root = std.json.object()
-    root.push("light", light_obj)
-    root.push("dark", dark_obj)
-    let finished = root.finish()
-    finished.encode()
+    let out = std.bytes.Bytes.with_capacity(2800)
+    encode_palettes_into(p, mut out)
+    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
 }
 
-priv fn build_palette_object(colors: Map<str, str>, has_selected: bool, opacity: f64) -> std.json.Value {
-    let obj = std.json.object()
-    for token in color_tokens() {
-        if colors.get_view(token) is .Some(hex) {
-            obj.push(token, std.json.Value.Str { value: hex.to_owned() })
-        }
-    }
-    obj.push("hasSelectedListItemText", std.json.Value.Bool { value: has_selected })
-    obj.push("subtleOpacity", std.json.Value.from_f64(opacity))
-    obj.finish()
-}
-
-/// Validates every *.json theme file in `dir` and returns the sorted validated theme names.
-pub fn check_theme_directory(dir: str) -> Vec<str> needs { std.sys.Fs } fails { ThemeError } {
+/// Validates every *.json theme file in `dir` reusing one std.json.Doc arena across all files.
+pub fn check_theme_directory(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
     let entries = try { std.sys.Fs.list(dir)? } catch {
-        std.sys.IoError { .. } => fail fail_theme("Unable to list theme directory: $dir")
+        std.sys.IoError { .. } => fail problem_for(.Io, dir, "Unable to list theme directory: $dir")
     }
-    let files: Vec<str> = []
+    let names: Vec<str> = []
     for entry in entries {
         if entry.name.ends_with(".json") {
-            files.push(entry.name.clone())
+            names.push(entry.name[0..entry.name.len() - 5].clone())
         }
     }
-    files.sort()
-    let names: Vec<str> = []
-    for file in files {
-        let name = file[0..file.len() - 5].clone()
+    names.sort()
+    let doc = std.json.Doc.new()
+    let refs: Vec<str> = Vec.with_capacity(16)
+    for name in names {
+        let file = "$name.json"
         if name == "system" {
-            fail fail_theme("$file: The system theme is reserved for native appearance")
+            fail problem_for(.ReservedName, file, "The system theme is reserved for native appearance")
         }
         let full = std.path.join(dir, file)
-        let text = try { std.sys.Fs.read_text(full)? } catch {
-            std.sys.IoError { .. } => fail fail_theme("$file: unable to read theme file")
-            std.Malformed { .. } => fail fail_theme("$file: invalid UTF-8")
+        let bytes = try { std.sys.Fs.read(full)? } catch {
+            std.sys.IoError { .. } => fail problem_for(.Io, file, "Unable to read theme file")
         }
-        let _ = try { resolve_theme_json(text)? } catch {
-            ThemeError { message } => fail fail_theme("$file: $message")
+        let _ = try { resolve_theme_bytes_with(bytes.view_of(), mut doc, mut refs)? } catch {
+            Problem { kind, message, .. } => fail problem_for(kind, file, message)
         }
-        names.push(name)
     }
     names
+}
+
+@inline
+priv fn fnv1a_bytes(bs: [u8], mut h: u64) -> u64 {
+    for i in 0..bs.len() {
+        h = (h ^ bs[i].to_u64()).wrapping_mul(1099511628211u64)
+    }
+    h
+}
+
+/// In-process benchmark harness matching blood-benchmarks methodology (hashes every resolved color byte).
+pub fn bench_theme_directory(dir: str, iters: u64) -> (u64, u64, u64) needs { std.sys.Fs } fails { Problem } {
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail problem_for(.Io, dir, "Unable to list theme directory: $dir")
+    }
+    let names: Vec<str> = []
+    for entry in entries {
+        if entry.name.ends_with(".json") {
+            names.push(entry.name[0..entry.name.len() - 5].clone())
+        }
+    }
+    names.sort()
+    let blobs: Vec<Vec<u8>> = Vec.with_capacity(names.len())
+    for name in names {
+        let file = "$name.json"
+        let full = std.path.join(dir, file)
+        let bytes = try { std.sys.Fs.read(full)? } catch {
+            std.sys.IoError { .. } => fail problem_for(.Io, file, "Unable to read theme file")
+        }
+        blobs.push(move bytes)
+    }
+    let doc = std.json.Doc.new()
+    let refs: Vec<str> = Vec.with_capacity(16)
+    let checksum: u64 = 14695981039346656037u64
+    let resolutions: u64 = 0
+    for _ in 0..iters {
+        for i in 0..blobs.len() {
+            let palettes = resolve_theme_bytes_with(blobs[i].view_of(), mut doc, mut refs)?
+            for t in 0..TOKEN_COUNT {
+                checksum = fnv1a_bytes(palettes.light[t], mut checksum)
+                checksum = fnv1a_bytes(palettes.dark[t], mut checksum)
+            }
+            resolutions += TOKEN_COUNT * 2
+        }
+    }
+    (blobs.len(), resolutions, checksum)
 }
 
 priv fn write_line(line: str) needs { std.sys.Stdio } {
@@ -349,45 +488,92 @@ priv fn write_line(line: str) needs { std.sys.Stdio } {
     }
 }
 
-pub fn run_cli(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+priv fn emit_problem(err: Problem, json_out: bool) -> u8 needs { std.sys.Stdio } {
+    let exit_code: u8 = if err.kind is .Usage { 2 } else { 1 }
+    if json_out {
+        write_line(std.json.encode(err))
+    } else if err.target.is_empty() {
+        std.sys.Stdio.eprintln(err.message)
+    } else {
+        std.sys.Stdio.eprintln("${err.target}: ${err.message}")
+    }
+    exit_code
+}
+
+pub fn run_cli(raw_args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let json_out = false
+    let args: Vec<str> = []
+    for a in raw_args {
+        if a == "--json" {
+            json_out = true
+        } else {
+            args.push(a.clone())
+        }
+    }
     if args.len() < 2 {
-        std.sys.Stdio.eprintln("Usage: sesh-themes <check <dir> | resolve <theme.json>>")
-        return 2
+        return emit_problem(
+            problem(.Usage, "Usage: sesh-themes [--json] <check <dir> | resolve <theme.json> | bench <dir> [iters]>"),
+            json_out,
+        )
     }
     let cmd = args[0]
     let target = args[1]
     if cmd == "check" {
         let names = try { check_theme_directory(target)? } catch {
-            ThemeError { message } => {
-                std.sys.Stdio.eprintln(message)
-                return 1
-            }
+            err => return emit_problem(err, json_out)
         }
-        write_line("Validated ${names.len()} themes in $target")
+        if json_out {
+            write_line(std.json.encode(CheckReport {
+                ok: true
+                directory: target.clone()
+                count: names.len()
+                themes: names
+            }))
+        } else {
+            write_line("Validated ${names.len()} themes in $target")
+        }
         return 0
     }
     if cmd == "resolve" {
-        let text = try { std.sys.Fs.read_text(target)? } catch {
-            std.sys.IoError { .. } => {
-                std.sys.Stdio.eprintln("Unable to read $target")
-                return 1
-            }
-            std.Malformed { .. } => {
-                std.sys.Stdio.eprintln("Invalid UTF-8 in $target")
-                return 1
-            }
+        let bytes = try { std.sys.Fs.read(target)? } catch {
+            std.sys.IoError { .. } => return emit_problem(problem_for(.Io, target, "Unable to read file"), json_out)
         }
-        let palettes = try { resolve_theme_json(text)? } catch {
-            ThemeError { message } => {
-                std.sys.Stdio.eprintln("$target: $message")
-                return 1
-            }
+        let doc = std.json.Doc.new()
+        let refs: Vec<str> = Vec.with_capacity(16)
+        let palettes = try { resolve_theme_bytes_with(bytes.view_of(), mut doc, mut refs)? } catch {
+            err => return emit_problem(err, json_out)
         }
         write_line(encode_palettes_json(palettes))
         return 0
     }
-    std.sys.Stdio.eprintln("Unknown command: $cmd")
-    2
+    if cmd == "bench" {
+        let iters: u64 = if args.len() >= 3 {
+            try { std.num.parse_u64(args[2])? } catch {
+                std.Malformed { .. } => return emit_problem(problem(.Usage, "Invalid iteration count"), json_out)
+                std.Overflow { .. } => return emit_problem(problem(.Usage, "Iteration count overflow"), json_out)
+            }
+        } else {
+            200
+        }
+        let (themes, resolutions, hash) = try { bench_theme_directory(target, iters)? } catch {
+            err => return emit_problem(err, json_out)
+        }
+        let hex_hash = ""
+        std.text.push_hex_u64(mut hex_hash, hash, 16)
+        if json_out {
+            write_line(std.json.encode(BenchReport {
+                ok: true
+                themes
+                iters
+                resolutions
+                checksum: hex_hash
+            }))
+        } else {
+            write_line("themes=$themes iters=$iters resolutions=$resolutions checksum=$hex_hash")
+        }
+        return 0
+    }
+    emit_problem(problem(.Usage, "Unknown command: $cmd"), json_out)
 }
 
 pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio } {

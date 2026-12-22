@@ -1,0 +1,14 @@
+Package {
+    name: "sesh_ffi"
+    deps: [
+        Dep { name: "sesh_themes" }
+        Dep { name: "sesh_verify" }
+    ]
+    ffi: Ffi {
+        symbols: [
+            "sesh_blood_validate_theme"
+            "sesh_blood_verify_linux_helper"
+            "sesh_blood_verify_pe_version"
+        ]
+    }
+}

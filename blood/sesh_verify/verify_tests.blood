@@ -192,3 +192,15 @@ test "GLIBC version comparator property test" (seed: u64, mut random: std.Tape) 
     let expected = major < 2 || (major == 2 && minor <= 17)
     assert ok == expected
 }
+
+test "Scoop manifest builder validates version and sha256 and encodes 64bit key" {
+    let sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    let manifest = build_scoop_manifest("1.7.0-beta.4", sha)?
+    let encoded = std.json.encode(manifest)
+    assert encoded.contains("\"64bit\"")
+    assert encoded.contains("v1.7.0-beta.4/awsesh-desktop-win32-x64.zip")
+    let bad_ver = try build_scoop_manifest("01.2.3", sha)
+    assert bad_ver is .Err(Problem { kind: .InvalidInput, .. })
+    let bad_sha = try build_scoop_manifest("1.7.0", "not-a-sha")
+    assert bad_sha is .Err(Problem { kind: .InvalidInput, .. })
+}
