@@ -1,0 +1,175 @@
+namespace sesh_desktop
+
+// Pure-Blood theme palette resolver directly consuming `sesh_themes.ResolvedHexPalettes`
+// (zero JSON serialization/deserialization, zero hex string parsing on Rust).
+
+@derive(Copy)
+pub struct SeshColors {
+    pub bg: ui.Color
+    pub panel: ui.Color
+    pub element: ui.Color
+    pub menu: ui.Color
+    pub text: ui.Color
+    pub muted: ui.Color
+    pub border: ui.Color
+    pub border_active: ui.Color
+    pub control_hover: ui.Color
+    pub control_press: ui.Color
+    pub accent: ui.Color
+    pub selection: ui.Color
+    pub selected_text: ui.Color
+    pub warning: ui.Color
+    pub danger: ui.Color
+    pub info: ui.Color
+    pub success: ui.Color
+    pub dark: bool
+    pub bg_rgb: u32
+}
+
+@inline
+priv fn hex_nib(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10u8
+    } else if b >= 'A' && b <= 'F' {
+        b - 'A' + 10u8
+    } else {
+        0u8
+    }
+}
+
+@inline
+priv fn hex_to_ui_color(c: sesh_themes.HexColor) -> ui.Color {
+    let r = (hex_nib(c.bytes[1]) << 4u8) | hex_nib(c.bytes[2])
+    let g = (hex_nib(c.bytes[3]) << 4u8) | hex_nib(c.bytes[4])
+    let b = (hex_nib(c.bytes[5]) << 4u8) | hex_nib(c.bytes[6])
+    let a: f32 = if c.len == 9u8 {
+        ((hex_nib(c.bytes[7]) << 4u8) | hex_nib(c.bytes[8])).to_f32() / 255.0
+    } else {
+        1.0
+    }
+    ui.Color.srgb(r, g, b, a)
+}
+
+@inline
+priv fn hex_to_rgb24(c: sesh_themes.HexColor) -> u32 {
+    let r = ((hex_nib(c.bytes[1]) << 4u8) | hex_nib(c.bytes[2])).to_u32()
+    let g = ((hex_nib(c.bytes[3]) << 4u8) | hex_nib(c.bytes[4])).to_u32()
+    let b = ((hex_nib(c.bytes[5]) << 4u8) | hex_nib(c.bytes[6])).to_u32()
+    (r << 16u32) | (g << 8u32) | b
+}
+
+@inline
+priv fn color_luminance(c: ui.Color) -> f32 {
+    0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b
+}
+
+@inline
+priv fn contrasting_on(bg: ui.Color) -> ui.Color {
+    let lum = color_luminance(bg)
+    if (lum + 0.05) / 0.05 > 1.05 / (lum + 0.05) {
+        ui.Color.srgb(15u8, 17u8, 22u8, 1.0)
+    } else {
+        ui.Color.srgb(248u8, 250u8, 252u8, 1.0)
+    }
+}
+
+pub fn system_colors(dark: bool) -> SeshColors {
+    if dark {
+        SeshColors {
+            bg: ui.Color.srgb(23u8, 24u8, 28u8, 1.0)
+            panel: ui.Color.srgb(29u8, 31u8, 36u8, 1.0)
+            element: ui.Color.srgb(38u8, 41u8, 48u8, 1.0)
+            menu: ui.Color.srgb(34u8, 36u8, 43u8, 1.0)
+            text: ui.Color.srgb(237u8, 240u8, 247u8, 1.0)
+            muted: ui.Color.srgb(148u8, 156u8, 172u8, 1.0)
+            border: ui.Color.srgb(52u8, 56u8, 66u8, 1.0)
+            border_active: ui.Color.srgb(96u8, 165u8, 250u8, 1.0)
+            control_hover: ui.Color.srgb(255u8, 255u8, 255u8, 0.09)
+            control_press: ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
+            accent: ui.Color.srgb(59u8, 130u8, 246u8, 1.0)
+            selection: ui.Color.srgb(59u8, 130u8, 246u8, 0.22)
+            selected_text: ui.Color.srgb(248u8, 250u8, 252u8, 1.0)
+            warning: ui.Color.srgb(245u8, 158u8, 11u8, 1.0)
+            danger: ui.Color.srgb(239u8, 68u8, 68u8, 1.0)
+            info: ui.Color.srgb(56u8, 189u8, 248u8, 1.0)
+            success: ui.Color.srgb(34u8, 197u8, 94u8, 1.0)
+            dark: true
+            bg_rgb: 0x17181Cu32
+        }
+    } else {
+        SeshColors {
+            bg: ui.Color.srgb(247u8, 248u8, 250u8, 1.0)
+            panel: ui.Color.srgb(238u8, 240u8, 244u8, 1.0)
+            element: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            menu: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            text: ui.Color.srgb(20u8, 23u8, 29u8, 1.0)
+            muted: ui.Color.srgb(100u8, 108u8, 122u8, 1.0)
+            border: ui.Color.srgb(218u8, 222u8, 230u8, 1.0)
+            border_active: ui.Color.srgb(37u8, 99u8, 235u8, 1.0)
+            control_hover: ui.Color.srgb(0u8, 0u8, 0u8, 0.055)
+            control_press: ui.Color.srgb(0u8, 0u8, 0u8, 0.095)
+            accent: ui.Color.srgb(37u8, 99u8, 235u8, 1.0)
+            selection: ui.Color.srgb(37u8, 99u8, 235u8, 0.14)
+            selected_text: ui.Color.srgb(255u8, 255u8, 255u8, 1.0)
+            warning: ui.Color.srgb(217u8, 119u8, 6u8, 1.0)
+            danger: ui.Color.srgb(220u8, 38u8, 38u8, 1.0)
+            info: ui.Color.srgb(2u8, 132u8, 199u8, 1.0)
+            success: ui.Color.srgb(22u8, 163u8, 74u8, 1.0)
+            dark: false
+            bg_rgb: 0xF7F8FAu32
+        }
+    }
+}
+
+pub fn resolve_colors(
+    mode: str,
+    palettes: Option<sesh_themes.ResolvedHexPalettes>,
+) -> SeshColors {
+    let dark = mode != "light"
+    match palettes {
+        .None => system_colors(dark)
+        .Some(pal) => {
+            let slots = if dark { pal.dark } else { pal.light }
+            let accent = hex_to_ui_color(slots[0])
+            let bg = hex_to_ui_color(slots[10])
+            let sel_text = if pal.has_selected_list_item_text {
+                hex_to_ui_color(slots[9])
+            } else {
+                contrasting_on(accent)
+            }
+            let hover = if dark {
+                ui.Color.srgb(255u8, 255u8, 255u8, 0.09)
+            } else {
+                ui.Color.srgb(0u8, 0u8, 0u8, 0.055)
+            }
+            let press = if dark {
+                ui.Color.srgb(255u8, 255u8, 255u8, 0.14)
+            } else {
+                ui.Color.srgb(0u8, 0u8, 0u8, 0.095)
+            }
+            SeshColors {
+                bg
+                panel: hex_to_ui_color(slots[11])
+                element: hex_to_ui_color(slots[12])
+                menu: hex_to_ui_color(slots[13])
+                text: hex_to_ui_color(slots[7])
+                muted: hex_to_ui_color(slots[8])
+                border: hex_to_ui_color(slots[14])
+                border_active: hex_to_ui_color(slots[15])
+                control_hover: hover
+                control_press: press
+                accent
+                selection: ui.Color.with_alpha(accent, if dark { 0.22 } else { 0.15 })
+                selected_text: sel_text
+                warning: hex_to_ui_color(slots[4])
+                danger: hex_to_ui_color(slots[3])
+                info: hex_to_ui_color(slots[6])
+                success: hex_to_ui_color(slots[5])
+                dark
+                bg_rgb: hex_to_rgb24(slots[10])
+            }
+        }
+    }
+}

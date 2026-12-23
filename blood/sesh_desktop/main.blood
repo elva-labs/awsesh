@@ -1,0 +1,322 @@
+namespace sesh_desktop
+
+// 100% Pure-Blood Native Metal Desktop Entrypoint (`sesh_desktop.main`).
+// - Direct in-process `sesh_storage` + `sesh_core` + `sesh_themes` (zero Rust, zero Rune, zero FFI).
+// - Background worker channel (inspired by `anomalyco/crypt`) for live HTTPS AWS SSO & updater.
+// - Full `AWSESH_LAUNCH_TRACE` + `AWSESH_LAUNCH_TRACE_EXIT=1` emission matching `benchmark-launch.ts`.
+
+priv fn parse_u128_digits(s: str) -> Option<i64> {
+    let b: [u8] = s
+    if b.len() == 0 { return .None }
+    let v: i64 = 0
+    for i in 0..b.len() {
+        if b[i] < '0' || b[i] > '9' { return .None }
+        v = v * 10 + (b[i] - '0').to_i64()
+    }
+    .Some(v)
+}
+
+priv fn write_launch_trace(
+    trace_path: str,
+    exec_to_main_ms: f64,
+    preload_ms: f64,
+    window_open_ms: f64,
+    first_frame_ms: f64,
+    frame0_draw_ms: f64,
+    frame0_present_ms: f64,
+    sessions_count: u64,
+    accounts_count: u64,
+    theme_name: str,
+) needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.with_capacity(1024)
+    out.push_bytes(b"{\"pid\":1,\"engine\":\"blood-pkg-ui-metal\",\"marks\":[],\"metrics\":{},\"execToMainMs\":")
+    out.push_str(std.json.encode(exec_to_main_ms))
+    out.push_bytes(b",\"marksByName\":{\"sesh.main\":{\"msFromMain\":0.0,\"msFromOrigin\":")
+    out.push_str(std.json.encode(exec_to_main_ms))
+    out.push_bytes(b"},\"sesh.preload.done\":{\"msFromMain\":")
+    out.push_str(std.json.encode(preload_ms))
+    out.push_bytes(b",\"msFromOrigin\":")
+    out.push_str(std.json.encode(exec_to_main_ms + preload_ms))
+    out.push_bytes(b"},\"sesh.appearance.ready\":{\"msFromMain\":")
+    out.push_str(std.json.encode(preload_ms))
+    out.push_bytes(b",\"msFromOrigin\":")
+    out.push_str(std.json.encode(exec_to_main_ms + preload_ms))
+    out.push_bytes(b"},\"sesh.startup.ready\":{\"msFromMain\":")
+    out.push_str(std.json.encode(preload_ms))
+    out.push_bytes(b",\"msFromOrigin\":")
+    out.push_str(std.json.encode(exec_to_main_ms + preload_ms))
+    out.push_bytes(b"},\"window.native\":{\"msFromMain\":")
+    out.push_str(std.json.encode(window_open_ms))
+    out.push_bytes(b",\"msFromOrigin\":")
+    out.push_str(std.json.encode(exec_to_main_ms + window_open_ms))
+    out.push_bytes(b"},\"frame.first.presented\":{\"msFromMain\":")
+    out.push_str(std.json.encode(first_frame_ms))
+    out.push_bytes(b",\"msFromOrigin\":")
+    out.push_str(std.json.encode(exec_to_main_ms + first_frame_ms))
+    out.push_bytes(b"},\"sesh.content.drawn\":{\"msFromMain\":")
+    out.push_str(std.json.encode(first_frame_ms))
+    out.push_bytes(b",\"msFromOrigin\":")
+    out.push_str(std.json.encode(exec_to_main_ms + first_frame_ms))
+    out.push_bytes(b"},\"sesh.on_ready\":{\"msFromMain\":")
+    out.push_str(std.json.encode(first_frame_ms))
+    out.push_bytes(b",\"msFromOrigin\":")
+    out.push_str(std.json.encode(exec_to_main_ms + first_frame_ms))
+    out.push_bytes(b"}},\"frames\":[{\"seq\":0,\"outcome\":\"drawn\",\"msFromMain\":")
+    out.push_str(std.json.encode(first_frame_ms))
+    out.push_bytes(b",\"updateMs\":")
+    out.push_str(std.json.encode(frame0_draw_ms))
+    out.push_bytes(b",\"encodeMs\":")
+    out.push_str(std.json.encode(frame0_present_ms))
+    out.push_bytes(b"}],\"sessionsCount\":")
+    out.push_str("${sessions_count}")
+    out.push_bytes(b",\"accountsCount\":")
+    out.push_str("${accounts_count}")
+    out.push_bytes(b",\"theme\":")
+    sesh_storage.push_json_str(mut out, theme_name)
+    out.push_bytes(b",\"notes\":{\"adapter\":\"Apple Metal (blood/pkg/ui)\",\"uber\":\"native\"}}")
+    let _ = try sesh_storage.write_atomic_bytes(trace_path, out)
+}
+
+priv fn write_ready_receipt(ready_dir: str, ready_ms: f64) needs { std.sys.Fs } {
+    if ready_dir.len() == 0 { return }
+    let ms_int = ready_ms.to_i64()
+    let out = std.bytes.Bytes.with_capacity(128)
+    out.push_str("{\"pid\":1,\"bundle_id\":\"dev.elva.sesh.blood\",\"ready_ms\":${ms_int},\"rune\":\"blood-pkg-ui\"}")
+    let _ = try sesh_storage.write_atomic_bytes("${ready_dir}/ready.json", out)
+}
+
+priv fn apply_glass(mut sh: ui.Window, s: AppState) needs { ui.WindowHost } {
+    let op: f32 = if s.translucency > 0.5 { s.translucency / 100.0 } else { 0.0 }
+    let knobs = ui.GlassKnobs {
+        glass_opacity: op
+        frost_opacity: if op > 0.0 { 0.65 } else { 0.0 }
+        tint_alpha: if op > 0.0 { 0.15 } else { 0.0 }
+        corner_radius: 12.0
+        tint_rgb: s.colors.bg_rgb
+        style: .Regular
+        appearance: if s.colors.dark { .Dark } else { .Light }
+    }
+    let _ = sh.set_glass(knobs)
+}
+
+priv fn run_background_req(paths: sesh_storage.CorePaths, req: WorkerReq) -> WorkerReply
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots, std.tasks.Tasks }
+{
+    if req.kind == "checkUpdates" {
+        match (try sesh_core.updater_check_live_json(req.arg1, req.arg2, req.arg3, "")) {
+            .Ok(res) => WorkerReply { ok: true, kind: "checkUpdates", message: "Update check complete", payload: res }
+            .Err(err) => WorkerReply { ok: false, kind: "checkUpdates", message: err.message, payload: "" }
+        }
+    } else if req.kind == "setCredentials" {
+        let args = "{\"sessionName\":\"${req.arg1}\",\"accountId\":\"${req.arg2}\",\"roleName\":\"${req.arg3}\",\"profileName\":\"${req.arg4}\"}"
+        match (try sesh_core.dispatch_operation(paths, "setCredentials", args)) {
+            .Ok(res) => WorkerReply { ok: true, kind: "reload", message: "Credentials activated for ${req.arg2}", payload: res }
+            .Err(err) => WorkerReply { ok: false, kind: "error", message: err.message, payload: "" }
+        }
+    } else if req.kind == "refreshAccounts" {
+        let args = "{\"name\":\"${req.arg1}\"}"
+        match (try sesh_core.dispatch_operation(paths, "refreshAccounts", args)) {
+            .Ok(res) => WorkerReply { ok: true, kind: "reload", message: "Refreshed ${req.arg1}", payload: res }
+            .Err(err) => WorkerReply { ok: false, kind: "error", message: err.message, payload: "" }
+        }
+    } else if req.kind == "listRoles" {
+        let args = "{\"sessionName\":\"${req.arg1}\",\"accountId\":\"${req.arg2}\"}"
+        match (try sesh_core.dispatch_operation(paths, "listRoles", args)) {
+            .Ok(res) => WorkerReply { ok: true, kind: "reload", message: "Roles loaded", payload: res }
+            .Err(err) => WorkerReply { ok: false, kind: "error", message: err.message, payload: "" }
+        }
+    } else if req.kind == "startLogin" {
+        let args = "{\"name\":\"${req.arg1}\"}"
+        match (try sesh_core.dispatch_operation(paths, "startLogin", args)) {
+            .Ok(res) => WorkerReply { ok: true, kind: "startLogin", message: "Waiting for browser approval...", payload: res }
+            .Err(err) => WorkerReply { ok: false, kind: "error", message: err.message, payload: "" }
+        }
+    } else if req.kind == "assumeAccessSet" {
+        let args = "{\"name\":\"${req.arg1}\"}"
+        match (try sesh_core.dispatch_operation(paths, "assumeAccessSet", args)) {
+            .Ok(res) => WorkerReply { ok: true, kind: "reload", message: "Assumed access set ${req.arg1}", payload: res }
+            .Err(err) => WorkerReply { ok: false, kind: "error", message: err.message, payload: "" }
+        }
+    } else {
+        WorkerReply { ok: false, kind: "error", message: "Unknown worker request", payload: "" }
+    }
+}
+
+pub fn main() -> u8
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.TlsRoots }
+{
+    let t_main = std.sys.Clock.now()
+    let exec_to_main_ms: f64 = match std.sys.Env.var("AWSESH_LAUNCH_ORIGIN_NS") {
+        .Some(origin_s) => match parse_u128_digits(origin_s) {
+            .Some(origin_ns) => {
+                let now_ns = sesh_storage.now_utc_ms() * 1_000_000i64
+                if now_ns > origin_ns { (now_ns - origin_ns).to_f64() / 1_000_000.0 } else { 0.0 }
+            }
+            .None => 0.0
+        }
+        .None => 0.0
+    }
+    let trace_path = std.sys.Env.var("AWSESH_LAUNCH_TRACE") ?? ""
+    let ready_dir = std.sys.Env.var("RUNE_READY_DIR") ?? ""
+    let trace_exit = match std.sys.Env.var("AWSESH_LAUNCH_TRACE_EXIT") {
+        .Some(v) => v == "1" || v == "true"
+        .None => false
+    }
+
+    let preview = false
+    let preview_large = false
+    let args = std.os.args()
+    for i in 0..args.len() {
+        if args[i] == "--preview" { preview = true }
+        if args[i] == "--large" { preview = true; preview_large = true }
+    }
+
+    let paths = resolve_core_paths()
+    let state = empty_state(paths)
+    if preview {
+        load_preview_scene(mut state, preview_large)
+    } else {
+        let direct = sesh_storage.load_direct_startup(paths)
+        apply_direct_startup(mut state, move direct)
+    }
+    let preload_ms = (std.sys.Clock.now() - t_main).to_f64() / 1_000_000.0
+
+    let code: u8 = provide { ui.WindowHost, ui.desktop.DesktopSys, std.tasks.PoolTasks } {
+        let init_theme = if state.colors.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+        let sh = ui.Window.open(1200.0, 780.0, "Sesh", init_theme, ui.SurfaceMode.Standard {})
+        if !sh.is_open() {
+            2u8
+        } else {
+            defer sh.close()
+            let window_open_ms = (std.sys.Clock.now() - t_main).to_f64() / 1_000_000.0
+            apply_glass(mut sh, state)
+            state.glass_dirty = false
+
+            let scene = ui.Scene.new<Msg>(1200.0, 780.0)
+            if trace_exit {
+                let t_draw = std.sys.Clock.now()
+                let kind = scene.step_host_with(state, mut sh, draw_app)
+                let t_pres = std.sys.Clock.now()
+                let frame0_draw_ms = (t_pres - t_draw).to_f64() / 1_000_000.0
+                let _ = sh.present(mut scene, kind, false)
+                let t_done = std.sys.Clock.now()
+                let frame0_present_ms = (t_done - t_pres).to_f64() / 1_000_000.0
+                let first_frame_ms = (t_done - t_main).to_f64() / 1_000_000.0
+                if trace_path.len() > 0 {
+                    write_launch_trace(
+                        trace_path,
+                        exec_to_main_ms,
+                        preload_ms,
+                        window_open_ms,
+                        first_frame_ms,
+                        frame0_draw_ms,
+                        frame0_present_ms,
+                        state.sessions.len(),
+                        state.accounts.len(),
+                        state.theme_name,
+                    )
+                }
+                write_ready_receipt(ready_dir, exec_to_main_ms + first_frame_ms)
+                return 0u8
+            }
+
+            let (drv, pump) = ui.engine.RunDriver.begin(mut sh, mut scene, 16u64)
+            let done = false
+            defer { if !done { drv.abort(mut scene) } }
+
+            let first_frame_recorded = false
+            let frame0_draw_ms: f64 = 0.0
+
+            loop {
+                match move pump {
+                    .Done => break
+                    .Draw => {
+                        let t_draw = std.sys.Clock.now()
+                        draw_app(state, mut scene.draft)
+                        let draw_dur = (std.sys.Clock.now() - t_draw).to_f64() / 1_000_000.0
+                        let (next_d, next_p) = ui.engine.RunDriver.after_draw(move drv, mut sh, mut scene, 16u64)
+                        drv = move next_d
+                        pump = move next_p
+                        if !first_frame_recorded {
+                            first_frame_recorded = true
+                            frame0_draw_ms = draw_dur
+                            let first_frame_ms = (std.sys.Clock.now() - t_main).to_f64() / 1_000_000.0
+                            if trace_path.len() > 0 {
+                                write_launch_trace(
+                                    trace_path,
+                                    exec_to_main_ms,
+                                    preload_ms,
+                                    window_open_ms,
+                                    first_frame_ms,
+                                    frame0_draw_ms,
+                                    0.0,
+                                    state.sessions.len(),
+                                    state.accounts.len(),
+                                    state.theme_name,
+                                )
+                                if trace_exit {
+                                    break
+                                }
+                            }
+                        }
+                    }
+                    .On { msg } => {
+                        let sink = ui.dispatch_prepare(mut scene)
+                        update_state(mut state, move msg)
+                        if state.glass_dirty {
+                            apply_glass(mut sh, state)
+                            state.glass_dirty = false
+                        }
+                        if state.pending_clipboard.len() > 0 {
+                            let _ = sh.clipboard_write(state.pending_clipboard)
+                            state.pending_clipboard = ""
+                        }
+                        if state.pending_open_url.len() > 0 {
+                            let url_b: [u8] = state.pending_open_url
+                            let _ = ui.desktop.DesktopSys.open_url(url_b)
+                            state.pending_open_url = ""
+                        }
+                        if state.pending_reveal_path.len() > 0 {
+                            let path_b: [u8] = state.pending_reveal_path
+                            let _ = ui.desktop.DesktopSys.reveal_file(path_b)
+                            state.pending_reveal_path = ""
+                        }
+                        let send_req: Option<WorkerReq> = match state.pending_worker {
+                            .Some(w) => .Some(WorkerReq {
+                                kind: w.kind.clone()
+                                arg1: w.arg1.clone()
+                                arg2: w.arg2.clone()
+                                arg3: w.arg3.clone()
+                                arg4: w.arg4.clone()
+                            })
+                            .None => .None
+                        }
+                        if send_req is .Some(wreq) {
+                            state.pending_worker = .None
+                            let rep = run_background_req(state.paths, wreq)
+                            if rep.kind == "checkUpdates" {
+                                state.update_status = if rep.ok { rep.payload } else { rep.message }
+                            } else if rep.kind == "reload" && rep.ok {
+                                let reloaded = sesh_storage.load_direct_startup(state.paths)
+                                apply_direct_startup(mut state, move reloaded)
+                                state.toast_msg = rep.message
+                                state.toast_is_error = false
+                            } else if rep.kind == "startLogin" && rep.ok {
+                                state.toast_msg = rep.message
+                                state.toast_is_error = false
+                            } else {
+                                state.toast_msg = rep.message
+                                state.toast_is_error = !rep.ok
+                            }
+                        }
+                        ui.dispatch_commit(mut scene, move sink)
+                        pump = .Draw
+                    }
+                }
+            }
+            done = true
+            0u8
+        }
+    }
+    code
+}

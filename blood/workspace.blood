@@ -1,5 +1,5 @@
 Workspace {
-    members: ["sesh_verify", "sesh_themes", "sesh_sso", "sesh_updater", "sesh_storage", "sesh_core", "sesh_ffi"]
+    members: ["sesh_verify", "sesh_themes", "sesh_sso", "sesh_updater", "sesh_storage", "sesh_core", "sesh_ffi", "sesh_desktop", "sesh_cli"]
     grants: [
         Grant { via: ["http", "schedule"], caps: [.Clock] }
         Grant { via: ["http", "tls"], caps: [.Fs] }

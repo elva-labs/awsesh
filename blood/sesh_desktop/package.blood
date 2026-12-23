@@ -1,0 +1,13 @@
+Package {
+    name: "sesh_desktop"
+    entry: "sesh_desktop.main"
+    deps: [
+        Dep { name: "sesh_storage", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "sesh_core", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sesh_themes" }
+        Dep { name: "sesh_sso" }
+        Dep { name: "sesh_updater" }
+        Dep { name: "ui", source: .Blood, allow_ffi: true, allow_callbacks: ["blood_ui_live_relayout_cb"] }
+        Dep { name: "ui.desktop", source: .Blood, allow_ffi: true }
+    ]
+}

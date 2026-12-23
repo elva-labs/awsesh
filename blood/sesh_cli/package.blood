@@ -1,0 +1,14 @@
+Package {
+    name: "sesh_cli"
+    entry: "sesh_cli.main"
+    ffi: Ffi {}
+    deps: [
+        Dep { name: "sesh_storage", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "sesh_core", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "sesh_themes" }
+        Dep { name: "sesh_sso" }
+        Dep { name: "tui", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "terminal", source: .Blood, caps: [.Env], allow_ffi: true }
+        Dep { name: "ui.tokens", source: .Blood }
+    ]
+}

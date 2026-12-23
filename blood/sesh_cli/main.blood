@@ -1,0 +1,569 @@
+namespace sesh_cli
+
+// 100% Pure-Blood CLI & Retained-Frame Interactive TUI Picker (`blood/pkg/tui` + `sesh_core`).
+// Replaces `crates/sesh-cli` with zero Rust, zero tokio, zero clap, and zero ratatui.
+
+@derive(Copy, Eq)
+pub enum PickerMsg {
+    NextAccount
+    PrevAccount
+    NextSession
+    NextRole
+    ToggleSearch
+    Confirm
+    Quit
+}
+
+pub struct PickerState {
+    pub paths: sesh_storage.CorePaths
+    pub sessions: Vec<sesh_storage.SessionRecord>
+    pub active_session: u64
+    pub account_views: Vec<sesh_storage.DirectAccountView>
+    pub accounts: Vec<sesh_storage.DirectAccount>
+    pub filtered: Vec<u64>
+    pub selected: u64
+    pub selected_role: u64
+    pub query: str
+    pub search_active: bool
+    pub search_index: sesh_storage.AccountSearchIndex
+    pub search_buf: Vec<u8>
+    pub status: str
+    pub confirmed: bool
+    pub chosen_session: str
+    pub chosen_account_id: str
+    pub chosen_account_name: str
+    pub chosen_role: str
+}
+
+priv fn resolve_paths() -> sesh_storage.CorePaths needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let xdg_cfg = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(v) => if v.len() > 0 { v } else { "${home}/.config" }
+        .None => "${home}/.config"
+    }
+    let xdg_data = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(v) => if v.len() > 0 { v } else { "${home}/.local/share" }
+        .None => "${home}/.local/share"
+    }
+    sesh_storage.CorePaths {
+        config_dir: "${xdg_cfg}/awsesh"
+        data_dir: "${xdg_data}/awsesh"
+        aws_dir: "${home}/.aws"
+    }
+}
+
+priv fn build_picker_index(accounts: Vec<sesh_storage.DirectAccount>) -> sesh_storage.AccountSearchIndex {
+    let packed = std.bytes.Bytes.with_capacity(accounts.len() * 64 + 4)
+    let cnt = accounts.len().to_u32()
+    packed.push_byte((cnt & 0xffu32).to_u8())
+    packed.push_byte(((cnt >> 8u32) & 0xffu32).to_u8())
+    packed.push_byte(((cnt >> 16u32) & 0xffu32).to_u8())
+    packed.push_byte(((cnt >> 24u32) & 0xffu32).to_u8())
+    let line = std.bytes.Bytes.with_capacity(128)
+    for i in 0..accounts.len() {
+        let a = accounts[i]
+        line.clear()
+        line.push_str(a.name)
+        line.push_byte(' ')
+        line.push_str(a.account_id)
+        for ri in 0..a.roles.len() {
+            line.push_byte(' ')
+            line.push_str(a.roles[ri])
+        }
+        let ln = line.len().to_u32()
+        packed.push_byte((ln & 0xffu32).to_u8())
+        packed.push_byte(((ln >> 8u32) & 0xffu32).to_u8())
+        packed.push_byte(((ln >> 16u32) & 0xffu32).to_u8())
+        packed.push_byte(((ln >> 24u32) & 0xffu32).to_u8())
+        packed.push_bytes(line.view_of())
+    }
+    sesh_storage.build_account_search_index(packed.view_of())
+}
+
+pub fn picker_filter(mut st: PickerState) {
+    let q = st.query.trim()
+    if q.len() == 0 {
+        let all: Vec<u64> = Vec.with_capacity(st.accounts.len())
+        for i in 0..st.accounts.len() { all.push(i) }
+        st.filtered = move all
+    } else {
+        let need = st.accounts.len() * 4
+        if st.search_buf.len() < need {
+            st.search_buf = Vec.with_capacity(need)
+            for _ in 0..need { st.search_buf.push(0u8) }
+        }
+        let qb: [u8] = q
+        let rc = sesh_storage.search_account_index(mut st.search_index, qb, mut st.search_buf)
+        let hits: Vec<u64> = []
+        if rc > 0 {
+            let p: u64 = 0
+            while p + 4 <= rc.to_u64() {
+                let v = st.search_buf[p].to_u32()
+                    | (st.search_buf[p + 1].to_u32() << 8u32)
+                    | (st.search_buf[p + 2].to_u32() << 16u32)
+                    | (st.search_buf[p + 3].to_u32() << 24u32)
+                hits.push(v.to_u64())
+                p += 4
+            }
+        }
+        st.filtered = move hits
+    }
+    if st.selected >= st.filtered.len() {
+        st.selected = 0
+    }
+    st.selected_role = 0
+}
+
+pub fn picker_load_session(mut st: PickerState, idx: u64) {
+    if idx >= st.sessions.len() { return }
+    st.active_session = idx
+    let sname = st.sessions[idx].name
+    let accts: Vec<sesh_storage.DirectAccount> = []
+    for vi in 0..st.account_views.len() {
+        if st.account_views[vi].session_name == sname {
+            let v = st.account_views[vi]
+            accts = Vec.with_capacity(v.accounts.len())
+            for ai in 0..v.accounts.len() {
+                let a = v.accounts[ai]
+                let rc: Vec<str> = Vec.with_capacity(a.roles.len())
+                for ri in 0..a.roles.len() { rc.push(a.roles[ri].clone()) }
+                accts.push(sesh_storage.DirectAccount {
+                    account_id: a.account_id.clone()
+                    name: a.name.clone()
+                    roles: move rc
+                    roles_loaded: a.roles_loaded
+                    has_preferred_role: a.has_preferred_role
+                    preferred_role: a.preferred_role.clone()
+                    aws_region: a.aws_region.clone()
+                    has_last_profile: a.has_last_profile
+                    last_profile: a.last_profile.clone()
+                    pinned: a.pinned
+                    has_group: a.has_group
+                    group: a.group.clone()
+                })
+            }
+            break
+        }
+    }
+    st.search_index = build_picker_index(accts)
+    st.accounts = move accts
+    st.selected = 0
+    st.selected_role = 0
+    picker_filter(mut st)
+}
+
+pub fn picker_state_from_startup(
+    paths: sesh_storage.CorePaths,
+    move startup: sesh_storage.DirectStartup,
+    session_filter: str,
+) -> PickerState {
+    let empty_b: Vec<u8> = []
+    let st = PickerState {
+        paths: sesh_storage.CorePaths {
+            config_dir: paths.config_dir.clone()
+            data_dir: paths.data_dir.clone()
+            aws_dir: paths.aws_dir.clone()
+        }
+        sessions: startup.sessions
+        active_session: 0
+        account_views: startup.account_views
+        accounts: []
+        filtered: []
+        selected: 0
+        selected_role: 0
+        query: ""
+        search_active: false
+        search_index: sesh_storage.build_account_search_index(empty_b)
+        search_buf: []
+        status: "↑/↓ move · Tab session · r role · / search · Enter select · q quit"
+        confirmed: false
+        chosen_session: ""
+        chosen_account_id: ""
+        chosen_account_name: ""
+        chosen_role: ""
+    }
+    if st.sessions.len() > 0 {
+        let pick: u64 = 0
+        let target = if session_filter.len() > 0 { session_filter } else if startup.has_last_session { startup.last_session } else { "" }
+        if target.len() > 0 {
+            for i in 0..st.sessions.len() {
+                if st.sessions[i].name == target {
+                    pick = i
+                    break
+                }
+            }
+        }
+        picker_load_session(mut st, pick)
+    }
+    st
+}
+
+pub fn draw_picker(s: PickerState, mut v: tui.View<PickerMsg>) {
+    let sess_name = if s.active_session < s.sessions.len() {
+        s.sessions[s.active_session].name
+    } else {
+        "(no session)"
+    }
+    v.col(tui.Box { padding: .all(1) }) { mut v =>
+        v.text("awsesh (Blood TUI)  —  Session: ${sess_name}  (${s.filtered.len()}/${s.accounts.len()} accounts)", .{ bold: true })
+        if s.search_active || s.query.len() > 0 {
+            v.text("Filter: /${s.query}_", .{})
+        }
+        v.text("────────────────────────────────────────────────────────────────────────", .{ dim: true })
+        if s.filtered.len() == 0 {
+            v.text("  No matching cached accounts.", .{ dim: true })
+        } else {
+            let max_show: u64 = 16
+            let start: u64 = if s.selected >= max_show { s.selected - max_show + 1 } else { 0 }
+            let end: u64 = if start + max_show < s.filtered.len() { start + max_show } else { s.filtered.len() }
+            let i = start
+            while i < end {
+                let ai = s.filtered[i]
+                let a = s.accounts[ai]
+                let marker = if i == s.selected { "▸ " } else { "  " }
+                let role_hint = if i == s.selected && a.roles.len() > 0 {
+                    let ri = if s.selected_role < a.roles.len() { s.selected_role } else { 0 }
+                    "  [${a.roles[ri]}]"
+                } else if a.has_preferred_role {
+                    "  (${a.preferred_role})"
+                } else {
+                    ""
+                }
+                let line = "${marker}${a.name} (${a.account_id})${role_hint}"
+                if i == s.selected {
+                    v.text_untrusted(line, .{ bold: true })
+                } else {
+                    v.text_untrusted(line, .{})
+                }
+                i += 1
+            }
+        }
+        v.text("────────────────────────────────────────────────────────────────────────", .{ dim: true })
+        v.text(s.status, .{ dim: true })
+    }
+}
+
+pub fn update_picker(mut s: PickerState, msg: PickerMsg) -> tui.Action {
+    match msg {
+        .NextAccount => {
+            if s.filtered.len() > 0 && s.selected + 1 < s.filtered.len() {
+                s.selected += 1
+                s.selected_role = 0
+            }
+            .Redraw
+        }
+        .PrevAccount => {
+            if s.selected > 0 {
+                s.selected -= 1
+                s.selected_role = 0
+            }
+            .Redraw
+        }
+        .NextSession => {
+            if s.sessions.len() > 1 {
+                let next = (s.active_session + 1) % s.sessions.len()
+                picker_load_session(mut s, next)
+            }
+            .Redraw
+        }
+        .NextRole => {
+            if s.selected < s.filtered.len() {
+                let a = s.accounts[s.filtered[s.selected]]
+                if a.roles.len() > 1 {
+                    s.selected_role = (s.selected_role + 1) % a.roles.len()
+                }
+            }
+            .Redraw
+        }
+        .ToggleSearch => {
+            s.search_active = !s.search_active
+            .Redraw
+        }
+        .Confirm => {
+            if s.selected < s.filtered.len() && s.active_session < s.sessions.len() {
+                let a = s.accounts[s.filtered[s.selected]]
+                s.confirmed = true
+                s.chosen_session = s.sessions[s.active_session].name.clone()
+                s.chosen_account_id = a.account_id.clone()
+                s.chosen_account_name = a.name.clone()
+                s.chosen_role = if s.selected_role < a.roles.len() {
+                    a.roles[s.selected_role].clone()
+                } else if a.has_preferred_role {
+                    a.preferred_role.clone()
+                } else {
+                    ""
+                }
+            }
+            .Quit
+        }
+        .Quit => .Quit
+    }
+}
+
+pub fn handle_picker_key(mut s: PickerState, ev: terminal.Event) -> tui.Action {
+    if tui.matches_chord(tui.chord('q', 0), ev) && !s.search_active {
+        return .Quit
+    }
+    if ev is terminal.Event.Key { code, mods, kind, .. } {
+        if kind == terminal.KEY_RELEASE { return .None }
+        if code == terminal.KEY_ESCAPE {
+            if s.search_active {
+                s.search_active = false
+                s.query = ""
+                picker_filter(mut s)
+                return .Redraw
+            }
+            return .Quit
+        }
+        if code == terminal.KEY_ENTER {
+            return update_picker(mut s, .Confirm)
+        }
+        if code == terminal.KEY_DOWN {
+            return update_picker(mut s, .NextAccount)
+        }
+        if code == terminal.KEY_UP {
+            return update_picker(mut s, .PrevAccount)
+        }
+        if code == terminal.KEY_TAB {
+            return update_picker(mut s, .NextSession)
+        }
+        if code == terminal.KEY_BACKSPACE && s.search_active {
+            if s.query.len() > 0 {
+                s.query = s.query[0..s.query.len() - 1].clone()
+                picker_filter(mut s)
+            }
+            return .Redraw
+        }
+        if code == '/' && mods == 0u8 && !s.search_active {
+            s.search_active = true
+            return .Redraw
+        }
+        if !s.search_active && mods == 0u8 {
+            if code == 'j' { return update_picker(mut s, .NextAccount) }
+            if code == 'k' { return update_picker(mut s, .PrevAccount) }
+            if code == 'r' { return update_picker(mut s, .NextRole) }
+        } else if s.search_active && mods == 0u8 && code >= 32u32 && code < 127u32 {
+            let b: [u8; 1] = [code.to_u8()]
+            if (try std.text.from_utf8_slice(b)) is .Ok(ch) {
+                s.query.push(ch)
+                picker_filter(mut s)
+                return .Redraw
+            }
+        }
+    }
+    .None
+}
+
+priv fn println(s: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out("${s}\n")
+}
+
+priv fn print_help() needs { std.sys.Stdio } {
+    println("sesh 1.7.0-beta.4 (100% Pure Blood CLI + TUI)")
+    println("Usage: sesh [COMMAND]")
+    println("")
+    println("Commands:")
+    println("  tui [session]              Open the interactive Blood TUI account picker")
+    println("  sessions [--json]          List all configured AWS SSO sessions")
+    println("  accounts [sess] [--json]   List cached accounts for a session")
+    println("  credentials [--json]       List active AWS credentials")
+    println("  access-set list [--json]   List configured access sets")
+    println("  snapshot                   Print the local desktop startup snapshot as JSON")
+    println("  config                     Print resolved config directory")
+    println("  data                       Print resolved data directory")
+}
+
+pub fn main() -> u8
+    needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots }
+{
+    let args = std.os.args()
+    let paths = resolve_paths()
+
+    let cmd = if args.len() >= 1 { args[0] } else { "tui" }
+    let wants_json = false
+    for i in 0..args.len() {
+        if args[i] == "--json" || args[i] == "-j" { wants_json = true }
+    }
+
+    if cmd == "--help" || cmd == "-h" || cmd == "help" {
+        print_help()
+        return 0
+    }
+    if cmd == "--version" || cmd == "-v" || cmd == "-V" {
+        println("sesh 1.7.0-beta.4 (blood)")
+        return 0
+    }
+    if cmd == "config" {
+        println(paths.config_dir)
+        return 0
+    }
+    if cmd == "data" {
+        println(paths.data_dir)
+        return 0
+    }
+    if cmd == "snapshot" {
+        match (try sesh_storage.build_snapshot_json(paths, false, "", true, true)) {
+            .Ok(j) => { println(j); return 0 }
+            .Err(err) => { std.sys.Stdio.eprintln("sesh: ${err.message}"); return 1 }
+        }
+    }
+    if cmd == "sessions" {
+        let sessions = sesh_storage.list_sessions(paths)
+        if wants_json {
+            match (try sesh_storage.build_snapshot_json(paths, false, "", false, false)) {
+                .Ok(j) => println(j)
+                .Err(err) => { std.sys.Stdio.eprintln("sesh: ${err.message}"); return 1 }
+            }
+        } else {
+            for i in 0..sessions.len() {
+                let s = sessions[i]
+                println("${s.name}\t${s.sso_region}\t${s.start_url}")
+            }
+        }
+        return 0
+    }
+    if cmd == "accounts" {
+        let sess = if args.len() >= 2 && !args[1].starts_with("-") { args[1].clone() } else {
+            sesh_storage.get_last_session(paths) ?? ""
+        }
+        if sess.len() == 0 {
+            std.sys.Stdio.eprintln("sesh: no session specified and no last session found")
+            return 1
+        }
+        if wants_json {
+            match (try sesh_storage.build_snapshot_json(paths, true, sess, false, false)) {
+                .Ok(j) => println(j)
+                .Err(err) => { std.sys.Stdio.eprintln("sesh: ${err.message}"); return 1 }
+            }
+        } else {
+            match sesh_storage.get_account_cache(paths, sess) {
+                .Some(cache) => {
+                    for i in 0..cache.accounts.len() {
+                        let a = cache.accounts[i]
+                        println("${a.account_id}\t${a.name}")
+                    }
+                }
+                .None => {
+                    std.sys.Stdio.eprintln("sesh: no cached accounts for session ${sess}")
+                    return 1
+                }
+            }
+        }
+        return 0
+    }
+    if cmd == "credentials" {
+        let now_ms = sesh_storage.now_utc_ms()
+        match (try sesh_storage.read_credential_state(paths, now_ms)) {
+            .Ok(st) => {
+                if wants_json {
+                    let out = std.bytes.Bytes.with_capacity(512)
+                    out.push_byte('[')
+                    for i in 0..st.active.len() {
+                        if i > 0 { out.push_byte(',') }
+                        sesh_storage.push_active_cred_json(mut out, st.active[i], false)
+                    }
+                    out.push_byte(']')
+                    println(std.text.from_utf8_lossy(out.view_of()))
+                } else {
+                    for i in 0..st.active.len() {
+                        let c = st.active[i]
+                        let def_tag = if c.is_default { " [default]" } else { "" }
+                        println("${c.profile_name}${def_tag}\t${c.account_name} (${c.account_id})\t${c.role_name}\t${c.expiration}")
+                    }
+                }
+                return 0
+            }
+            .Err(err) => { std.sys.Stdio.eprintln("sesh: ${err.message}"); return 1 }
+        }
+    }
+    if cmd == "access-set" || cmd == "access-sets" || cmd == "profiles" {
+        match (try sesh_storage.list_access_sets(paths)) {
+            .Ok(sets) => {
+                if wants_json {
+                    let out = std.bytes.Bytes.with_capacity(512)
+                    out.push_byte('[')
+                    for i in 0..sets.len() {
+                        if i > 0 { out.push_byte(',') }
+                        sesh_storage.push_access_set_json(mut out, sets[i], true)
+                    }
+                    out.push_byte(']')
+                    println(std.text.from_utf8_lossy(out.view_of()))
+                } else {
+                    for i in 0..sets.len() {
+                        println("${sets[i].name} (${sets[i].profiles.len()} profiles)")
+                    }
+                }
+                return 0
+            }
+            .Err(err) => { std.sys.Stdio.eprintln("sesh: ${err.message}"); return 1 }
+        }
+    }
+
+    // Default / `tui`: interactive retained-frame Blood TUI account picker
+    let sess_arg = if cmd == "tui" && args.len() >= 2 && !args[1].starts_with("-") { args[1] } else { "" }
+    let startup = sesh_storage.load_direct_startup(paths)
+    let state = picker_state_from_startup(paths, move startup, sess_arg)
+
+    let status = provide { std.os.Libc, std.os.ExitCleanup, terminal.HostSys, terminal.TermWakeCtlSys } {
+        let config = tui.RunConfig { title: "awsesh" }
+        let rt = tui.Runtime.new<PickerMsg>(100, 28, ui.tokens.Theme.Dark, terminal.caps_from_env(), config)
+        let wake = terminal.WakeChannel.open()
+        defer terminal.WakeChannel.close(move wake)
+        let inbox = std.sync.Channel.new<PickerMsg>(16)
+        defer std.sync.Channel.release(move inbox)
+        tui.run(
+            mut rt, mut state, config, wake, inbox,
+            { mut s, mut v => draw_picker(s, mut v) },
+            { mut s, move msg => update_picker(mut s, msg) },
+            { mut s, ev, _ => handle_picker_key(mut s, ev) },
+        )
+    }
+
+    if state.confirmed && state.chosen_role.len() > 0 {
+        println("Selected: ${state.chosen_session} / ${state.chosen_account_name} (${state.chosen_account_id}) · ${state.chosen_role}")
+    }
+    if status == 0 { 0 } else { 1 }
+}
+
+test "sesh_cli TUI picker renders accounts and filters with NEON search" {
+    let paths = sesh_storage.CorePaths { config_dir: "/tmp/t", data_dir: "/tmp/d", aws_dir: "/tmp/a" }
+    let empty_b: Vec<u8> = []
+    let st = PickerState {
+        paths
+        sessions: [
+            sesh_storage.SessionRecord { name: "Elva", start_url: "https://elva.awsapps.com/start", sso_region: "eu-north-1", default_region: "eu-north-1", has_is_china: false, is_china: false, authenticated: true }
+        ]
+        active_session: 0
+        account_views: []
+        accounts: [
+            sesh_storage.DirectAccount { account_id: "111122223333", name: "Production Core", roles: ["AdministratorAccess", "ReadOnlyAccess"], roles_loaded: true, has_preferred_role: true, preferred_role: "AdministratorAccess", aws_region: "eu-north-1", has_last_profile: false, last_profile: "", pinned: true, has_group: false, group: "" }
+            sesh_storage.DirectAccount { account_id: "444455556666", name: "Sandbox ML", roles: ["PowerUserAccess"], roles_loaded: true, has_preferred_role: false, preferred_role: "", aws_region: "us-east-1", has_last_profile: false, last_profile: "", pinned: false, has_group: false, group: "" }
+        ]
+        filtered: [0, 1]
+        selected: 0
+        selected_role: 0
+        query: ""
+        search_active: false
+        search_index: sesh_storage.build_account_search_index(empty_b)
+        search_buf: []
+        status: "ready"
+        confirmed: false
+        chosen_session: ""
+        chosen_account_id: ""
+        chosen_account_name: ""
+        chosen_role: ""
+    }
+    st.search_index = build_picker_index(st.accounts)
+
+    let app = tui.TestApp.new<PickerMsg>(90, 16)
+    app.draw { mut v => draw_picker(st, mut v) }
+    assert app.contains("Production Core")
+    assert app.contains("Sandbox ML")
+
+    st.query = "sandbox"
+    picker_filter(mut st)
+    assert st.filtered.len() == 1
+    app.draw { mut v => draw_picker(st, mut v) }
+    assert app.contains("Sandbox ML")
+    assert !app.contains("Production Core")
+}

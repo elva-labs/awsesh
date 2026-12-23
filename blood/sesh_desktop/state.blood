@@ -1,0 +1,1144 @@
+namespace sesh_desktop
+
+@derive(Copy, Eq)
+pub enum Screen {
+    Accounts
+    Credentials
+    AccessSets
+    Settings
+}
+
+@derive(Copy, Eq)
+pub enum Modal {
+    None
+    NewSession
+    EditSession
+    ConfirmDeleteSession
+    SignIn
+    NewAccessSet
+    CommandPalette
+}
+
+@derive(Eq)
+pub enum Msg {
+    Noop
+    SetScreen(Screen)
+    ToggleSidebar
+    SelectSession(u64)
+    SelectAccount(u64)
+    ToggleGroup(u64)
+    SelectRole(u64)
+    SelectCredential(u64)
+    SelectAccessSet(u64)
+    SetSearch(str)
+    SetPaletteQuery(str)
+    SetRegion(str)
+    SetProfile(str)
+    TogglePin
+    SetCredentials
+    RefreshSession
+    LoadRoles
+    OpenConsole
+    OpenPortal
+    CopyAccountId
+    CopyLoginUrl
+    OpenLoginUrl
+    OpenNewSession
+    OpenEditSession
+    OpenDeleteSession
+    ConfirmDeleteSession
+    OpenSignIn
+    CancelSignIn
+    OpenNewAccessSet
+    OpenCommandPalette
+    CloseModal
+    FormName(str)
+    FormUrl(str)
+    FormSsoRegion(str)
+    FormDefaultRegion(str)
+    FormAccessSetName(str)
+    SubmitSessionForm
+    SubmitAccessSetForm
+    RemoveCredential(u64)
+    ClearAllCredentials
+    DeleteAccessSet(u64)
+    AssumeAccessSet(u64)
+    SetMode(str)
+    SelectTheme(u64)
+    SetTranslucency(f32)
+    OpenThemesDir
+    CheckUpdates
+    DismissToast
+    ScrollList(f32)
+}
+
+/// Flattened display entry in the Accounts list (Heading or Account row).
+@derive(Copy, Eq)
+pub enum RowKind {
+    Heading
+    Account
+}
+
+pub struct ListRow {
+    pub kind: RowKind
+    pub group_idx: u64
+    pub group_name: str
+    pub is_favorites: bool
+    pub count: u64
+    pub collapsed: bool
+    pub account_idx: u64
+}
+
+pub struct WorkerReq {
+    pub kind: str
+    pub arg1: str
+    pub arg2: str
+    pub arg3: str
+    pub arg4: str
+}
+
+pub struct WorkerReply {
+    pub ok: bool
+    pub kind: str
+    pub message: str
+    pub payload: str
+}
+
+pub struct AppState {
+    pub paths: sesh_storage.CorePaths
+    pub screen: Screen
+    pub modal: Modal
+    pub sidebar_visible: bool
+    pub preview_mode: bool
+
+    // Theme & appearance
+    pub theme_name: str
+    pub mode: str
+    pub translucency: f32
+    pub themes: Vec<str>
+    pub colors: SeshColors
+    pub glass_dirty: bool
+
+    // Workspace data (loaded directly from sesh_storage with zero JSON FFI!)
+    pub sessions: Vec<sesh_storage.SessionRecord>
+    pub active_session_idx: i64
+    pub account_views: Vec<sesh_storage.DirectAccountView>
+    pub accounts: Vec<sesh_storage.DirectAccount>
+    pub collapsed_groups: Vec<str>
+    pub credentials: Vec<sesh_storage.ActiveCredentialRecord>
+    pub access_sets: Vec<sesh_storage.AccessSetRecord>
+
+    // Selection & inspector
+    pub selected_account: i64
+    pub selected_role: i64
+    pub selected_credential: i64
+    pub selected_access_set: i64
+    pub inspector_region: str
+    pub inspector_profile: str
+
+    // NEON flat-arena search & projected rows
+    pub search_query: str
+    pub search_index: sesh_storage.AccountSearchIndex
+    pub search_index_ready: bool
+    pub search_out_buf: Vec<u8>
+    pub rows: Vec<ListRow>
+    pub list_scroll_y: f32
+    pub visible_account_count: u64
+    pub vlist: ui.VList
+
+    // Forms & modals
+    pub form_name: str
+    pub form_orig_name: str
+    pub form_url: str
+    pub form_sso_region: str
+    pub form_default_region: str
+    pub form_access_set_name: str
+    pub palette_query: str
+
+    // SSO device sign-in state
+    pub login_session: str
+    pub login_url: str
+    pub login_code: str
+
+    // Updater & status toast
+    pub update_status: str
+    pub toast_msg: str
+    pub toast_is_error: bool
+    pub pending_clipboard: str
+    pub pending_open_url: str
+    pub pending_reveal_path: str
+    pub pending_worker: Option<WorkerReq>
+}
+
+pub fn resolve_core_paths() -> sesh_storage.CorePaths needs { std.sys.Env } {
+    let home = std.sys.Env.var("HOME") ?? "/tmp"
+    let xdg_cfg = match std.sys.Env.var("XDG_CONFIG_HOME") {
+        .Some(v) => if v.len() > 0 { v } else { "${home}/.config" }
+        .None => "${home}/.config"
+    }
+    let xdg_data = match std.sys.Env.var("XDG_DATA_HOME") {
+        .Some(v) => if v.len() > 0 { v } else { "${home}/.local/share" }
+        .None => "${home}/.local/share"
+    }
+    sesh_storage.CorePaths {
+        config_dir: "${xdg_cfg}/awsesh"
+        data_dir: "${xdg_data}/awsesh"
+        aws_dir: "${home}/.aws"
+    }
+}
+
+pub fn preview_sso_url(raw: str) -> str {
+    let trimmed = raw.trim()
+    if trimmed.len() == 0 { return "" }
+    let b: [u8] = trimmed
+    let is_short = true
+    for i in 0..b.len() {
+        let c = b[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '-' || c == '_'
+        if !ok {
+            is_short = false
+            break
+        }
+    }
+    if is_short {
+        "https://${trimmed}.awsapps.com/start"
+    } else {
+        trimmed.clone()
+    }
+}
+
+pub fn empty_state(paths: sesh_storage.CorePaths) -> AppState {
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    let empty_packed: Vec<u8> = []
+    AppState {
+        paths: sesh_storage.CorePaths {
+            config_dir: paths.config_dir.clone()
+            data_dir: paths.data_dir.clone()
+            aws_dir: paths.aws_dir.clone()
+        }
+        screen: .Accounts
+        modal: .None
+        sidebar_visible: true
+        preview_mode: false
+        theme_name: "system"
+        mode: "dark"
+        translucency: 10.0
+        themes: ["system"]
+        colors: system_colors(true)
+        glass_dirty: true
+        sessions: []
+        active_session_idx: -1
+        account_views: []
+        accounts: []
+        collapsed_groups: []
+        credentials: []
+        access_sets: []
+        selected_account: -1
+        selected_role: -1
+        selected_credential: -1
+        selected_access_set: -1
+        inspector_region: ""
+        inspector_profile: ""
+        search_query: ""
+        search_index: sesh_storage.build_account_search_index(empty_packed)
+        search_index_ready: false
+        search_out_buf: []
+        rows: []
+        list_scroll_y: 0.0
+        visible_account_count: 0
+        vlist: ui.VList.from(64, 0, heights, heads, 620.0, 160.0)
+        form_name: ""
+        form_orig_name: ""
+        form_url: ""
+        form_sso_region: "eu-north-1"
+        form_default_region: "eu-north-1"
+        form_access_set_name: ""
+        palette_query: ""
+        login_session: ""
+        login_url: ""
+        login_code: ""
+        update_status: "Up to date (Blood native)"
+        toast_msg: ""
+        toast_is_error: false
+        pending_clipboard: ""
+        pending_open_url: ""
+        pending_reveal_path: ""
+        pending_worker: .None
+    }
+}
+
+pub fn apply_direct_startup(mut s: AppState, move data: sesh_storage.DirectStartup) {
+    s.theme_name = data.appearance.theme
+    s.mode = data.appearance.mode
+    s.translucency = data.appearance.translucency.to_f32()
+    s.sidebar_visible = data.appearance.sidebar_visible
+    s.themes = data.appearance.themes
+    s.colors = resolve_colors(s.mode, data.appearance.palettes)
+    s.glass_dirty = true
+    if data.appearance.warnings.len() > 0 {
+        s.toast_msg = data.appearance.warnings[0].clone()
+        s.toast_is_error = true
+    }
+
+    s.sessions = data.sessions
+    s.credentials = data.credentials
+    s.account_views = data.account_views
+    s.access_sets = data.access_sets
+    if s.credentials.len() > 0 { s.selected_credential = 0 }
+    if s.access_sets.len() > 0 { s.selected_access_set = 0 }
+
+    // Pick initial session: lastSession if present, else first session.
+    let init_idx: i64 = -1
+    if data.has_last_session {
+        for i in 0..s.sessions.len() {
+            if s.sessions[i].name == data.last_session {
+                init_idx = i.to_i64()
+                break
+            }
+        }
+    }
+    if init_idx < 0 && s.sessions.len() > 0 {
+        init_idx = 0
+    }
+    if init_idx >= 0 {
+        select_session_by_index(mut s, init_idx.to_u64())
+    } else {
+        rebuild_rows(mut s)
+    }
+}
+
+pub fn select_session_by_index(mut s: AppState, idx: u64) {
+    if idx >= s.sessions.len() { return }
+    s.active_session_idx = idx.to_i64()
+    let sname = s.sessions[idx].name.clone()
+    s.accounts = []
+    s.collapsed_groups = []
+    let last_acct = ""
+    for vi in 0..s.account_views.len() {
+        if s.account_views[vi].session_name == sname {
+            let v = s.account_views[vi]
+            let cloned: Vec<sesh_storage.DirectAccount> = Vec.with_capacity(v.accounts.len())
+            for ai in 0..v.accounts.len() {
+                let a = v.accounts[ai]
+                let r_copy: Vec<str> = Vec.with_capacity(a.roles.len())
+                for ri in 0..a.roles.len() { r_copy.push(a.roles[ri].clone()) }
+                cloned.push(sesh_storage.DirectAccount {
+                    account_id: a.account_id.clone()
+                    name: a.name.clone()
+                    roles: move r_copy
+                    roles_loaded: a.roles_loaded
+                    has_preferred_role: a.has_preferred_role
+                    preferred_role: a.preferred_role.clone()
+                    aws_region: a.aws_region.clone()
+                    has_last_profile: a.has_last_profile
+                    last_profile: a.last_profile.clone()
+                    pinned: a.pinned
+                    has_group: a.has_group
+                    group: a.group.clone()
+                })
+            }
+            s.accounts = move cloned
+            let cg: Vec<str> = Vec.with_capacity(v.collapsed_groups.len())
+            for ci in 0..v.collapsed_groups.len() { cg.push(v.collapsed_groups[ci].clone()) }
+            s.collapsed_groups = move cg
+            if v.has_last_account { last_acct = v.last_account.clone() }
+            break
+        }
+    }
+    s.search_index_ready = false
+    s.selected_account = -1
+    s.selected_role = -1
+    if s.accounts.len() > 0 {
+        let pick: u64 = 0
+        if last_acct.len() > 0 {
+            for i in 0..s.accounts.len() {
+                if s.accounts[i].account_id == last_acct {
+                    pick = i
+                    break
+                }
+            }
+        }
+        select_account_by_index(mut s, pick)
+    }
+    rebuild_rows(mut s)
+}
+
+pub fn select_account_by_index(mut s: AppState, idx: u64) {
+    if idx >= s.accounts.len() {
+        s.selected_account = -1
+        s.selected_role = -1
+        return
+    }
+    s.selected_account = idx.to_i64()
+    let a = s.accounts[idx]
+    s.inspector_region = a.aws_region.clone()
+    s.inspector_profile = if a.has_last_profile { a.last_profile.clone() } else { "" }
+    s.selected_role = -1
+    if a.roles.len() > 0 {
+        s.selected_role = 0
+        if a.has_preferred_role {
+            for ri in 0..a.roles.len() {
+                if a.roles[ri] == a.preferred_role {
+                    s.selected_role = ri.to_i64()
+                    break
+                }
+            }
+        }
+    }
+}
+
+priv fn ensure_search_index(mut s: AppState) {
+    if s.search_index_ready { return }
+    let packed = std.bytes.Bytes.with_capacity(s.accounts.len() * 64 + 4)
+    let cnt = s.accounts.len().to_u32()
+    packed.push_byte((cnt & 0xffu32).to_u8())
+    packed.push_byte(((cnt >> 8u32) & 0xffu32).to_u8())
+    packed.push_byte(((cnt >> 16u32) & 0xffu32).to_u8())
+    packed.push_byte(((cnt >> 24u32) & 0xffu32).to_u8())
+    let line = std.bytes.Bytes.with_capacity(128)
+    for i in 0..s.accounts.len() {
+        let a = s.accounts[i]
+        line.clear()
+        line.push_str(a.name)
+        line.push_byte(' ')
+        line.push_str(a.account_id)
+        for ri in 0..a.roles.len() {
+            line.push_byte(' ')
+            line.push_str(a.roles[ri])
+        }
+        if a.aws_region.len() > 0 {
+            line.push_byte(' ')
+            line.push_str(a.aws_region)
+        }
+        if a.has_last_profile {
+            line.push_byte(' ')
+            line.push_str(a.last_profile)
+        }
+        if a.has_group {
+            line.push_byte(' ')
+            line.push_str(a.group)
+        }
+        let ln = line.len().to_u32()
+        packed.push_byte((ln & 0xffu32).to_u8())
+        packed.push_byte(((ln >> 8u32) & 0xffu32).to_u8())
+        packed.push_byte(((ln >> 16u32) & 0xffu32).to_u8())
+        packed.push_byte(((ln >> 24u32) & 0xffu32).to_u8())
+        packed.push_bytes(line.view_of())
+    }
+    s.search_index = sesh_storage.build_account_search_index(packed.view_of())
+    s.search_index_ready = true
+    let need = s.accounts.len() * 4
+    if s.search_out_buf.len() < need {
+        s.search_out_buf = Vec.with_capacity(need)
+        for _ in 0..need { s.search_out_buf.push(0u8) }
+    }
+}
+
+pub fn rebuild_rows(mut s: AppState) {
+    let q = s.search_query.trim()
+    let searching = q.len() > 0
+    let matches: Vec<u64> = []
+    if !searching {
+        matches = Vec.with_capacity(s.accounts.len())
+        for i in 0..s.accounts.len() { matches.push(i) }
+    } else {
+        ensure_search_index(mut s)
+        let qb: [u8] = q
+        let rc = sesh_storage.search_account_index(mut s.search_index, qb, mut s.search_out_buf)
+        if rc > 0 {
+            let n = rc.to_u64() / 4
+            matches = Vec.with_capacity(n)
+            let p: u64 = 0
+            while p + 4 <= rc.to_u64() {
+                let v = s.search_out_buf[p].to_u32()
+                    | (s.search_out_buf[p + 1].to_u32() << 8u32)
+                    | (s.search_out_buf[p + 2].to_u32() << 16u32)
+                    | (s.search_out_buf[p + 3].to_u32() << 24u32)
+                matches.push(v.to_u64())
+                p += 4
+            }
+        }
+    }
+
+    s.visible_account_count = matches.len()
+    let has_org = false
+    for i in 0..s.accounts.len() {
+        if s.accounts[i].pinned || s.accounts[i].has_group {
+            has_org = true
+            break
+        }
+    }
+
+    let rows: Vec<ListRow> = Vec.with_capacity(matches.len() + 16)
+    if !has_org {
+        for i in 0..matches.len() {
+            rows.push(ListRow {
+                kind: .Account
+                group_idx: 0
+                group_name: ""
+                is_favorites: false
+                count: 0
+                collapsed: false
+                account_idx: matches[i]
+            })
+        }
+    } else {
+        let pinned_ids: Vec<u64> = []
+        let ungrouped_ids: Vec<u64> = []
+        let group_names: Vec<str> = []
+        let group_members = std.BTreeMap.new<str, Vec<u64>>()
+        for mi in 0..matches.len() {
+            let ai = matches[mi]
+            let a = s.accounts[ai]
+            if a.pinned {
+                pinned_ids.push(ai)
+            } else if a.has_group && a.group.len() > 0 {
+                match group_members.remove(a.group) {
+                    .Some(vec) => {
+                        vec.push(ai)
+                        group_members.insert(a.group.clone(), move vec)
+                    }
+                    .None => {
+                        group_names.push(a.group.clone())
+                        let v: Vec<u64> = [ai]
+                        group_members.insert(a.group.clone(), move v)
+                    }
+                }
+            } else {
+                ungrouped_ids.push(ai)
+            }
+        }
+        group_names.sort()
+        let g_idx: u64 = 0
+        if pinned_ids.len() > 0 {
+            rows.push(ListRow {
+                kind: .Heading
+                group_idx: g_idx
+                group_name: "Favorites"
+                is_favorites: true
+                count: pinned_ids.len()
+                collapsed: false
+                account_idx: 0
+            })
+            g_idx += 1
+            for pi in 0..pinned_ids.len() {
+                rows.push(ListRow {
+                    kind: .Account
+                    group_idx: 0
+                    group_name: "Favorites"
+                    is_favorites: true
+                    count: 0
+                    collapsed: false
+                    account_idx: pinned_ids[pi]
+                })
+            }
+        }
+        for gi in 0..group_names.len() {
+            let gn = group_names[gi]
+            if group_members.remove(gn) is .Some(members) {
+                let is_col = !searching && s.collapsed_groups.contains(gn)
+                rows.push(ListRow {
+                    kind: .Heading
+                    group_idx: g_idx
+                    group_name: gn.clone()
+                    is_favorites: false
+                    count: members.len()
+                    collapsed: is_col
+                    account_idx: 0
+                })
+                let this_g = g_idx
+                g_idx += 1
+                if !is_col {
+                    for mi in 0..members.len() {
+                        rows.push(ListRow {
+                            kind: .Account
+                            group_idx: this_g
+                            group_name: gn.clone()
+                            is_favorites: false
+                            count: 0
+                            collapsed: false
+                            account_idx: members[mi]
+                        })
+                    }
+                }
+            }
+        }
+        if ungrouped_ids.len() > 0 {
+            rows.push(ListRow {
+                kind: .Heading
+                group_idx: g_idx
+                group_name: "Other"
+                is_favorites: false
+                count: ungrouped_ids.len()
+                collapsed: false
+                account_idx: 0
+            })
+            for ui_i in 0..ungrouped_ids.len() {
+                rows.push(ListRow {
+                    kind: .Account
+                    group_idx: g_idx
+                    group_name: "Other"
+                    is_favorites: false
+                    count: 0
+                    collapsed: false
+                    account_idx: ungrouped_ids[ui_i]
+                })
+            }
+        }
+    }
+
+    // Build Fenwick virtual list heights so 1,000+ accounts render in O(visible rows)!
+    let heights: Vec<i64> = Vec.with_capacity(rows.len())
+    let heads: Vec<bool> = Vec.with_capacity(rows.len())
+    for i in 0..rows.len() {
+        if rows[i].kind is .Heading {
+            heights.push(ui.engine.units(32.0))
+            heads.push(false)
+        } else {
+            heights.push(ui.engine.units(54.0))
+            heads.push(false)
+        }
+    }
+    let cap = if rows.len() < 64 { 64u64 } else { rows.len() + 16 }
+    s.vlist = ui.VList.from(cap, 0, heights, heads, 620.0, 180.0)
+    s.rows = move rows
+}
+
+/// Populates a rich authenticated preview scene (including optional 1,000-account stress test).
+pub fn load_preview_scene(mut s: AppState, large: bool) {
+    s.preview_mode = true
+    s.theme_name = "tokyonight"
+    s.mode = "dark"
+    s.translucency = 8.0
+    if sesh_themes.bundled_theme_source("tokyonight") is .Some(src) {
+        let scratch = sesh_themes.ThemeScratch.new()
+        if (try sesh_themes.resolve_theme_hex_scratch(src, mut scratch)) is .Ok(pal) {
+            s.colors = resolve_colors("dark", .Some(move pal))
+        }
+    }
+    let bundled = sesh_themes.bundled_theme_names()
+    let tlist: Vec<str> = Vec.with_capacity(bundled.len() + 1)
+    tlist.push("system")
+    for b in bundled { tlist.push(b.clone()) }
+    s.themes = move tlist
+
+    s.sessions = [
+        sesh_storage.SessionRecord { name: "Elva", start_url: "https://elva.awsapps.com/start", sso_region: "eu-north-1", default_region: "eu-north-1", has_is_china: false, is_china: false, authenticated: true }
+        sesh_storage.SessionRecord { name: "Polaris", start_url: "https://polaris.awsapps.com/start", sso_region: "eu-north-1", default_region: "eu-west-1", has_is_china: false, is_china: false, authenticated: true }
+        sesh_storage.SessionRecord { name: "Sandbox", start_url: "https://sandbox.awsapps.com/start", sso_region: "us-east-1", default_region: "us-east-1", has_is_china: false, is_china: false, authenticated: false }
+    ]
+    s.active_session_idx = 0
+
+    let count: u64 = if large { 1000 } else { 12 }
+    let accts: Vec<sesh_storage.DirectAccount> = Vec.with_capacity(count)
+    let i: u64 = 0
+    while i < count {
+        let grp_num = i / 4
+        let grp = if grp_num == 0 { "Production" } else if grp_num == 1 { "Staging" } else { "Platform-${grp_num}" }
+        let acc_name = if i == 0 { "Production Core" } else if i == 1 { "Security Audit" } else if i == 2 { "Data Platform" } else { "AWS Account ${i}" }
+        accts.push(sesh_storage.DirectAccount {
+            account_id: "10000000${i}"
+            name: acc_name
+            roles: ["AdministratorAccess", "PowerUserAccess", "ReadOnlyAccess"]
+            roles_loaded: true
+            has_preferred_role: i < 3
+            preferred_role: "AdministratorAccess"
+            aws_region: "eu-north-1"
+            has_last_profile: i == 0
+            last_profile: if i == 0 { "prod-admin" } else { "" }
+            pinned: i < 2
+            has_group: i >= 2
+            group: grp
+        })
+        i += 1
+    }
+    s.accounts = move accts
+    s.credentials = [
+        sesh_storage.ActiveCredentialRecord {
+            profile_name: "prod-admin"
+            session_name: "Elva"
+            account_id: "100000000"
+            account_name: "Production Core"
+            role_name: "AdministratorAccess"
+            expiration: "2026-12-23T23:59:00.000Z"
+            is_default: true
+            has_region: true
+            aws_region: "eu-north-1"
+            has_activation_id: false
+            activation_id: ""
+        }
+    ]
+    s.access_sets = [
+        sesh_storage.AccessSetRecord {
+            name: "Daily Ops"
+            profiles: [
+                sesh_storage.AccessProfileRecord { alias: "prod", session_name: "Elva", account_id: "100000000", role_name: "AdministratorAccess", has_account_name: true, account_name: "Production Core" }
+                sesh_storage.AccessProfileRecord { alias: "audit", session_name: "Elva", account_id: "100000001", role_name: "ReadOnlyAccess", has_account_name: true, account_name: "Security Audit" }
+            ]
+        }
+    ]
+    select_account_by_index(mut s, 0)
+    s.selected_credential = 0
+    s.selected_access_set = 0
+    rebuild_rows(mut s)
+}
+
+pub fn default_cred_label(s: AppState) -> str {
+    for i in 0..s.credentials.len() {
+        if s.credentials[i].is_default {
+            return "Default: ${s.credentials[i].account_name} · ${s.credentials[i].role_name}"
+        }
+    }
+    "No default credentials"
+}
+
+pub fn has_active_cred_for_account(s: AppState, account_id: str) -> bool {
+    for i in 0..s.credentials.len() {
+        if s.credentials[i].account_id == account_id { return true }
+    }
+    false
+}
+
+pub fn update_state(mut s: AppState, move msg: Msg) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    match move msg {
+        .Noop => ()
+        .SetScreen(sc) => {
+            s.screen = sc
+            s.modal = .None
+        }
+        .ToggleSidebar => {
+            s.sidebar_visible = !s.sidebar_visible
+        }
+        .SelectSession(idx) => {
+            s.screen = .Accounts
+            select_session_by_index(mut s, idx)
+            if !s.preview_mode && idx < s.sessions.len() {
+                let _ = try sesh_storage.set_last_session(s.paths, s.sessions[idx].name)
+            }
+        }
+        .SelectAccount(idx) => {
+            select_account_by_index(mut s, idx)
+        }
+        .ToggleGroup(row_idx) => {
+            if row_idx < s.rows.len() {
+                let gn = s.rows[row_idx].group_name.clone()
+                if !s.rows[row_idx].is_favorites && gn != "Other" {
+                    let found_idx: i64 = -1
+                    for i in 0..s.collapsed_groups.len() {
+                        if s.collapsed_groups[i] == gn {
+                            found_idx = i.to_i64()
+                            break
+                        }
+                    }
+                    if found_idx >= 0 {
+                        let next: Vec<str> = []
+                        for i in 0..s.collapsed_groups.len() {
+                            if i.to_i64() != found_idx { next.push(s.collapsed_groups[i].clone()) }
+                        }
+                        s.collapsed_groups = move next
+                    } else {
+                        s.collapsed_groups.push(move gn)
+                    }
+                    rebuild_rows(mut s)
+                }
+            }
+        }
+        .SelectRole(ri) => {
+            s.selected_role = ri.to_i64()
+        }
+        .SelectCredential(ci) => {
+            s.selected_credential = ci.to_i64()
+        }
+        .SelectAccessSet(si) => {
+            s.selected_access_set = si.to_i64()
+        }
+        .SetSearch(q) => {
+            s.search_query = move q
+            rebuild_rows(mut s)
+        }
+        .SetPaletteQuery(q) => {
+            s.palette_query = move q
+        }
+        .SetRegion(r) => {
+            s.inspector_region = move r
+        }
+        .SetProfile(p) => {
+            s.inspector_profile = move p
+        }
+        .TogglePin => {
+            if s.selected_account >= 0 && s.selected_account.to_u64() < s.accounts.len() {
+                let ai = s.selected_account.to_u64()
+                let next_pin = !s.accounts[ai].pinned
+                s.accounts[ai].pinned = next_pin
+                if !s.preview_mode && s.active_session_idx >= 0 {
+                    let sname = s.sessions[s.active_session_idx.to_u64()].name.clone()
+                    let aid = s.accounts[ai].account_id.clone()
+                    let _ = try sesh_storage.update_layout_pin(s.paths, sname, aid, next_pin)
+                }
+                rebuild_rows(mut s)
+            }
+        }
+        .SetCredentials => {
+            if s.selected_account >= 0 && s.selected_account.to_u64() < s.accounts.len() && s.active_session_idx >= 0 {
+                let a = s.accounts[s.selected_account.to_u64()]
+                let sname = s.sessions[s.active_session_idx.to_u64()].name.clone()
+                let role = if s.selected_role >= 0 && s.selected_role.to_u64() < a.roles.len() {
+                    a.roles[s.selected_role.to_u64()].clone()
+                } else {
+                    ""
+                }
+                if role.len() == 0 {
+                    s.toast_msg = "Select or load a role first"
+                    s.toast_is_error = true
+                } else if s.preview_mode {
+                    s.toast_msg = "Preview: credentials set for ${a.name} (${role})"
+                    s.toast_is_error = false
+                } else {
+                    s.toast_msg = "Fetching temporary credentials for ${a.name}..."
+                    s.toast_is_error = false
+                    s.pending_worker = .Some(WorkerReq {
+                        kind: "setCredentials"
+                        arg1: sname
+                        arg2: a.account_id.clone()
+                        arg3: role
+                        arg4: s.inspector_profile.clone()
+                    })
+                }
+            }
+        }
+        .RefreshSession => {
+            if s.active_session_idx >= 0 {
+                let sname = s.sessions[s.active_session_idx.to_u64()].name.clone()
+                if s.preview_mode {
+                    s.toast_msg = "Preview: refreshed ${sname}"
+                    s.toast_is_error = false
+                } else {
+                    s.toast_msg = "Refreshing accounts for ${sname}..."
+                    s.toast_is_error = false
+                    s.pending_worker = .Some(WorkerReq {
+                        kind: "refreshAccounts"
+                        arg1: sname
+                        arg2: ""
+                        arg3: ""
+                        arg4: ""
+                    })
+                }
+            }
+        }
+        .LoadRoles => {
+            if s.selected_account >= 0 && s.active_session_idx >= 0 {
+                let a = s.accounts[s.selected_account.to_u64()]
+                let sname = s.sessions[s.active_session_idx.to_u64()].name.clone()
+                if !s.preview_mode {
+                    s.toast_msg = "Loading roles for ${a.name}..."
+                    s.toast_is_error = false
+                    s.pending_worker = .Some(WorkerReq {
+                        kind: "listRoles"
+                        arg1: sname
+                        arg2: a.account_id.clone()
+                        arg3: ""
+                        arg4: ""
+                    })
+                }
+            }
+        }
+        .OpenConsole => {
+            if s.selected_account >= 0 && s.active_session_idx >= 0 {
+                let sess = s.sessions[s.active_session_idx.to_u64()]
+                let a = s.accounts[s.selected_account.to_u64()]
+                let role = if s.selected_role >= 0 && s.selected_role.to_u64() < a.roles.len() {
+                    a.roles[s.selected_role.to_u64()].clone()
+                } else {
+                    ""
+                }
+                let url = if role.len() > 0 {
+                    "${sess.start_url}#/console?account_id=${a.account_id}&role_name=${role}"
+                } else {
+                    sess.start_url.clone()
+                }
+                s.pending_open_url = move url
+            }
+        }
+        .OpenPortal => {
+            if s.active_session_idx >= 0 {
+                s.pending_open_url = s.sessions[s.active_session_idx.to_u64()].start_url.clone()
+            }
+        }
+        .CopyAccountId => {
+            if s.selected_account >= 0 && s.selected_account.to_u64() < s.accounts.len() {
+                let id = s.accounts[s.selected_account.to_u64()].account_id.clone()
+                s.pending_clipboard = id.clone()
+                s.toast_msg = "Copied account ID ${id}"
+                s.toast_is_error = false
+            }
+        }
+        .CopyLoginUrl => {
+            if s.login_url.len() > 0 {
+                s.pending_clipboard = s.login_url.clone()
+                s.toast_msg = "Copied sign-in link"
+                s.toast_is_error = false
+            }
+        }
+        .OpenLoginUrl => {
+            if s.login_url.len() > 0 {
+                s.pending_open_url = s.login_url.clone()
+            }
+        }
+        .OpenNewSession => {
+            s.modal = .NewSession
+            s.form_name = ""
+            s.form_orig_name = ""
+            s.form_url = ""
+            s.form_sso_region = "eu-north-1"
+            s.form_default_region = "eu-north-1"
+        }
+        .OpenEditSession => {
+            if s.active_session_idx >= 0 {
+                let sess = s.sessions[s.active_session_idx.to_u64()]
+                s.modal = .EditSession
+                s.form_name = sess.name.clone()
+                s.form_orig_name = sess.name.clone()
+                s.form_url = sess.start_url.clone()
+                s.form_sso_region = sess.sso_region.clone()
+                s.form_default_region = sess.default_region.clone()
+            }
+        }
+        .OpenDeleteSession => {
+            if s.active_session_idx >= 0 { s.modal = .ConfirmDeleteSession }
+        }
+        .ConfirmDeleteSession => {
+            if s.active_session_idx >= 0 {
+                let sname = s.sessions[s.active_session_idx.to_u64()].name.clone()
+                if !s.preview_mode {
+                    let _ = try sesh_storage.remove_session(s.paths, sname)
+                    let reloaded = sesh_storage.load_direct_startup(s.paths)
+                    apply_direct_startup(mut s, move reloaded)
+                }
+                s.modal = .None
+                s.toast_msg = "Deleted session ${sname}"
+                s.toast_is_error = false
+            }
+        }
+        .OpenSignIn => {
+            if s.active_session_idx >= 0 {
+                let sname = s.sessions[s.active_session_idx.to_u64()].name.clone()
+                s.login_session = sname.clone()
+                s.login_url = ""
+                s.login_code = "Starting..."
+                s.modal = .SignIn
+                if !s.preview_mode {
+                    s.pending_worker = .Some(WorkerReq {
+                        kind: "startLogin"
+                        arg1: sname
+                        arg2: ""
+                        arg3: ""
+                        arg4: ""
+                    })
+                } else {
+                    s.login_url = "https://device.sso.eu-north-1.amazonaws.com/?user_code=ABCD-EFGH"
+                    s.login_code = "ABCD-EFGH"
+                }
+            }
+        }
+        .CancelSignIn => {
+            s.modal = .None
+            s.login_url = ""
+            s.login_code = ""
+        }
+        .OpenNewAccessSet => {
+            s.modal = .NewAccessSet
+            s.form_access_set_name = ""
+        }
+        .OpenCommandPalette => {
+            if s.modal is .CommandPalette {
+                s.modal = .None
+            } else {
+                s.modal = .CommandPalette
+                s.palette_query = ""
+            }
+        }
+        .CloseModal => {
+            s.modal = .None
+        }
+        .FormName(v) => s.form_name = move v
+        .FormUrl(v) => s.form_url = move v
+        .FormSsoRegion(v) => s.form_sso_region = move v
+        .FormDefaultRegion(v) => s.form_default_region = move v
+        .FormAccessSetName(v) => s.form_access_set_name = move v
+        .SubmitSessionForm => {
+            let name = s.form_name.trim()
+            let url = preview_sso_url(s.form_url)
+            let sso_reg = s.form_sso_region.trim()
+            let def_reg = s.form_default_region.trim()
+            if name.len() == 0 || url.len() == 0 || sso_reg.len() == 0 || def_reg.len() == 0 {
+                s.toast_msg = "Fill in all session fields"
+                s.toast_is_error = true
+            } else if !s.preview_mode {
+                let is_edit = s.modal is .EditSession
+                let rec = sesh_storage.SessionRecord {
+                    name: name.clone()
+                    start_url: url
+                    sso_region: sso_reg
+                    default_region: def_reg
+                    has_is_china: false
+                    is_china: false
+                    authenticated: false
+                }
+                let res = try sesh_storage.save_session(
+                    s.paths,
+                    rec,
+                    !is_edit,
+                    is_edit && s.form_orig_name.len() > 0 && s.form_orig_name != name,
+                    s.form_orig_name,
+                )
+                match res {
+                    .Ok(_) => {
+                        let reloaded = sesh_storage.load_direct_startup(s.paths)
+                        apply_direct_startup(mut s, move reloaded)
+                        s.modal = .None
+                        s.toast_msg = "Saved session ${name}"
+                        s.toast_is_error = false
+                    }
+                    .Err(err) => {
+                        s.toast_msg = err.message
+                        s.toast_is_error = true
+                    }
+                }
+            } else {
+                s.modal = .None
+                s.toast_msg = "Preview: saved session ${name}"
+                s.toast_is_error = false
+            }
+        }
+        .SubmitAccessSetForm => {
+            let name = s.form_access_set_name.trim()
+            if name.len() == 0 {
+                s.toast_msg = "Enter an access set name"
+                s.toast_is_error = true
+            } else if !s.preview_mode {
+                let empty_profs: Vec<sesh_storage.AccessProfileRecord> = []
+                let res = try sesh_storage.save_access_set(s.paths, name.clone(), move empty_profs, false, "")
+                match res {
+                    .Ok(_) => {
+                        let reloaded = sesh_storage.load_direct_startup(s.paths)
+                        apply_direct_startup(mut s, move reloaded)
+                        s.modal = .None
+                        s.toast_msg = "Created access set ${name}"
+                        s.toast_is_error = false
+                    }
+                    .Err(err) => {
+                        s.toast_msg = err.message
+                        s.toast_is_error = true
+                    }
+                }
+            } else {
+                s.modal = .None
+            }
+        }
+        .RemoveCredential(ci) => {
+            if ci < s.credentials.len() && !s.preview_mode {
+                let cr = s.credentials[ci]
+                let prof = cr.profile_name.clone()
+                let _ = try sesh_storage.clear_credential(s.paths, cr.account_id, cr.role_name, prof.clone())
+                let reloaded = sesh_storage.load_direct_startup(s.paths)
+                apply_direct_startup(mut s, move reloaded)
+                s.toast_msg = "Removed credential ${prof}"
+                s.toast_is_error = false
+            }
+        }
+        .ClearAllCredentials => {
+            if !s.preview_mode {
+                let _ = try sesh_storage.clear_all_credentials(s.paths)
+                let reloaded = sesh_storage.load_direct_startup(s.paths)
+                apply_direct_startup(mut s, move reloaded)
+                s.toast_msg = "Cleared all active credentials"
+                s.toast_is_error = false
+            }
+        }
+        .DeleteAccessSet(si) => {
+            if si < s.access_sets.len() && !s.preview_mode {
+                let aname = s.access_sets[si].name.clone()
+                let _ = try sesh_storage.remove_access_set(s.paths, aname.clone())
+                let reloaded = sesh_storage.load_direct_startup(s.paths)
+                apply_direct_startup(mut s, move reloaded)
+                s.toast_msg = "Deleted access set ${aname}"
+                s.toast_is_error = false
+            }
+        }
+        .AssumeAccessSet(si) => {
+            if si < s.access_sets.len() {
+                let aname = s.access_sets[si].name.clone()
+                if !s.preview_mode {
+                    s.toast_msg = "Assuming access set ${aname}..."
+                    s.toast_is_error = false
+                    s.pending_worker = .Some(WorkerReq {
+                        kind: "assumeAccessSet"
+                        arg1: aname
+                        arg2: ""
+                        arg3: ""
+                        arg4: ""
+                    })
+                }
+            }
+        }
+        .SetMode(m) => {
+            s.mode = m.clone()
+            let pal = sesh_storage.resolve_direct_theme_palette(s.paths.config_dir, s.theme_name)
+            s.colors = resolve_colors(s.mode, pal)
+            s.glass_dirty = true
+            if !s.preview_mode {
+                let sel = "{\"mode\":\"${m}\"}"
+                let _ = try sesh_storage.configure_appearance_json(s.paths.config_dir, s.paths.data_dir, true, sel)
+            }
+        }
+        .SelectTheme(ti) => {
+            if ti < s.themes.len() {
+                let tname = s.themes[ti].clone()
+                s.theme_name = tname.clone()
+                let pal = sesh_storage.resolve_direct_theme_palette(s.paths.config_dir, tname)
+                s.colors = resolve_colors(s.mode, pal)
+                s.glass_dirty = true
+                if !s.preview_mode {
+                    let sel = "{\"theme\":\"${s.theme_name}\"}"
+                    let _ = try sesh_storage.configure_appearance_json(s.paths.config_dir, s.paths.data_dir, true, sel)
+                }
+            }
+        }
+        .SetTranslucency(v) => {
+            s.translucency = v
+            s.glass_dirty = true
+            if !s.preview_mode {
+                let iv = v.to_i64()
+                let sel = "{\"translucency\":${iv}}"
+                let _ = try sesh_storage.configure_appearance_json(s.paths.config_dir, s.paths.data_dir, true, sel)
+            }
+        }
+        .OpenThemesDir => {
+            if !s.preview_mode {
+                if (try sesh_storage.prepare_theme_directory(s.paths.config_dir)) is .Ok(dir) {
+                    s.pending_reveal_path = move dir
+                }
+            }
+        }
+        .CheckUpdates => {
+            s.update_status = "Checking GitHub releases..."
+            if !s.preview_mode {
+                s.pending_worker = .Some(WorkerReq {
+                    kind: "checkUpdates"
+                    arg1: "1.7.0-beta.4"
+                    arg2: "macos"
+                    arg3: "aarch64"
+                    arg4: ""
+                })
+            }
+        }
+        .DismissToast => {
+            s.toast_msg = ""
+            s.toast_is_error = false
+        }
+        .ScrollList(dy) => {
+            let _ = s.vlist.scroll_by(dy)
+        }
+    }
+}

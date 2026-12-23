@@ -1,0 +1,48 @@
+namespace sesh_desktop
+
+test "sesh_desktop renders 1,000 accounts via Fenwick VList and filters via NEON search" {
+  provide { std.sys.Host } {
+    let paths = sesh_storage.CorePaths { config_dir: "/tmp/sesh-test-cfg", data_dir: "/tmp/sesh-test-data", aws_dir: "/tmp/sesh-test-aws" }
+    let s = empty_state(paths)
+    load_preview_scene(mut s, true)
+    assert s.accounts.len() == 1000
+    assert s.visible_account_count == 1000
+
+    let scene = ui.Scene.open<Msg>(128, 1200.0, 780.0)
+    let sh = ui.FakeShell {}
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+
+    // Filter with NEON search index down to a single account
+    update_state(mut s, Msg.SetSearch("Security Audit"))
+    assert s.visible_account_count == 1
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+
+    // Clear search -> back to 1,000 accounts
+    update_state(mut s, Msg.SetSearch(""))
+    assert s.visible_account_count == 1000
+
+    // Switch through all 4 screens + command palette modal cleanly
+    update_state(mut s, Msg.SetScreen(.Credentials))
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+    update_state(mut s, Msg.SetScreen(.AccessSets))
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+    update_state(mut s, Msg.SetScreen(.Settings))
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+    update_state(mut s, Msg.OpenCommandPalette)
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_app)
+    update_state(mut s, Msg.CloseModal)
+    assert s.modal is .None
+  }
+}
+
+test "sesh_desktop theme resolution and SSO short-name URL preview" {
+    assert preview_sso_url("elva") == "https://elva.awsapps.com/start"
+    assert preview_sso_url("https://custom.example.com/start") == "https://custom.example.com/start"
+    assert preview_sso_url("  my-org_1  ") == "https://my-org_1.awsapps.com/start"
+
+    let dark = system_colors(true)
+    let light = system_colors(false)
+    assert dark.dark
+    assert !light.dark
+    assert dark.bg_rgb != light.bg_rgb
+}

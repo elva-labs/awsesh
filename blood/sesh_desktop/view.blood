@@ -1,0 +1,843 @@
+namespace sesh_desktop
+
+// Complete 3-pane native Blood Metal UI for `awsesh` (`pkg/ui` + `ui.kit`).
+// Sidebar (Sessions + Nav + Default Cred) | Virtualized Main List (1,000+ accts @ O(visible)) | Inspector | Modals.
+
+priv fn kit_theme(c: SeshColors) -> ui.tokens.Theme {
+    if c.dark { ui.tokens.Theme.Dark } else { ui.tokens.Theme.Light }
+}
+
+priv fn draw_sidebar(s: AppState, mut v: ui.View<Msg>) {
+    let c = s.colors
+    let panel_bg = ui.Color.with_alpha(c.panel, (100.0 - s.translucency) / 100.0)
+    let sidebar_st = v.style(ui.Style {
+        bg: .Some(panel_bg)
+        pad: ui.Insets { left: 12.0, top: 44.0, right: 12.0, bottom: 14.0, specified: true }
+        border_w: 1.0
+        border: .Some(c.border)
+    })
+    let section_lbl = v.style(ui.Style {
+        font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD)
+        color: .Some(c.muted)
+    })
+    let item_idle = v.style(ui.Style {
+        radius: 7.0
+        corners: .Squircle
+        pad: ui.Insets.xy(10.0, 7.0)
+        hover_bg: .Some(c.control_hover)
+        pressed_bg: .Some(c.control_press)
+    })
+    let item_active = v.style(ui.Style {
+        radius: 7.0
+        corners: .Squircle
+        pad: ui.Insets.xy(10.0, 7.0)
+        bg: .Some(c.selection)
+        border_w: 1.0
+        border: .Some(ui.Color.with_alpha(c.accent, 0.35))
+    })
+    let item_txt = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let item_txt_sel = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
+    let muted_sm = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let dot_ok = v.style(ui.Style { radius: 4.0, corners: .Circle, bg: .Some(c.success) })
+    let dot_off = v.style(ui.Style { radius: 4.0, corners: .Circle, bg: .Some(c.muted) })
+    let small_btn = v.style(ui.Style {
+        radius: 6.0
+        corners: .Squircle
+        pad: ui.Insets.xy(8.0, 4.0)
+        bg: .Some(c.element)
+        hover_bg: .Some(c.control_hover)
+        border_w: 1.0
+        border: .Some(c.border)
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(c.text)
+    })
+
+    v.col("sidebar", ui.Box { w: .Fixed(224.0), h: .Fill, gap: 12.0, style: sidebar_st }) { mut v =>
+        // Brand / Header
+        v.row("brand_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+            v.text("brand", "Sesh", v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_BOLD), color: .Some(c.text) }))
+            v.text("badge_blood", "Blood", v.style(ui.Style {
+                radius: 5.0
+                corners: .Capsule
+                pad: ui.Insets.xy(6.0, 2.0)
+                bg: .Some(ui.Color.with_alpha(c.accent, 0.2))
+                font: ui.Font.sized(10.0, ui.FACE_SEMIBOLD)
+                color: .Some(c.accent)
+            }))
+            v.space()
+            v.button_styled("new_sess", "+ New", small_btn, Msg.OpenNewSession)
+        }
+
+        // Sessions list
+        v.text("lbl_sessions", "SSO SESSIONS", section_lbl)
+        v.col("sessions_list", ui.Box { gap: 3.0 }) { mut v =>
+            if s.sessions.len() == 0 {
+                v.text("no_sessions", "No sessions configured", muted_sm)
+            } else {
+                for i in 0..s.sessions.len() {
+                    let sess = s.sessions[i]
+                    let active = s.screen is .Accounts && s.active_session_idx == i.to_i64()
+                    let st = if active { item_active } else { item_idle }
+                    v.row_ix(i, ui.Box { align: .Center, gap: 8.0, style: st }) { mut v =>
+                        v.rect("dot", ui.Box { w: .Fixed(7.0), h: .Fixed(7.0), style: if sess.authenticated { dot_ok } else { dot_off } })
+                        v.text("name", sess.name, if active { item_txt_sel } else { item_txt })
+                        v.space()
+                        v.text("reg", sess.sso_region, muted_sm)
+                    }
+                    v.on_click(Msg.SelectSession(i))
+                }
+            }
+        }
+
+        ui.kit.divider_h(mut v, "div_nav", kit_theme(c))
+
+        // Navigation
+        v.text("lbl_nav", "WORKSPACE", section_lbl)
+        v.col("nav_list", ui.Box { gap: 3.0 }) { mut v =>
+            let accts_active = s.screen is .Accounts
+            v.row("nav_accounts", ui.Box { align: .Center, gap: 8.0, style: if accts_active { item_active } else { item_idle } }) { mut v =>
+                v.text("lbl", "Accounts", if accts_active { item_txt_sel } else { item_txt })
+                v.space()
+                v.text("cnt", "${s.accounts.len()}", muted_sm)
+            }
+            v.on_click(Msg.SetScreen(.Accounts))
+
+            let creds_active = s.screen is .Credentials
+            v.row("nav_creds", ui.Box { align: .Center, gap: 8.0, style: if creds_active { item_active } else { item_idle } }) { mut v =>
+                v.text("lbl", "Active Credentials", if creds_active { item_txt_sel } else { item_txt })
+                v.space()
+                v.text("cnt", "${s.credentials.len()}", muted_sm)
+            }
+            v.on_click(Msg.SetScreen(.Credentials))
+
+            let sets_active = s.screen is .AccessSets
+            v.row("nav_sets", ui.Box { align: .Center, gap: 8.0, style: if sets_active { item_active } else { item_idle } }) { mut v =>
+                v.text("lbl", "Access Sets", if sets_active { item_txt_sel } else { item_txt })
+                v.space()
+                v.text("cnt", "${s.access_sets.len()}", muted_sm)
+            }
+            v.on_click(Msg.SetScreen(.AccessSets))
+
+            let cfg_active = s.screen is .Settings
+            v.row("nav_settings", ui.Box { align: .Center, gap: 8.0, style: if cfg_active { item_active } else { item_idle } }) { mut v =>
+                v.text("lbl", "Settings", if cfg_active { item_txt_sel } else { item_txt })
+            }
+            v.on_click(Msg.SetScreen(.Settings))
+        }
+
+        v.space()
+
+        // Default Credential Footer Card
+        let footer_st = v.style(ui.Style {
+            radius: 8.0
+            corners: .Squircle
+            pad: ui.Insets.all(10.0)
+            bg: .Some(c.element)
+            border_w: 1.0
+            border: .Some(c.border)
+        })
+        v.col("default_cred_card", ui.Box { gap: 3.0, style: footer_st }) { mut v =>
+            v.text("dc_hdr", "ACTIVE PROFILE", section_lbl)
+            v.text("dc_val", default_cred_label(s), muted_sm)
+        }
+    }
+}
+
+priv fn draw_toolbar(s: AppState, mut v: ui.View<Msg>) {
+    let c = s.colors
+    let bar_st = v.style(ui.Style {
+        pad: ui.Insets { left: 16.0, top: 10.0, right: 16.0, bottom: 10.0, specified: true }
+        border_w: 1.0
+        border: .Some(c.border)
+        bg: .Some(ui.Color.with_alpha(c.bg, 0.85))
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(15.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
+    let count_st = v.style(ui.Style {
+        radius: 6.0
+        corners: .Capsule
+        pad: ui.Insets.xy(7.0, 2.0)
+        bg: .Some(c.element)
+        font: ui.Font.sized(11.5, ui.FACE_MEDIUM)
+        color: .Some(c.muted)
+    })
+    let btn_sec = v.style(ui.Style {
+        radius: 7.0
+        corners: .Squircle
+        pad: ui.Insets.xy(10.0, 6.0)
+        bg: .Some(c.element)
+        hover_bg: .Some(c.control_hover)
+        border_w: 1.0
+        border: .Some(c.border)
+        font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+        color: .Some(c.text)
+    })
+    let btn_pri = v.style(ui.Style {
+        radius: 7.0
+        corners: .Squircle
+        pad: ui.Insets.xy(12.0, 6.0)
+        bg: .Some(c.accent)
+        hover_bg: .Some(ui.Color.with_alpha(c.accent, 0.88))
+        font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+        color: .Some(c.selected_text)
+    })
+    let search_st = v.style(ui.Style {
+        radius: 7.0
+        corners: .Squircle
+        pad: ui.Insets.xy(10.0, 5.0)
+        bg: .Some(c.element)
+        border_w: 1.0
+        border: .Some(c.border)
+        font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+        color: .Some(c.text)
+    })
+
+    let heading: str = match s.screen {
+        .Accounts => if s.active_session_idx >= 0 && s.active_session_idx.to_u64() < s.sessions.len() {
+            s.sessions[s.active_session_idx.to_u64()].name.clone()
+        } else {
+            "Accounts"
+        }
+        .Credentials => "Active Credentials"
+        .AccessSets => "Access Sets"
+        .Settings => "Settings"
+    }
+
+    v.row("toolbar", ui.Box { h: .Fixed(50.0), align: .Center, gap: 10.0, style: bar_st }) { mut v =>
+        v.button_styled("toggle_sb", if s.sidebar_visible { "◧" } else { "☰" }, btn_sec, Msg.ToggleSidebar)
+        v.text("view_title", heading, title_st)
+        if s.screen is .Accounts {
+            v.text("view_count", "${s.visible_account_count}", count_st)
+        } else if s.screen is .Credentials {
+            v.text("view_count", "${s.credentials.len()}", count_st)
+        } else if s.screen is .AccessSets {
+            v.text("view_count", "${s.access_sets.len()}", count_st)
+        }
+        v.space()
+
+        if s.screen is .Accounts {
+            v.field(
+                "search_input",
+                "Search accounts, IDs, roles...",
+                s.search_query,
+                ui.FieldSpec { w: .Fixed(260.0), h: .Fixed(30.0), style: search_st },
+                { move val => Msg.SetSearch(move val) },
+            )
+            if s.active_session_idx >= 0 {
+                let sess = s.sessions[s.active_session_idx.to_u64()]
+                if !sess.authenticated {
+                    v.button_styled("btn_signin", "Sign in", btn_pri, Msg.OpenSignIn)
+                } else {
+                    v.button_styled("btn_refresh", "Refresh", btn_sec, Msg.RefreshSession)
+                }
+                v.button_styled("btn_edit_sess", "Edit", btn_sec, Msg.OpenEditSession)
+            }
+        } else if s.screen is .Credentials && s.credentials.len() > 0 {
+            v.button_styled("btn_clear_all", "Clear All", btn_sec, Msg.ClearAllCredentials)
+        } else if s.screen is .AccessSets {
+            v.button_styled("btn_new_set", "+ New Access Set", btn_pri, Msg.OpenNewAccessSet)
+        }
+        v.button_styled("btn_palette", "⌘K", btn_sec, Msg.OpenCommandPalette)
+    }
+}
+
+priv fn draw_accounts_screen(s: AppState, mut v: ui.View<Msg>) {
+    let c = s.colors
+    let title_st = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(c.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(c.muted) })
+    let hdr_st = v.style(ui.Style {
+        pad: ui.Insets.xy(12.0, 0.0)
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+        color: .Some(c.muted)
+    })
+    let hdr_txt_st = v.style(ui.Style {
+        font: ui.Font.sized(11.5, ui.FACE_SEMIBOLD)
+        color: .Some(c.muted)
+    })
+    let row_idle = v.style(ui.Style {
+        radius: 8.0
+        corners: .Squircle
+        pad: ui.Insets.xy(12.0, 8.0)
+        hover_bg: .Some(c.control_hover)
+        pressed_bg: .Some(c.control_press)
+    })
+    let row_sel = v.style(ui.Style {
+        radius: 8.0
+        corners: .Squircle
+        pad: ui.Insets.xy(12.0, 8.0)
+        bg: .Some(c.selection)
+        border_w: 1.0
+        border: .Some(ui.Color.with_alpha(c.accent, 0.45))
+    })
+    let badge_active = v.style(ui.Style {
+        radius: 5.0
+        corners: .Capsule
+        pad: ui.Insets.xy(6.0, 2.0)
+        bg: .Some(ui.Color.with_alpha(c.success, 0.18))
+        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+        color: .Some(c.success)
+    })
+    let badge_role = v.style(ui.Style {
+        radius: 5.0
+        corners: .Capsule
+        pad: ui.Insets.xy(6.0, 2.0)
+        bg: .Some(c.element)
+        font: ui.Font.sized(10.5, ui.FACE_REGULAR)
+        color: .Some(c.muted)
+    })
+
+    v.row("accounts_split", ui.Box { h: .Fill }) { mut v =>
+        // Left: Virtualized Accounts List (O(visible rows) even with 1,000+ accounts!)
+        v.col("accounts_pane", ui.Box { h: .Fill, pad: ui.Insets.all(10.0) }) { mut v =>
+            if s.sessions.len() == 0 {
+                let empty_st = v.style(ui.Style {
+                    radius: 12.0
+                    corners: .Squircle
+                    pad: ui.Insets.all(28.0)
+                    bg: .Some(c.panel)
+                    border_w: 1.0
+                    border: .Some(c.border)
+                })
+                v.col("empty_welcome", ui.Box { gap: 10.0, style: empty_st }) { mut v =>
+                    v.text("ew_t", "Connect your first AWS SSO session", v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(c.text) }))
+                    v.text("ew_d", "Add an IAM Identity Center portal URL or short name to browse accounts and assume roles natively.", sub_st)
+                    ui.kit.button(mut v, "ew_add", "Add SSO Session", ui.kit.ButtonStyle { kind: .Primary }, kit_theme(c), Msg.OpenNewSession)
+                }
+            } else if s.rows.len() == 0 {
+                v.text("no_matches", "No matching accounts", v.style(ui.Style { pad: ui.Insets.all(16.0), color: .Some(c.muted) }))
+            } else {
+                let at = s.vlist.shown()
+                v.list("account_vlist", ui.Box { h: .Fill }, at) { mut v =>
+                    let ri = at.first
+                    while ri < at.end && ri < s.rows.len() {
+                        let row = s.rows[ri]
+                        if row.kind is .Heading {
+                            let chev = if row.collapsed { "▸" } else { "▾" }
+                            v.row_ix(ri, ui.Box { h: .Fixed(32.0), align: .Center, gap: 6.0, style: hdr_st }) { mut v =>
+                                v.text("h_lbl", "${chev} ${row.group_name} (${row.count})", hdr_txt_st)
+                            }
+                            v.on_click(Msg.ToggleGroup(ri))
+                        } else {
+                            let ai = row.account_idx
+                            let a = s.accounts[ai]
+                            let is_sel = s.selected_account == ai.to_i64()
+                            let has_cred = has_active_cred_for_account(s, a.account_id)
+                            v.row_ix(ri, ui.Box { h: .Fixed(54.0), align: .Center, gap: 10.0, style: if is_sel { row_sel } else { row_idle } }) { mut v =>
+                                v.col("info", ui.Box { gap: 2.0 }) { mut v =>
+                                    let prefix = if a.pinned { "★ " } else { "" }
+                                    v.text("aname", "${prefix}${a.name}", title_st)
+                                    v.text("aid", a.account_id, sub_st)
+                                }
+                                v.space()
+                                if has_cred {
+                                    v.text("active_pill", "Active", badge_active)
+                                }
+                                if a.has_preferred_role {
+                                    v.text("pref_role", a.preferred_role, badge_role)
+                                } else if a.roles.len() > 0 {
+                                    v.text("rcount", "${a.roles.len()} roles", badge_role)
+                                }
+                            }
+                            v.on_click(Msg.SelectAccount(ai))
+                        }
+                        ri += 1
+                    }
+                }
+            }
+        }
+
+        // Right: Account Inspector Pane
+        if s.selected_account >= 0 && s.selected_account.to_u64() < s.accounts.len() {
+            let a = s.accounts[s.selected_account.to_u64()]
+            let insp_st = v.style(ui.Style {
+                bg: .Some(c.panel)
+                pad: ui.Insets.all(16.0)
+                border_w: 1.0
+                border: .Some(c.border)
+            })
+            let field_st = v.style(ui.Style {
+                radius: 7.0
+                corners: .Squircle
+                pad: ui.Insets.xy(10.0, 6.0)
+                bg: .Some(c.element)
+                border_w: 1.0
+                border: .Some(c.border)
+                font: ui.Font.sized(12.5, ui.FACE_MONO)
+                color: .Some(c.text)
+            })
+            let role_idle = v.style(ui.Style {
+                radius: 7.0
+                corners: .Squircle
+                pad: ui.Insets.xy(10.0, 7.0)
+                bg: .Some(c.element)
+                hover_bg: .Some(c.control_hover)
+                border_w: 1.0
+                border: .Some(c.border)
+                font: ui.Font.sized(12.5, ui.FACE_REGULAR)
+                color: .Some(c.text)
+            })
+            let role_sel = v.style(ui.Style {
+                radius: 7.0
+                corners: .Squircle
+                pad: ui.Insets.xy(10.0, 7.0)
+                bg: .Some(c.selection)
+                border_w: 1.0
+                border: .Some(c.accent)
+                font: ui.Font.sized(12.5, ui.FACE_SEMIBOLD)
+                color: .Some(c.text)
+            })
+            let btn_pri = v.style(ui.Style {
+                radius: 8.0
+                corners: .Squircle
+                pad: ui.Insets.xy(14.0, 9.0)
+                bg: .Some(c.accent)
+                hover_bg: .Some(ui.Color.with_alpha(c.accent, 0.88))
+                font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+                color: .Some(c.selected_text)
+            })
+            let btn_sec = v.style(ui.Style {
+                radius: 8.0
+                corners: .Squircle
+                pad: ui.Insets.xy(10.0, 7.0)
+                bg: .Some(c.element)
+                hover_bg: .Some(c.control_hover)
+                border_w: 1.0
+                border: .Some(c.border)
+                font: ui.Font.sized(12.5, ui.FACE_MEDIUM)
+                color: .Some(c.text)
+            })
+            let sec_lbl = v.style(ui.Style { font: ui.Font.sized(11.0, ui.FACE_SEMIBOLD), color: .Some(c.muted) })
+
+            v.col("inspector", ui.Box { w: .Fixed(330.0), h: .Fill, gap: 14.0, style: insp_st }) { mut v =>
+                v.col("insp_hdr", ui.Box { gap: 4.0 }) { mut v =>
+                    v.row("insp_title_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("insp_name", a.name, v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(c.text) }))
+                        v.space()
+                        v.button_styled("pin_btn", if a.pinned { "★ Pinned" } else { "☆ Pin" }, btn_sec, Msg.TogglePin)
+                    }
+                    v.row("insp_id_row", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("insp_id", a.account_id, sub_st)
+                        v.button_styled("copy_id", "Copy ID", btn_sec, Msg.CopyAccountId)
+                    }
+                }
+
+                ui.kit.divider_h(mut v, "insp_div1", kit_theme(c))
+
+                v.col("roles_sec", ui.Box { gap: 6.0 }) { mut v =>
+                    v.row("roles_hdr", ui.Box { align: .Center }) { mut v =>
+                        v.text("r_lbl", "ROLES (${a.roles.len()})", sec_lbl)
+                        v.space()
+                        v.button_styled("load_roles", "Reload", btn_sec, Msg.LoadRoles)
+                    }
+                    if a.roles.len() == 0 {
+                        v.text("no_roles", "No cached roles — click Reload", sub_st)
+                    } else {
+                        for ri in 0..a.roles.len() {
+                            let sel = s.selected_role == ri.to_i64()
+                            v.button_styled("role_${ri}", a.roles[ri], if sel { role_sel } else { role_idle }, Msg.SelectRole(ri))
+                        }
+                    }
+                }
+
+                v.col("region_sec", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text("reg_lbl", "REGION", sec_lbl)
+                    v.field("reg_field", "eu-north-1", s.inspector_region, ui.FieldSpec { h: .Fixed(32.0), style: field_st }, { move val => Msg.SetRegion(move val) })
+                }
+
+                v.col("prof_sec", ui.Box { gap: 4.0 }) { mut v =>
+                    v.text("prof_lbl", "AWS PROFILE (OPTIONAL)", sec_lbl)
+                    v.field("prof_field", "default or custom profile", s.inspector_profile, ui.FieldSpec { h: .Fixed(32.0), style: field_st }, { move val => Msg.SetProfile(move val) })
+                }
+
+                v.space()
+
+                v.col("insp_actions", ui.Box { gap: 8.0 }) { mut v =>
+                    v.button_styled("set_creds_btn", "Set Credentials  ⌘⏎", btn_pri, Msg.SetCredentials)
+                    v.row("open_row", ui.Box { gap: 8.0 }) { mut v =>
+                        v.button_styled("open_console", "AWS Console  ⌘O", btn_sec, Msg.OpenConsole)
+                        v.button_styled("open_portal", "SSO Portal", btn_sec, Msg.OpenPortal)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_credentials_screen(s: AppState, mut v: ui.View<Msg>) {
+    let c = s.colors
+    let card_st = v.style(ui.Style {
+        radius: 10.0
+        corners: .Squircle
+        pad: ui.Insets.all(14.0)
+        bg: .Some(c.panel)
+        border_w: 1.0
+        border: .Some(c.border)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(13.5, ui.FACE_SEMIBOLD), color: .Some(c.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(c.muted) })
+    let def_pill = v.style(ui.Style {
+        radius: 5.0
+        corners: .Capsule
+        pad: ui.Insets.xy(6.0, 2.0)
+        bg: .Some(ui.Color.with_alpha(c.accent, 0.2))
+        font: ui.Font.sized(10.5, ui.FACE_SEMIBOLD)
+        color: .Some(c.accent)
+    })
+    let btn_del = v.style(ui.Style {
+        radius: 6.0
+        corners: .Squircle
+        pad: ui.Insets.xy(10.0, 5.0)
+        bg: .Some(ui.Color.with_alpha(c.danger, 0.16))
+        hover_bg: .Some(ui.Color.with_alpha(c.danger, 0.28))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(c.danger)
+    })
+
+    v.scroll("creds_scroll", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), gap: 10.0 }) { mut v =>
+        if s.credentials.len() == 0 {
+            v.text("no_creds", "No active AWS credentials in ~/.aws/credentials.", sub_st)
+        } else {
+            for i in 0..s.credentials.len() {
+                let cr = s.credentials[i]
+                v.row_ix(i, ui.Box { align: .Center, gap: 12.0, style: card_st }) { mut v =>
+                    v.col("c_info", ui.Box { gap: 3.0 }) { mut v =>
+                        v.row("c_head", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                            v.text("c_prof", "[${cr.profile_name}]", title_st)
+                            if cr.is_default { v.text("c_def", "DEFAULT", def_pill) }
+                        }
+                        v.text("c_acct", "${cr.account_name} (${cr.account_id}) · ${cr.role_name}", sub_st)
+                        v.text("c_exp", "Session: ${cr.session_name} · Expires: ${cr.expiration}", sub_st)
+                    }
+                    v.space()
+                    v.button_styled("rm_cred_${i}", "Remove", btn_del, Msg.RemoveCredential(i))
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_access_sets_screen(s: AppState, mut v: ui.View<Msg>) {
+    let c = s.colors
+    let card_st = v.style(ui.Style {
+        radius: 10.0
+        corners: .Squircle
+        pad: ui.Insets.all(14.0)
+        bg: .Some(c.panel)
+        border_w: 1.0
+        border: .Some(c.border)
+    })
+    let title_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(11.5, ui.FACE_MONO), color: .Some(c.muted) })
+    let btn_pri = v.style(ui.Style {
+        radius: 6.0
+        corners: .Squircle
+        pad: ui.Insets.xy(10.0, 5.0)
+        bg: .Some(c.accent)
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(c.selected_text)
+    })
+    let btn_del = v.style(ui.Style {
+        radius: 6.0
+        corners: .Squircle
+        pad: ui.Insets.xy(10.0, 5.0)
+        bg: .Some(ui.Color.with_alpha(c.danger, 0.16))
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(c.danger)
+    })
+
+    v.scroll("sets_scroll", ui.Box { h: .Fill, pad: ui.Insets.all(16.0), gap: 12.0 }) { mut v =>
+        if s.access_sets.len() == 0 {
+            v.text("no_sets", "No access sets yet. Create one to activate multiple AWS profiles together.", sub_st)
+        } else {
+            for i in 0..s.access_sets.len() {
+                let aset = s.access_sets[i]
+                v.col_ix(i, ui.Box { gap: 8.0, style: card_st }) { mut v =>
+                    v.row("as_hdr", ui.Box { align: .Center, gap: 8.0 }) { mut v =>
+                        v.text("as_name", aset.name, title_st)
+                        v.text("as_cnt", "(${aset.profiles.len()} profiles)", sub_st)
+                        v.space()
+                        v.button_styled("assume_${i}", "Assume All", btn_pri, Msg.AssumeAccessSet(i))
+                        v.button_styled("del_set_${i}", "Delete", btn_del, Msg.DeleteAccessSet(i))
+                    }
+                    for pi in 0..aset.profiles.len() {
+                        let pr = aset.profiles[pi]
+                        let an = if pr.has_account_name { pr.account_name } else { pr.account_id }
+                        v.text("prof_${i}_${pi}", "  • [${pr.alias}]  ${pr.session_name} / ${an} · ${pr.role_name}", sub_st)
+                    }
+                }
+            }
+        }
+    }
+}
+
+priv fn draw_settings_screen(s: AppState, mut v: ui.View<Msg>) {
+    let c = s.colors
+    let card_st = v.style(ui.Style {
+        radius: 10.0
+        corners: .Squircle
+        pad: ui.Insets.all(16.0)
+        bg: .Some(c.panel)
+        border_w: 1.0
+        border: .Some(c.border)
+    })
+    let h_st = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(c.muted) })
+    let pill_idle = v.style(ui.Style {
+        radius: 7.0
+        corners: .Squircle
+        pad: ui.Insets.xy(11.0, 6.0)
+        bg: .Some(c.element)
+        hover_bg: .Some(c.control_hover)
+        border_w: 1.0
+        border: .Some(c.border)
+        font: ui.Font.sized(12.0, ui.FACE_MEDIUM)
+        color: .Some(c.text)
+    })
+    let pill_sel = v.style(ui.Style {
+        radius: 7.0
+        corners: .Squircle
+        pad: ui.Insets.xy(11.0, 6.0)
+        bg: .Some(c.accent)
+        font: ui.Font.sized(12.0, ui.FACE_SEMIBOLD)
+        color: .Some(c.selected_text)
+    })
+
+    v.scroll("settings_scroll", ui.Box { h: .Fill, pad: ui.Insets.all(20.0), gap: 16.0 }) { mut v =>
+        // Appearance Mode
+        v.col("card_mode", ui.Box { gap: 10.0, style: card_st }) { mut v =>
+            v.text("cm_t", "Appearance Mode", h_st)
+            v.row("mode_row", ui.Box { gap: 8.0 }) { mut v =>
+                v.button_styled("m_sys", "System", if s.mode == "system" { pill_sel } else { pill_idle }, Msg.SetMode("system"))
+                v.button_styled("m_dark", "Dark", if s.mode == "dark" { pill_sel } else { pill_idle }, Msg.SetMode("dark"))
+                v.button_styled("m_light", "Light", if s.mode == "light" { pill_sel } else { pill_idle }, Msg.SetMode("light"))
+            }
+            v.text("tr_lbl", "Window Glass Translucency: ${s.translucency.to_i64()}%", sub_st)
+            v.row("tr_row", ui.Box { gap: 6.0 }) { mut v =>
+                v.button_styled("tr_0", "Opaque (0%)", if s.translucency < 1.0 { pill_sel } else { pill_idle }, Msg.SetTranslucency(0.0))
+                v.button_styled("tr_10", "Subtle (10%)", if s.translucency >= 1.0 && s.translucency <= 15.0 { pill_sel } else { pill_idle }, Msg.SetTranslucency(10.0))
+                v.button_styled("tr_25", "Frosted (25%)", if s.translucency > 15.0 { pill_sel } else { pill_idle }, Msg.SetTranslucency(25.0))
+            }
+        }
+
+        // Theme Gallery (All 35 bundled + custom themes!)
+        v.col("card_themes", ui.Box { gap: 10.0, style: card_st }) { mut v =>
+            v.row("th_hdr", ui.Box { align: .Center }) { mut v =>
+                v.text("ct_t", "Themes (${s.themes.len()})", h_st)
+                v.space()
+                v.button_styled("open_tdir", "Open Themes Folder", pill_idle, Msg.OpenThemesDir)
+            }
+            // Render in rows of 5 for clean grid layout
+            let ti: u64 = 0
+            while ti < s.themes.len() {
+                v.row("th_row_${ti}", ui.Box { gap: 6.0 }) { mut v =>
+                    let col_i: u64 = 0
+                    while col_i < 5 && ti + col_i < s.themes.len() {
+                        let idx = ti + col_i
+                        let tn = s.themes[idx]
+                        let sel = tn == s.theme_name
+                        v.button_styled("th_${idx}", tn, if sel { pill_sel } else { pill_idle }, Msg.SelectTheme(idx))
+                        col_i += 1
+                    }
+                }
+                ti += 5
+            }
+        }
+
+        // Updates & Engine Info
+        v.col("card_updates", ui.Box { gap: 8.0, style: card_st }) { mut v =>
+            v.row("up_hdr", ui.Box { align: .Center }) { mut v =>
+                v.col("up_txt", ui.Box { gap: 2.0 }) { mut v =>
+                    v.text("cu_t", "Software Updates", h_st)
+                    v.text("cu_s", s.update_status, sub_st)
+                }
+                v.space()
+                v.button_styled("btn_chk_up", "Check for Updates", pill_idle, Msg.CheckUpdates)
+            }
+            v.text("eng_info", "Engine: 100% Pure Blood (Metal + CoreText + blood/pkg/ui + sesh_core, zero Rust/FFI)", sub_st)
+        }
+    }
+}
+
+priv fn draw_modals(s: AppState, mut v: ui.View<Msg>) {
+    if s.modal is .None { return }
+    let c = s.colors
+    let backdrop = v.style(ui.Style {
+        bg: .Some(ui.Color.srgb(0u8, 0u8, 0u8, 0.55))
+        overlay: true
+    })
+    let dialog_st = v.style(ui.Style {
+        radius: 14.0
+        corners: .Squircle
+        pad: ui.Insets.all(20.0)
+        bg: .Some(c.menu)
+        border_w: 1.0
+        border: .Some(c.border)
+    })
+    let field_st = v.style(ui.Style {
+        radius: 7.0
+        corners: .Squircle
+        pad: ui.Insets.xy(10.0, 6.0)
+        bg: .Some(c.element)
+        border_w: 1.0
+        border: .Some(c.border)
+        font: ui.Font.sized(13.0, ui.FACE_REGULAR)
+        color: .Some(c.text)
+    })
+    let h_st = v.style(ui.Style { font: ui.Font.sized(16.0, ui.FACE_SEMIBOLD), color: .Some(c.text) })
+    let sub_st = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_MONO), color: .Some(c.muted) })
+    let btn_pri = v.style(ui.Style {
+        radius: 7.0
+        corners: .Squircle
+        pad: ui.Insets.xy(14.0, 8.0)
+        bg: .Some(c.accent)
+        font: ui.Font.sized(13.0, ui.FACE_SEMIBOLD)
+        color: .Some(c.selected_text)
+    })
+    let btn_sec = v.style(ui.Style {
+        radius: 7.0
+        corners: .Squircle
+        pad: ui.Insets.xy(12.0, 8.0)
+        bg: .Some(c.element)
+        border_w: 1.0
+        border: .Some(c.border)
+        font: ui.Font.sized(13.0, ui.FACE_MEDIUM)
+        color: .Some(c.text)
+    })
+
+    v.col("modal_backdrop", ui.Box { h: .Fill, align: .Center, justify: .Center, style: backdrop }) { mut v =>
+        match s.modal {
+            .NewSession | .EditSession => {
+                let is_edit = s.modal is .EditSession
+                v.col("sess_dialog", ui.Box { w: .Fixed(460.0), gap: 12.0, style: dialog_st }) { mut v =>
+                    v.text("sd_title", if is_edit { "Edit SSO Session" } else { "New SSO Session" }, h_st)
+                    v.field("f_name", "Session name (e.g. Company)", s.form_name, ui.FieldSpec { style: field_st }, { move val => Msg.FormName(move val) })
+                    v.field("f_url", "Portal URL or short name", s.form_url, ui.FieldSpec { style: field_st }, { move val => Msg.FormUrl(move val) })
+                    let resolved = preview_sso_url(s.form_url)
+                    if resolved.len() > 0 {
+                        v.text("f_url_prev", "→ ${resolved}", sub_st)
+                    }
+                    v.row("f_regs", ui.Box { gap: 8.0 }) { mut v =>
+                        v.field("f_sreg", "SSO region", s.form_sso_region, ui.FieldSpec { style: field_st }, { move val => Msg.FormSsoRegion(move val) })
+                        v.field("f_dreg", "Default region", s.form_default_region, ui.FieldSpec { style: field_st }, { move val => Msg.FormDefaultRegion(move val) })
+                    }
+                    v.row("sd_btns", ui.Box { gap: 8.0 }) { mut v =>
+                        if is_edit {
+                            v.button_styled("sd_del", "Delete", btn_sec, Msg.OpenDeleteSession)
+                        }
+                        v.space()
+                        v.button_styled("sd_cancel", "Cancel", btn_sec, Msg.CloseModal)
+                        v.button_styled("sd_save", "Save Session", btn_pri, Msg.SubmitSessionForm)
+                    }
+                }
+            }
+            .ConfirmDeleteSession => {
+                v.col("del_dialog", ui.Box { w: .Fixed(380.0), gap: 12.0, style: dialog_st }) { mut v =>
+                    v.text("dd_title", "Delete SSO Session?", h_st)
+                    v.text("dd_body", "Removes the session configuration and cached accounts.", sub_st)
+                    v.row("dd_btns", ui.Box { gap: 8.0 }) { mut v =>
+                        v.space()
+                        v.button_styled("dd_cancel", "Cancel", btn_sec, Msg.CloseModal)
+                        v.button_styled("dd_confirm", "Delete", btn_pri, Msg.ConfirmDeleteSession)
+                    }
+                }
+            }
+            .SignIn => {
+                v.col("signin_dialog", ui.Box { w: .Fixed(460.0), gap: 14.0, align: .Center, style: dialog_st }) { mut v =>
+                    v.text("si_title", "Sign in to ${s.login_session}", h_st)
+                    v.text("si_code", s.login_code, v.style(ui.Style { font: ui.Font.sized(28.0, ui.FACE_MONO), color: .Some(c.accent) }))
+                    if s.login_url.len() > 0 {
+                        v.text("si_url", s.login_url, sub_st)
+                    }
+                    v.row("si_btns", ui.Box { gap: 8.0 }) { mut v =>
+                        v.button_styled("si_open", "Open in Browser", btn_pri, Msg.OpenLoginUrl)
+                        v.button_styled("si_copy", "Copy Link", btn_sec, Msg.CopyLoginUrl)
+                        v.button_styled("si_cancel", "Cancel", btn_sec, Msg.CancelSignIn)
+                    }
+                }
+            }
+            .NewAccessSet => {
+                v.col("as_dialog", ui.Box { w: .Fixed(400.0), gap: 12.0, style: dialog_st }) { mut v =>
+                    v.text("as_title", "New Access Set", h_st)
+                    v.field("f_as_name", "Access set name", s.form_access_set_name, ui.FieldSpec { style: field_st }, { move val => Msg.FormAccessSetName(move val) })
+                    v.row("as_btns", ui.Box { gap: 8.0 }) { mut v =>
+                        v.space()
+                        v.button_styled("as_cancel", "Cancel", btn_sec, Msg.CloseModal)
+                        v.button_styled("as_create", "Create", btn_pri, Msg.SubmitAccessSetForm)
+                    }
+                }
+            }
+            .CommandPalette => {
+                v.col("cmd_dialog", ui.Box { w: .Fixed(460.0), gap: 8.0, style: dialog_st }) { mut v =>
+                    v.text("cp_title", "Command Bar", h_st)
+                    v.field("cp_q", "Type a command...", s.palette_query, ui.FieldSpec { style: field_st }, { move val => Msg.SetPaletteQuery(move val) })
+                    v.button_styled("cp_1", "Accounts  (⌘1)", btn_sec, Msg.SetScreen(.Accounts))
+                    v.button_styled("cp_2", "Active Credentials  (⌘2)", btn_sec, Msg.SetScreen(.Credentials))
+                    v.button_styled("cp_3", "Access Sets  (⌘3)", btn_sec, Msg.SetScreen(.AccessSets))
+                    v.button_styled("cp_4", "Settings  (⌘,)", btn_sec, Msg.SetScreen(.Settings))
+                    v.button_styled("cp_5", "New SSO Session  (⌘N)", btn_sec, Msg.OpenNewSession)
+                    v.button_styled("cp_6", "Toggle Sidebar  (⌘B)", btn_sec, Msg.ToggleSidebar)
+                    v.button_styled("cp_7", "Check for Updates", btn_sec, Msg.CheckUpdates)
+                    v.button_styled("cp_close", "Close  (Esc)", btn_sec, Msg.CloseModal)
+                }
+            }
+            .None => ()
+        }
+    }
+}
+
+pub fn draw_app(s: AppState, mut v: ui.View<Msg>) {
+    let c = s.colors
+    let bg_alpha = (100.0 - s.translucency) / 100.0
+    let root_st = v.style(ui.Style { bg: .Some(ui.Color.with_alpha(c.bg, bg_alpha)) })
+
+    // Global keyboard shortcuts matching awsesh-desktop
+    v.key(ui.KeyIn.Char { ch: '1' }, ui.Mods { cmd: true }, Msg.SetScreen(.Accounts))
+    v.key(ui.KeyIn.Char { ch: '2' }, ui.Mods { cmd: true }, Msg.SetScreen(.Credentials))
+    v.key(ui.KeyIn.Char { ch: '3' }, ui.Mods { cmd: true }, Msg.SetScreen(.AccessSets))
+    v.key(ui.KeyIn.Char { ch: ',' }, ui.Mods { cmd: true }, Msg.SetScreen(.Settings))
+    v.key(ui.KeyIn.Char { ch: 'b' }, ui.Mods { cmd: true }, Msg.ToggleSidebar)
+    v.key(ui.KeyIn.Char { ch: 'k' }, ui.Mods { cmd: true }, Msg.OpenCommandPalette)
+    v.key(ui.KeyIn.Char { ch: 'p' }, ui.Mods { cmd: true }, Msg.OpenCommandPalette)
+    v.key(ui.KeyIn.Char { ch: 'n' }, ui.Mods { cmd: true }, Msg.OpenNewSession)
+    v.key(ui.KeyIn.Char { ch: 'r' }, ui.Mods { cmd: true }, Msg.RefreshSession)
+    v.key(ui.KeyIn.Char { ch: 'd' }, ui.Mods { cmd: true }, Msg.TogglePin)
+    v.key(ui.KeyIn.Char { ch: 'o' }, ui.Mods { cmd: true }, Msg.OpenConsole)
+    v.key(ui.KeyIn.Enter, ui.Mods { cmd: true }, Msg.SetCredentials)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, Msg.CloseModal)
+
+    v.stack("app_stack", ui.Box { h: .Fill, style: root_st }) { mut v =>
+        v.row("main_shell", ui.Box { h: .Fill }) { mut v =>
+            if s.sidebar_visible {
+                draw_sidebar(s, mut v)
+            }
+            v.col("content_col", ui.Box { h: .Fill }) { mut v =>
+                draw_toolbar(s, mut v)
+                if s.toast_msg.len() > 0 {
+                    let t_bg = if s.toast_is_error {
+                        ui.Color.with_alpha(c.danger, 0.16)
+                    } else {
+                        ui.Color.with_alpha(c.accent, 0.16)
+                    }
+                    let t_fg = if s.toast_is_error { c.danger } else { c.text }
+                    let toast_st = v.style(ui.Style {
+                        pad: ui.Insets.xy(16.0, 8.0)
+                        bg: .Some(t_bg)
+                        border_w: 1.0
+                        border: .Some(if s.toast_is_error { c.danger } else { c.accent })
+                    })
+                    v.row("toast_bar", ui.Box { align: .Center, style: toast_st }) { mut v =>
+                        v.text("toast_txt", s.toast_msg, v.style(ui.Style { font: ui.Font.sized(12.5, ui.FACE_MEDIUM), color: .Some(t_fg) }))
+                        v.space()
+                        v.button_styled("toast_x", "✕", v.style(ui.Style { color: .Some(t_fg) }), Msg.DismissToast)
+                    }
+                }
+                match s.screen {
+                    .Accounts => draw_accounts_screen(s, mut v)
+                    .Credentials => draw_credentials_screen(s, mut v)
+                    .AccessSets => draw_access_sets_screen(s, mut v)
+                    .Settings => draw_settings_screen(s, mut v)
+                }
+            }
+        }
+        draw_modals(s, mut v)
+    }
+}

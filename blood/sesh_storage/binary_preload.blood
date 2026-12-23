@@ -444,6 +444,328 @@ pub fn pack_desktop_preload_binary(
 }
 
 // ============================================================================
+// Direct Zero-Copy In-Process Startup Loader (for 100% Pure-Blood `sesh_desktop`)
+// ============================================================================
+
+pub struct DirectAccount {
+    pub account_id: str
+    pub name: str
+    pub roles: Vec<str>
+    pub roles_loaded: bool
+    pub has_preferred_role: bool
+    pub preferred_role: str
+    pub aws_region: str
+    pub has_last_profile: bool
+    pub last_profile: str
+    pub pinned: bool
+    pub has_group: bool
+    pub group: str
+}
+
+pub struct DirectAccountView {
+    pub session_name: str
+    pub cached: bool
+    pub accounts: Vec<DirectAccount>
+    pub collapsed_groups: Vec<str>
+    pub has_last_account: bool
+    pub last_account: str
+}
+
+pub struct DirectAppearance {
+    pub theme: str
+    pub mode: str
+    pub translucency: f64
+    pub sidebar_visible: bool
+    pub sidebar_width: f64
+    pub access_set_list_width: f64
+    pub themes: Vec<str>
+    pub has_palettes: bool
+    pub palettes: Option<sesh_themes.ResolvedHexPalettes>
+    pub warnings: Vec<str>
+}
+
+pub struct DirectStartup {
+    pub appearance: DirectAppearance
+    pub sessions: Vec<SessionRecord>
+    pub credentials: Vec<ActiveCredentialRecord>
+    pub has_last_session: bool
+    pub last_session: str
+    pub account_views: Vec<DirectAccountView>
+    pub access_sets: Vec<AccessSetRecord>
+}
+
+pub fn load_direct_appearance(p: CorePaths) -> DirectAppearance needs { std.sys.Fs } {
+    let custom = try { load_custom_themes_raw(p.config_dir)? } catch {
+        Problem { .. } => CustomThemesRaw { palettes: std.BTreeMap.new<str, sesh_themes.ResolvedHexPalettes>(), warnings: [] }
+    }
+    let filename = "${p.config_dir}/desktop.json"
+    let prefs_res = try {
+        let base_val = match read_json_opt(filename)? {
+            .Some(v) => move v
+            .None => {
+                let legacy_path = "${p.data_dir}/storage/preference/desktop-appearance.json"
+                let mode = match read_json_opt(legacy_path)? {
+                    .Some(lv) => match json_field_str(lv, "appearance") {
+                        .Some(m) => if m == "light" || m == "dark" { m } else { "system" }
+                        .None => "system"
+                    }
+                    .None => "system"
+                }
+                parse_json_value("{\"theme\":\"system\",\"mode\":\"${mode}\"}")?
+            }
+        }
+        validate_and_normalize_prefs(base_val)?
+    }
+    let prefs = match prefs_res {
+        .Ok(pr) => move pr
+        .Err(_) => AppearancePrefs {
+            theme: "system"
+            mode: "system"
+            translucency: 10.0
+            sidebar_visible: true
+            sidebar_width: 216.0
+            access_set_list_width: 286.0
+            has_inspector_width: false
+            inspector_width: 0.0
+            compact_accounts: false
+            shortcuts: std.BTreeMap.new<str, str>()
+        }
+    }
+
+    let has_pal = false
+    let pal_opt: Option<sesh_themes.ResolvedHexPalettes> = .None
+    if prefs.theme != "system" {
+        if custom.palettes.remove(prefs.theme) is .Some(cp) {
+            has_pal = true
+            pal_opt = .Some(move cp)
+        } else if sesh_themes.bundled_theme_source(prefs.theme) is .Some(src) {
+            let scratch = sesh_themes.ThemeScratch.new()
+            if (try sesh_themes.resolve_theme_hex_scratch(src, mut scratch)) is .Ok(pal) {
+                has_pal = true
+                pal_opt = .Some(move pal)
+            }
+        }
+    }
+
+    let warnings = custom.warnings
+    let eff_theme: str = if prefs.theme != "system" && !has_pal {
+        warnings.push("Theme \"${prefs.theme}\" is unavailable; using the system theme")
+        "system"
+    } else {
+        prefs.theme.clone()
+    }
+
+    let bundled = sesh_themes.bundled_theme_names()
+    let combined: Vec<str> = Vec.with_capacity(bundled.len() + custom.palettes.len() + 1)
+    for b in bundled { combined.push(b.clone()) }
+    if has_pal && eff_theme != "system" && !combined.contains(eff_theme) {
+        combined.push(eff_theme.clone())
+    }
+    custom.palettes.for_each { ck, _ =>
+        if !combined.contains(ck) { combined.push(ck.clone()) }
+    }
+    combined.sort()
+    let themes: Vec<str> = Vec.with_capacity(combined.len() + 1)
+    themes.push("system")
+    for n in combined { themes.push(n.clone()) }
+
+    DirectAppearance {
+        theme: eff_theme
+        mode: prefs.mode
+        translucency: prefs.translucency
+        sidebar_visible: prefs.sidebar_visible
+        sidebar_width: prefs.sidebar_width
+        access_set_list_width: prefs.access_set_list_width
+        themes
+        has_palettes: has_pal
+        palettes: pal_opt
+        warnings
+    }
+}
+
+/// Resolves a named theme's palettes directly into `ResolvedHexPalettes` (0 JSON overhead).
+pub fn resolve_direct_theme_palette(config_dir: str, name: str) -> Option<sesh_themes.ResolvedHexPalettes> needs { std.sys.Fs } {
+    if name == "system" { return .None }
+    let custom_path = "${config_dir}/themes/${name}.json"
+    if (try std.sys.Fs.read(custom_path)) is .Ok(raw) {
+        let scratch = sesh_themes.ThemeScratch.new()
+        if (try sesh_themes.resolve_theme_hex_scratch(raw, mut scratch)) is .Ok(pal) {
+            return .Some(move pal)
+        }
+    }
+    if sesh_themes.bundled_theme_source(name) is .Some(src) {
+        let scratch = sesh_themes.ThemeScratch.new()
+        if (try sesh_themes.resolve_theme_hex_scratch(src, mut scratch)) is .Ok(pal) {
+            return .Some(move pal)
+        }
+    }
+    .None
+}
+
+/// Direct in-process Blood startup loader — zero JSON encoding, zero FFI, zero binary copying!
+pub fn load_direct_startup(p: CorePaths) -> DirectStartup needs { std.sys.Fs, std.sys.Clock } {
+    let appearance = load_direct_appearance(p)
+    let now_ms = now_utc_ms()
+    let sessions = list_sessions(p)
+    let cred_state = try { read_credential_state(p, now_ms)? } catch {
+        Problem { .. } => empty_cred_state()
+    }
+
+    let valid_tokens = std.BTreeMap.new<str, TokenRecord>()
+    for i in 0..sessions.len() {
+        if (try get_valid_token(p, sessions[i].start_url, now_ms)) is .Ok(.Some(t)) {
+            sessions[i].authenticated = true
+            valid_tokens.insert(sessions[i].name.clone(), move t)
+        }
+    }
+
+    let (has_last_session, last_session) = match get_last_session(p) {
+        .Some(ls) => (true, ls)
+        .None => (false, "")
+    }
+
+    let all_prefs = load_all_prefs(p)
+    let views: Vec<DirectAccountView> = Vec.with_capacity(sessions.len())
+    for si in 0..sessions.len() {
+        let s = sessions[si]
+        let cache_opt = get_account_cache(p, s.name)
+        let cached = cache_opt.is_some()
+        if !cached && s.authenticated { continue }
+
+        let pref_roles = match all_prefs.pref_roles.remove(s.name) {
+            .Some(m) => move m
+            .None => std.BTreeMap.new<str, str>()
+        }
+        let pref_regions = match all_prefs.pref_regions.remove(s.name) {
+            .Some(m) => move m
+            .None => std.BTreeMap.new<str, str>()
+        }
+        let last_profs = match all_prefs.last_profs.remove(s.name) {
+            .Some(m) => move m
+            .None => std.BTreeMap.new<str, str>()
+        }
+        let layout = match all_prefs.layouts.remove(s.name) {
+            .Some(l) => move l
+            .None => empty_layout()
+        }
+        let (has_last_acct, last_acct) = match all_prefs.last_accounts.remove(s.name) {
+            .Some(a) => (true, a)
+            .None => (false, "")
+        }
+
+        let pinned_map = std.BTreeMap.new<str, bool>()
+        for pi in 0..layout.pinned.len() {
+            pinned_map.insert(layout.pinned[pi].clone(), true)
+        }
+
+        let active_profs = std.BTreeMap.new<str, str>()
+        for ci in 0..cred_state.active.len() {
+            let c = cred_state.active[ci]
+            if c.session_name == s.name {
+                active_profs.insert(c.account_id.clone(), c.profile_name.clone())
+            }
+        }
+
+        let accounts: Vec<DirectAccount> = []
+        if cache_opt is .Some(cache) {
+            let roles_current = if cache.has_role_scope {
+                match valid_tokens.get_view(s.name) {
+                    .Some(t) => {
+                        let tok_copy = TokenRecord {
+                            token: t.token.clone()
+                            expires_at: t.expires_at.clone()
+                            start_url: t.start_url.clone()
+                            has_sign_in_id: t.has_sign_in_id
+                            sign_in_id: t.sign_in_id.clone()
+                        }
+                        compute_role_scope(tok_copy, s) == cache.role_scope
+                    }
+                    .None => false
+                }
+            } else {
+                false
+            }
+            accounts = Vec.with_capacity(cache.accounts.len())
+            for ai in 0..cache.accounts.len() {
+                let a = cache.accounts[ai]
+                let roles_loaded_eff = if roles_current { a.roles_loaded } else { false }
+                let reg_str = match pref_regions.get_view(a.account_id) {
+                    .Some(r) => r.to_owned()
+                    .None => s.default_region.clone()
+                }
+                let (has_pr, pr_str) = if roles_current {
+                    match pref_roles.get_view(a.account_id) {
+                        .Some(pr) => if a.roles.contains(pr) { (true, pr.to_owned()) } else { (false, "") }
+                        .None => (false, "")
+                    }
+                } else {
+                    (false, "")
+                }
+                let (has_lp, lp_str) = match last_profs.get_view(a.account_id) {
+                    .Some(lp) => (true, lp.to_owned())
+                    .None => if cred_state.has_single_selection
+                        && cred_state.single_cred.session_name == s.name
+                        && cred_state.single_cred.account_id == a.account_id
+                    {
+                        (true, cred_state.single_cred.profile_name.clone())
+                    } else {
+                        match active_profs.get_view(a.account_id) {
+                            .Some(ap) => (true, ap.to_owned())
+                            .None => (false, "")
+                        }
+                    }
+                }
+                let pinned = pinned_map.get_view(a.account_id).is_some()
+                let (has_grp, grp_str) = match layout.groups.get_view(a.account_id) {
+                    .Some(g) => (true, g.to_owned())
+                    .None => (false, "")
+                }
+                let roles_out: Vec<str> = if roles_current {
+                    let rv: Vec<str> = Vec.with_capacity(a.roles.len())
+                    for ri in 0..a.roles.len() { rv.push(a.roles[ri].clone()) }
+                    move rv
+                } else {
+                    []
+                }
+                accounts.push(DirectAccount {
+                    account_id: a.account_id.clone()
+                    name: a.name.clone()
+                    roles: move roles_out
+                    roles_loaded: roles_loaded_eff
+                    has_preferred_role: has_pr
+                    preferred_role: pr_str
+                    aws_region: reg_str
+                    has_last_profile: has_lp
+                    last_profile: lp_str
+                    pinned
+                    has_group: has_grp
+                    group: grp_str
+                })
+            }
+        }
+        views.push(DirectAccountView {
+            session_name: s.name.clone()
+            cached
+            accounts: move accounts
+            collapsed_groups: layout.collapsed
+            has_last_account: has_last_acct
+            last_account: last_acct
+        })
+    }
+
+    let access_sets = try { list_access_sets(p)? } catch { Problem { .. } => [] }
+    DirectStartup {
+        appearance
+        sessions
+        credentials: cred_state.active
+        has_last_session
+        last_session
+        account_views: move views
+        access_sets
+    }
+}
+
+// ============================================================================
 // Resident flat-arena AccountSearchIndex (for `std.hot.box_new_shared` handle)
 // ============================================================================
 
