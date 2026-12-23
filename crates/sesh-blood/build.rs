@@ -9,26 +9,21 @@ fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
     let blood_dir = manifest_dir.join("../../blood");
 
-    println!(
-        "cargo:rerun-if-changed={}",
-        blood_dir.join("sesh_ffi/ffi.blood").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        blood_dir.join("sesh_themes/themes.blood").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        blood_dir.join("sesh_sso/credentials.blood").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        blood_dir.join("sesh_sso/sso.blood").display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
-        blood_dir.join("sesh_updater/updater.blood").display()
-    );
+    for rel in [
+        "sesh_ffi/ffi.blood",
+        "sesh_themes/themes.blood",
+        "sesh_themes/bundled.blood",
+        "sesh_sso/credentials.blood",
+        "sesh_sso/sso.blood",
+        "sesh_updater/updater.blood",
+        "sesh_storage/types_and_io.blood",
+        "sesh_storage/store.blood",
+        "sesh_storage/appearance.blood",
+        "sesh_core/live_https.blood",
+        "sesh_core/workflow.blood",
+    ] {
+        println!("cargo:rerun-if-changed={}", blood_dir.join(rel).display());
+    }
 
     if let Ok(dir) = env::var("SESH_BLOOD_LIB_DIR") {
         let path = PathBuf::from(&dir).join("libsesh_blood.a");

@@ -641,27 +641,21 @@ impl Sesh {
         std::thread::Builder::new()
             .name("sesh-sdk-worker".into())
             .spawn(move || {
-                let worker = sdk::DesktopService::new().and_then(|service| {
-                    let runtime = tokio::runtime::Builder::new_multi_thread()
-                        .worker_threads(1)
-                        .enable_all()
-                        .build()?;
-                    Ok((service, runtime))
-                });
+                let worker = sdk::DesktopService::new();
                 while let Ok(request) = requests.recv() {
                     let refreshing = request.operation == "revalidateAccounts";
                     let result = match &worker {
-                        Ok((service, runtime)) if refreshing => {
-                            let workspace = runtime.block_on(service.uses_wsl_workspace());
+                        Ok(service) if refreshing => {
+                            let workspace = service.uses_wsl_workspace();
                             let service = service.clone();
                             let reply = reply.clone();
-                            runtime.spawn(async move {
+                            std::thread::spawn(move || {
                                 let result = match workspace {
-                                    Ok(use_wsl) => {
-                                        service
-                                            .revalidate_accounts(request.id, request.args, use_wsl)
-                                            .await
-                                    }
+                                    Ok(use_wsl) => service.revalidate_accounts(
+                                        request.id,
+                                        request.args,
+                                        use_wsl,
+                                    ),
                                     Err(error) => Err(error),
                                 };
                                 reply(SdkMessage::AccountRefresh(sdk::RefreshEvent(
@@ -670,8 +664,7 @@ impl Sesh {
                             });
                             continue;
                         }
-                        Ok((service, runtime)) => runtime
-                            .block_on(service.request(request.operation, request.args.clone())),
+                        Ok(service) => service.request(request.operation, request.args.clone()),
                         Err(error) => Err(anyhow::anyhow!("{error}")),
                     };
                     let message = if refreshing {
@@ -686,8 +679,8 @@ impl Sesh {
                         break;
                     }
                 }
-                if let Ok((service, runtime)) = worker {
-                    runtime.block_on(service.close());
+                if let Ok(service) = worker {
+                    service.close();
                 }
             })
             .ok();
@@ -1420,9 +1413,8 @@ impl Sesh {
             .credentials
             .iter()
             .map(|credential| {
-                chrono::DateTime::parse_from_rfc3339(&credential.expiration)
-                    .ok()
-                    .map(|time| time.timestamp())
+                sesh_blood::parse_rfc3339_ms(&credential.expiration)
+                    .map(|ms| ms.div_euclid(1000))
             })
             .collect();
         let mut preferred = HashMap::new();

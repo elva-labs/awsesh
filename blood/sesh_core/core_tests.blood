@@ -1,0 +1,41 @@
+namespace sesh_core
+
+test "dispatch_operation covers desktopStartup, sessions, rename, appearance, access sets, and layout" {
+    provide { std.sys.Host } {
+        let tmp = std.r#test.TempDir.with_prefix("blood-sesh-core-")?
+        defer {
+            let ok = try {
+                std.r#test.TempDir.close(move tmp)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = ok
+        }
+        let root = tmp.path()
+        let p = sesh_storage.CorePaths {
+            config_dir: "${root}/config"
+            data_dir: "${root}/data"
+            aws_dir: "${root}/.aws"
+        }
+
+        let s0 = dispatch_operation(p, "snapshot", b"{}")?
+        assert s0.contains("\"sessions\":[]")
+
+        let _ = dispatch_operation(p, "saveSession", b"{\"name\":\"Lantm\xc3\xa4nnen\",\"startUrl\":\"https://example.awsapps.com/start\",\"ssoRegion\":\"eu-north-1\",\"defaultRegion\":\"eu-north-1\",\"creating\":true}")?
+        let _ = dispatch_operation(p, "setAppearance", b"{\"mode\":\"dark\"}")?
+        let wsl = dispatch_operation(p, "setUseWslWorkspace", b"{\"enabled\":false}")?
+        assert wsl.contains("\"enabled\":false") && wsl.contains("Lantm")
+        assert (try dispatch_operation(p, "setUseWslWorkspace", b"{\"enabled\":\"true\"}")).is_err()
+
+        let _ = dispatch_operation(p, "saveSession", b"{\"name\":\"Renamed / \xe6\x9d\xb1\xe4\xba\xac\",\"startUrl\":\"https://example.awsapps.com/start\",\"ssoRegion\":\"eu-north-1\",\"defaultRegion\":\"eu-north-1\",\"creating\":false,\"originalName\":\"Lantm\xc3\xa4nnen\"}")?
+        assert (try dispatch_operation(p, "snapshot", b"{\"name\":\"Lantm\xc3\xa4nnen\"}")).is_err()
+
+        let _ = dispatch_operation(p, "saveAccessSet", b"{\"name\":\"operations\",\"profiles\":[]}")?
+        let startup = dispatch_operation(p, "desktopStartup", b"{}")?
+        assert startup.contains("\"operations\"") && startup.contains("Renamed /")
+
+        let url_json = dispatch_operation(p, "consoleUrl", b"{\"name\":\"Renamed / \xe6\x9d\xb1\xe4\xba\xac\"}")?
+        assert url_json == "\"https://example.awsapps.com/start/#/?tab=accounts\""
+    }
+}

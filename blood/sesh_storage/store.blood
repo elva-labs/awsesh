@@ -1,0 +1,1772 @@
+namespace sesh_storage
+
+// --- Path helpers ---
+
+priv fn sessions_dir(p: CorePaths) -> str { "${p.config_dir}/sessions" }
+priv fn storage_dir(p: CorePaths) -> str { "${p.data_dir}/storage" }
+priv fn session_indexed_path(p: CorePaths, name: str) -> str { "${p.config_dir}/sessions/by-name/${sha256_hex(name)}.json" }
+priv fn account_cache_indexed_path(p: CorePaths, name: str) -> str { "${p.data_dir}/storage/accounts/by-name/${sha256_hex(name)}.json" }
+priv fn token_path(p: CorePaths, start_url: str) -> str { "${p.data_dir}/storage/token/${sha256_hex16(start_url)}.json" }
+priv fn pref_path(p: CorePaths, key: str) -> str { "${p.data_dir}/storage/preference/${key}.json" }
+priv fn cred_active_path(p: CorePaths) -> str { "${p.data_dir}/storage/credentials/active.json" }
+priv fn cred_last_set_path(p: CorePaths) -> str { "${p.data_dir}/storage/credentials/last-set.json" }
+priv fn access_sets_dir(p: CorePaths) -> str { "${p.config_dir}/profile-groups" }
+
+priv fn legacy_name_ok(name: str) -> bool {
+    let b: [u8] = name
+    if b.len() == 0 || b.len() > 250 { return false }
+    for i in 0..b.len() {
+        if b[i] == '/' || b[i] == '\\' || b[i] == 0 { return false }
+    }
+    true
+}
+
+// --- Session CRUD ---
+
+priv fn parse_session_value(v: std.json.Value) -> Option<SessionRecord> {
+    let .Some(name) = json_field_str(v, "name") else { return .None }
+    let .Some(start_url) = json_field_str(v, "startUrl") else { return .None }
+    let .Some(sso_region) = json_field_str(v, "ssoRegion") else { return .None }
+    let .Some(default_region) = json_field_str(v, "defaultRegion") else { return .None }
+    let (has_is_china, is_china) = match json_field_bool(v, "isChina") {
+        .Some(c) => (true, c)
+        .None => (false, false)
+    }
+    .Some(SessionRecord {
+        name
+        start_url
+        sso_region
+        default_region
+        has_is_china
+        is_china
+        authenticated: false
+    })
+}
+
+priv fn push_session_json(mut out: std.bytes.Bytes, s: SessionRecord, include_auth: bool) {
+    out.push_bytes(b"{\"name\":")
+    push_json_str(mut out, s.name)
+    out.push_bytes(b",\"startUrl\":")
+    push_json_str(mut out, s.start_url)
+    out.push_bytes(b",\"ssoRegion\":")
+    push_json_str(mut out, s.sso_region)
+    out.push_bytes(b",\"defaultRegion\":")
+    push_json_str(mut out, s.default_region)
+    if s.has_is_china {
+        out.push_bytes(b",\"isChina\":")
+        out.push_str(if s.is_china { "true" } else { "false" })
+    }
+    if include_auth {
+        out.push_bytes(b",\"authenticated\":")
+        out.push_str(if s.authenticated { "true" } else { "false" })
+    }
+    out.push_byte('}')
+}
+
+pub fn get_session(p: CorePaths, name: str) -> Option<SessionRecord> needs { std.sys.Fs } fails { Problem } {
+    let idx_path = session_indexed_path(p, name)
+    if read_json_opt(idx_path)? is .Some(v) {
+        let .Some(s) = parse_session_value(v) else {
+            fail problem(.InvalidJson, "Invalid session record at $idx_path")
+        }
+        if s.name != name {
+            fail problem(.Conflict, "Session name does not match the storage record at $idx_path")
+        }
+        return .Some(s)
+    }
+    if legacy_name_ok(name) {
+        let leg = "${sessions_dir(p)}/${name}.json"
+        if read_json_opt(leg)? is .Some(v) {
+            if parse_session_value(v) is .Some(s) && s.name == name {
+                return .Some(s)
+            }
+        }
+    }
+    .None
+}
+
+priv fn collect_json_files_rec(dir: str, recursive: bool, mut out: Vec<str>) needs { std.sys.Fs } {
+    let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return }
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    for e in entries {
+        let full = "${dir}/${e.name}"
+        if e.name.ends_with(".json") && is_regular_file(full) {
+            out.push(move full)
+        } else if recursive && is_directory(full) {
+            collect_json_files_rec(full, true, mut out)
+        }
+    }
+}
+
+pub fn list_sessions(p: CorePaths) -> Vec<SessionRecord> needs { std.sys.Fs } {
+    let files: Vec<str> = []
+    collect_json_files_rec(sessions_dir(p), true, mut files)
+    let by_name = std.BTreeMap.new<str, SessionRecord>()
+    let idx_prefix = "${sessions_dir(p)}/by-name/"
+    for file in files {
+        let val_res = try read_json_opt(file)
+        if val_res is .Ok(.Some(v)) {
+            if parse_session_value(v) is .Some(s) {
+                let is_indexed = file.starts_with(idx_prefix)
+                if is_indexed || by_name.get_view(s.name).is_none() {
+                    let k = s.name.clone()
+                    by_name.insert(move k, move s)
+                }
+            }
+        }
+    }
+    let out: Vec<SessionRecord> = Vec.with_capacity(by_name.len())
+    by_name.for_each { _, s =>
+        out.push(SessionRecord {
+            name: s.name.clone()
+            start_url: s.start_url.clone()
+            sso_region: s.sso_region.clone()
+            default_region: s.default_region.clone()
+            has_is_china: s.has_is_china
+            is_china: s.is_china
+            authenticated: s.authenticated
+        })
+    }
+    out
+}
+
+// --- Tokens & Role Scope ---
+
+pub fn get_token_with_expired(p: CorePaths, start_url: str) -> Option<TokenRecord> needs { std.sys.Fs } fails { Problem } {
+    let path = token_path(p, start_url)
+    let .Some(v) = read_json_opt(path)? else { return .None }
+    let .Some(tok) = json_field_str(v, "token") else { return .None }
+    let .Some(exp) = json_field_str(v, "expiresAt") else { return .None }
+    let url = json_field_str(v, "startUrl") ?? start_url.clone()
+    if url != start_url {
+        fail problem(.Conflict, "Token URL does not match the storage record at $path")
+    }
+    let (has_sid, sid) = match json_field_str(v, "signInId") {
+        .Some(id) => (true, id)
+        .None => (false, "")
+    }
+    .Some(TokenRecord {
+        token: tok
+        expires_at: exp
+        start_url: url
+        has_sign_in_id: has_sid
+        sign_in_id: sid
+    })
+}
+
+pub fn get_valid_token(p: CorePaths, start_url: str, now_ms: i64) -> Option<TokenRecord> needs { std.sys.Fs } fails { Problem } {
+    let .Some(t) = get_token_with_expired(p, start_url)? else { return .None }
+    if sesh_sso.is_expiration_active(t.expires_at, now_ms) {
+        .Some(t)
+    } else {
+        .None
+    }
+}
+
+pub fn save_token(p: CorePaths, start_url: str, token: str, expires_at_ms: i64) -> TokenRecord needs { std.sys.Fs, std.sys.Random } fails { Problem } {
+    let exp_iso = format_rfc3339_ms(expires_at_ms)
+    let sid = uuid_v4()
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_bytes(b"{\"token\":")
+    push_json_str(mut out, token)
+    out.push_bytes(b",\"expiresAt\":")
+    push_json_str(mut out, exp_iso)
+    out.push_bytes(b",\"startUrl\":")
+    push_json_str(mut out, start_url)
+    out.push_bytes(b",\"signInId\":")
+    push_json_str(mut out, sid)
+    out.push_byte('}')
+    write_atomic_bytes(token_path(p, start_url), out)?
+    TokenRecord {
+        token: token.clone()
+        expires_at: exp_iso
+        start_url: start_url.clone()
+        has_sign_in_id: true
+        sign_in_id: sid
+    }
+}
+
+pub fn remove_token(p: CorePaths, start_url: str) needs { std.sys.Fs } {
+    remove_file_if_exists(token_path(p, start_url))
+}
+
+/// Exact parity with `Token::role_scope` in `crates/sesh-core/src/snapshot/mod.rs` and `crates/sesh-storage`.
+pub fn compute_role_scope(t: TokenRecord, s: SessionRecord) -> str {
+    let buf = std.bytes.Bytes.with_capacity(256)
+    buf.push_byte('[')
+    push_json_str(mut buf, s.start_url)
+    buf.push_byte(',')
+    push_json_str(mut buf, s.sso_region)
+    buf.push_byte(',')
+    if t.has_sign_in_id {
+        push_json_str(mut buf, t.sign_in_id)
+    } else {
+        let norm_exp = match sesh_sso.parse_rfc3339_ms(t.expires_at) {
+            .Some(ms) => format_rfc3339_ms(ms)
+            .None => t.expires_at.clone()
+        }
+        buf.push_byte('[')
+        push_json_str(mut buf, t.token)
+        buf.push_byte(',')
+        push_json_str(mut buf, norm_exp)
+        buf.push_byte(']')
+    }
+    buf.push_byte(']')
+    sha256_hex(buf)
+}
+
+// --- Account Caches ---
+
+/// Streaming zero-DOM parser for `<data_dir>/storage/accounts/by-name/<hash>.json` (huge win on 1,000+ accounts!).
+priv fn parse_account_cache_pull(bytes: [u8]) -> Option<AccountCacheRecord> {
+    let slice: [u8] = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        bytes[3..bytes.len()]
+    } else {
+        bytes
+    }
+    let kb = std.bytes.Bytes.with_capacity(32)
+    let pull = std.json.Pull.new(slice)
+    let accounts: Vec<CachedAccount> = Vec.with_capacity(64)
+    let last_updated: i64 = 0
+    let has_rs = false
+    let rs = ""
+    let ok = try {
+        if !(pull.peek_kind()? is .Object) { return .None }
+        pull.enter_object()?
+        while pull.next_field_key_bytes(mut kb)? is .Some(k) {
+            let tag: u8 = if std.bytes.eq(k, b"accounts") { 1 }
+                else if std.bytes.eq(k, b"lastUpdated") { 2 }
+                else if std.bytes.eq(k, b"roleScope") { 3 }
+                else { 0 }
+            if tag == 1 && pull.peek_kind()? is .Array {
+                pull.enter_array()?
+                while pull.next_elem_kind()? is .Some(ek) {
+                    if ek is .Object {
+                        pull.enter_object()?
+                        let aid = ""
+                        let aname = ""
+                        let roles: Vec<str> = []
+                        let loaded = false
+                        while pull.next_field_key_bytes(mut kb)? is .Some(ak) {
+                            let atag: u8 = if std.bytes.eq(ak, b"accountId") { 1 }
+                                else if std.bytes.eq(ak, b"name") { 2 }
+                                else if std.bytes.eq(ak, b"roles") { 3 }
+                                else if std.bytes.eq(ak, b"rolesLoaded") { 4 }
+                                else { 0 }
+                            if atag == 1 && pull.peek_kind()? is .Str {
+                                aid = pull.read_str()?
+                            } else if atag == 2 && pull.peek_kind()? is .Str {
+                                aname = pull.read_str()?
+                            } else if atag == 3 && pull.peek_kind()? is .Array {
+                                pull.enter_array()?
+                                while pull.next_elem_kind()? is .Some(rek) {
+                                    if rek is .Str {
+                                        roles.push(pull.read_str()?)
+                                    } else {
+                                        pull.skip_value()?
+                                    }
+                                }
+                            } else if atag == 4 && pull.peek_kind()? is .Bool {
+                                loaded = pull.read_bool()?
+                            } else {
+                                pull.skip_value()?
+                            }
+                        }
+                        if aid.len() > 0 {
+                            accounts.push(CachedAccount {
+                                account_id: aid
+                                name: aname
+                                roles
+                                roles_loaded: loaded
+                            })
+                        }
+                    } else {
+                        pull.skip_value()?
+                    }
+                }
+            } else if tag == 2 && pull.peek_kind()? is .Number {
+                last_updated = pull.read_i64()?
+            } else if tag == 3 && pull.peek_kind()? is .Str {
+                rs = pull.read_str()?
+                has_rs = true
+            } else {
+                pull.skip_value()?
+            }
+        }
+        true
+    } catch {
+        std.json.Bad { .. } => false
+    }
+    if !ok { return .None }
+    .Some(AccountCacheRecord {
+        accounts
+        last_updated
+        has_role_scope: has_rs
+        role_scope: rs
+    })
+}
+
+pub fn get_account_cache(p: CorePaths, name: str) -> Option<AccountCacheRecord> needs { std.sys.Fs } {
+    let idx = account_cache_indexed_path(p, name)
+    if (try read_file_opt(idx)) is .Ok(.Some(bytes)) {
+        return parse_account_cache_pull(bytes)
+    }
+    if legacy_name_ok(name) {
+        let leg_sess = "${sessions_dir(p)}/${name}.json"
+        if (try read_json_opt(leg_sess)) is .Ok(.Some(sv)) {
+            if parse_session_value(sv) is .Some(s) && s.name == name {
+                let leg_cache = "${storage_dir(p)}/accounts/${name}.json"
+                if (try read_file_opt(leg_cache)) is .Ok(.Some(cbytes)) {
+                    return parse_account_cache_pull(cbytes)
+                }
+            }
+        }
+    }
+    .None
+}
+
+pub fn save_account_cache(p: CorePaths, name: str, cache: AccountCacheRecord) needs { std.sys.Fs } fails { Problem } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_bytes(b"{\"accounts\":[")
+    for i in 0..cache.accounts.len() {
+        if i > 0 { out.push_byte(',') }
+        let a = cache.accounts[i]
+        out.push_bytes(b"{\"accountId\":")
+        push_json_str(mut out, a.account_id)
+        out.push_bytes(b",\"name\":")
+        push_json_str(mut out, a.name)
+        out.push_bytes(b",\"roles\":")
+        push_json_str_list(mut out, a.roles)
+        out.push_bytes(b",\"rolesLoaded\":")
+        out.push_str(if a.roles_loaded { "true" } else { "false" })
+        out.push_byte('}')
+    }
+    out.push_bytes(b"],\"lastUpdated\":")
+    push_json_i64(mut out, cache.last_updated)
+    if cache.has_role_scope {
+        out.push_bytes(b",\"roleScope\":")
+        push_json_str(mut out, cache.role_scope)
+    }
+    out.push_byte('}')
+    write_atomic_bytes(account_cache_indexed_path(p, name), out)?
+}
+
+// --- Preferences (StringMap / Nested StringMap / Layout / LastSelected) ---
+
+priv fn parse_str_map_val(v: std.json.Value) -> std.BTreeMap<str, str> {
+    let m = std.BTreeMap.new<str, str>()
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                if json_as_str(values[i]) is .Some(s) {
+                    m.insert(keys[i].clone(), move s)
+                }
+            }
+        }
+        _ => ()
+    }
+    m
+}
+
+priv fn read_pref_val_tolerant(p: CorePaths, key: str) -> Option<std.json.Value> needs { std.sys.Fs } {
+    match (try read_json_opt(pref_path(p, key))) {
+        .Ok(opt) => opt
+        .Err(_) => .None
+    }
+}
+
+pub fn get_last_session(p: CorePaths) -> Option<str> needs { std.sys.Fs } {
+    let .Some(v) = read_pref_val_tolerant(p, "last-session") else { return .None }
+    json_field_str(v, "session")
+}
+
+pub fn set_last_session(p: CorePaths, session: str) needs { std.sys.Fs } fails { Problem } {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_bytes(b"{\"session\":")
+    push_json_str(mut out, session)
+    out.push_byte('}')
+    write_atomic_bytes(pref_path(p, "last-session"), out)?
+}
+
+pub fn get_last_selected(p: CorePaths) -> LastSelectedRecord needs { std.sys.Fs } {
+    let rec = LastSelectedRecord {
+        has_session: false, session: "",
+        has_account: false, account: "",
+        has_role: false, role: "",
+    }
+    let .Some(v) = read_pref_val_tolerant(p, "last-selected") else { return rec }
+    if json_field_str(v, "session") is .Some(s) { rec.has_session = true; rec.session = s }
+    if json_field_str(v, "account") is .Some(a) { rec.has_account = true; rec.account = a }
+    if json_field_str(v, "role") is .Some(r) { rec.has_role = true; rec.role = r }
+    rec
+}
+
+pub fn get_last_accounts(p: CorePaths) -> std.BTreeMap<str, str> needs { std.sys.Fs } {
+    match read_pref_val_tolerant(p, "last-accounts") {
+        .Some(v) => parse_str_map_val(v)
+        .None => std.BTreeMap.new<str, str>()
+    }
+}
+
+pub fn set_last_account(p: CorePaths, session: str, account_id: str) needs { std.sys.Fs } fails { Problem } {
+    let m = get_last_accounts(p)
+    m.insert(session.clone(), account_id.clone())
+    let out = std.bytes.Bytes.with_capacity(128)
+    push_json_str_map(mut out, m)
+    write_atomic_bytes(pref_path(p, "last-accounts"), out)?
+}
+
+priv fn read_nested_session_str_maps(p: CorePaths, key: str) -> std.BTreeMap<str, std.BTreeMap<str, str>> needs { std.sys.Fs } {
+    let top = std.BTreeMap.new<str, std.BTreeMap<str, str>>()
+    let .Some(v) = read_pref_val_tolerant(p, key) else { return top }
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                top.insert(keys[i].clone(), parse_str_map_val(values[i]))
+            }
+        }
+        _ => ()
+    }
+    top
+}
+
+priv fn write_nested_session_str_maps(p: CorePaths, key: str, top: std.BTreeMap<str, std.BTreeMap<str, str>>) needs { std.sys.Fs } fails { Problem } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    let first = true
+    top.for_each { k, inner =>
+        if !first { out.push_byte(',') }
+        push_json_str(mut out, k)
+        out.push_byte(':')
+        push_json_str_map(mut out, inner)
+        first = false
+    }
+    out.push_byte('}')
+    write_atomic_bytes(pref_path(p, key), out)?
+}
+
+pub fn set_session_account_pref(p: CorePaths, key: str, session: str, account_id: str, val: str) needs { std.sys.Fs } fails { Problem } {
+    let top = read_nested_session_str_maps(p, key)
+    let inner = match top.remove(session) {
+        .Some(m) => move m
+        .None => std.BTreeMap.new<str, str>()
+    }
+    if val.len() == 0 {
+        let _ = inner.remove(account_id)
+    } else {
+        inner.insert(account_id.clone(), val.clone())
+    }
+    if inner.len() > 0 {
+        top.insert(session.clone(), move inner)
+    }
+    write_nested_session_str_maps(p, key, top)?
+}
+
+pub fn get_session_account_pref_map(p: CorePaths, key: str, session: str) -> std.BTreeMap<str, str> needs { std.sys.Fs } {
+    let top = read_nested_session_str_maps(p, key)
+    match top.remove(session) {
+        .Some(m) => move m
+        .None => std.BTreeMap.new<str, str>()
+    }
+}
+
+priv fn read_profile_names_all(p: CorePaths) -> std.BTreeMap<str, std.BTreeMap<str, std.BTreeMap<str, str>>> needs { std.sys.Fs } {
+    let top = std.BTreeMap.new<str, std.BTreeMap<str, std.BTreeMap<str, str>>>()
+    let .Some(v) = read_pref_val_tolerant(p, "profile-names") else { return top }
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let s_map = std.BTreeMap.new<str, std.BTreeMap<str, str>>()
+                match values[i] {
+                    std.json.Value.Object { keys: akeys, values: avals } => {
+                        for j in 0..akeys.len() {
+                            s_map.insert(akeys[j].clone(), parse_str_map_val(avals[j]))
+                        }
+                    }
+                    _ => ()
+                }
+                top.insert(keys[i].clone(), move s_map)
+            }
+        }
+        _ => ()
+    }
+    top
+}
+
+priv fn write_profile_names_all(p: CorePaths, top: std.BTreeMap<str, std.BTreeMap<str, std.BTreeMap<str, str>>>) needs { std.sys.Fs } fails { Problem } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    let first_s = true
+    top.for_each { sk, amap =>
+        if !first_s { out.push_byte(',') }
+        push_json_str(mut out, sk)
+        out.push_bytes(b":{")
+        let first_a = true
+        amap.for_each { ak, rmap =>
+            if !first_a { out.push_byte(',') }
+            push_json_str(mut out, ak)
+            out.push_byte(':')
+            push_json_str_map(mut out, rmap)
+            first_a = false
+        }
+        out.push_byte('}')
+        first_s = false
+    }
+    out.push_byte('}')
+    write_atomic_bytes(pref_path(p, "profile-names"), out)?
+}
+
+pub fn set_profile_name(p: CorePaths, session: str, account_name: str, role: str, profile: str) needs { std.sys.Fs } fails { Problem } {
+    let top = read_profile_names_all(p)
+    let amap = match top.remove(session) {
+        .Some(m) => move m
+        .None => std.BTreeMap.new<str, std.BTreeMap<str, str>>()
+    }
+    let rmap = match amap.remove(account_name) {
+        .Some(m) => move m
+        .None => std.BTreeMap.new<str, str>()
+    }
+    if profile.len() == 0 {
+        let _ = rmap.remove(role)
+    } else {
+        rmap.insert(role.clone(), profile.clone())
+    }
+    if rmap.len() > 0 { amap.insert(account_name.clone(), move rmap) }
+    if amap.len() > 0 { top.insert(session.clone(), move amap) }
+    write_profile_names_all(p, top)?
+}
+
+pub fn get_configured_profile_name(p: CorePaths, session: str, account_name: str, role: str) -> Option<str> needs { std.sys.Fs } {
+    let top = read_profile_names_all(p)
+    let .Some(amap) = top.get_view(session) else { return .None }
+    let .Some(rmap) = amap.get_view(account_name) else { return .None }
+    match rmap.get_view(role) {
+        .Some(v) => .Some(v.to_owned())
+        .None => .None
+    }
+}
+
+// --- Account Layout ---
+
+priv fn parse_layout_val(v: std.json.Value) -> AccountLayoutRecord {
+    let rec = empty_layout()
+    if json_obj_get(v, "pinned") is .Some(pv) {
+        if pv is std.json.Value.List { items } {
+            for i in 0..items.len() {
+                if json_as_str(items[i]) is .Some(s) { rec.pinned.push(move s) }
+            }
+        }
+    }
+    if json_obj_get(v, "groups") is .Some(gv) {
+        rec.groups = parse_str_map_val(gv)
+    }
+    if json_obj_get(v, "collapsed") is .Some(cv) {
+        if cv is std.json.Value.List { items } {
+            for i in 0..items.len() {
+                if json_as_str(items[i]) is .Some(s) { rec.collapsed.push(move s) }
+            }
+        }
+    }
+    if json_field_bool(v, "favoritesCollapsed") is .Some(fc) {
+        rec.has_favorites_collapsed = true
+        rec.favorites_collapsed = fc
+    }
+    rec
+}
+
+pub fn push_layout_json(mut out: std.bytes.Bytes, l: AccountLayoutRecord) {
+    out.push_bytes(b"{\"pinned\":")
+    push_json_str_list(mut out, l.pinned)
+    out.push_bytes(b",\"groups\":")
+    push_json_str_map(mut out, l.groups)
+    out.push_bytes(b",\"collapsed\":")
+    push_json_str_list(mut out, l.collapsed)
+    if l.has_favorites_collapsed {
+        out.push_bytes(b",\"favoritesCollapsed\":")
+        out.push_str(if l.favorites_collapsed { "true" } else { "false" })
+    }
+    out.push_byte('}')
+}
+
+pub fn encode_layout_json(l: AccountLayoutRecord) -> str {
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_layout_json(mut out, l)
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+}
+
+priv fn read_layouts_all(p: CorePaths) -> std.BTreeMap<str, AccountLayoutRecord> needs { std.sys.Fs } {
+    let top = std.BTreeMap.new<str, AccountLayoutRecord>()
+    let .Some(v) = read_pref_val_tolerant(p, "account-layout") else { return top }
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                top.insert(keys[i].clone(), parse_layout_val(values[i]))
+            }
+        }
+        _ => ()
+    }
+    top
+}
+
+priv fn write_layouts_all(p: CorePaths, top: std.BTreeMap<str, AccountLayoutRecord>) needs { std.sys.Fs } fails { Problem } {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    let first = true
+    top.for_each { k, l =>
+        if !first { out.push_byte(',') }
+        push_json_str(mut out, k)
+        out.push_byte(':')
+        push_layout_json(mut out, l)
+        first = false
+    }
+    out.push_byte('}')
+    write_atomic_bytes(pref_path(p, "account-layout"), out)?
+}
+
+pub fn update_layout_pin(p: CorePaths, session: str, account_id: str, pinned: bool) -> AccountLayoutRecord needs { std.sys.Fs } fails { Problem } {
+    let top = read_layouts_all(p)
+    let lay = match top.remove(session) { .Some(l) => move l, .None => empty_layout() }
+    let next_pinned: Vec<str> = Vec.with_capacity(lay.pinned.len() + 1)
+    for id in lay.pinned {
+        if id != account_id { next_pinned.push(id.clone()) }
+    }
+    if pinned { next_pinned.push(account_id.clone()) }
+    lay.pinned = move next_pinned
+    let copy_json = encode_layout_json(lay)
+    top.insert(session.clone(), move lay)
+    write_layouts_all(p, top)?
+    parse_layout_val(parse_json_value(copy_json)?)
+}
+
+pub fn update_layout_set_group(p: CorePaths, session: str, account_id: str, group: str) -> AccountLayoutRecord needs { std.sys.Fs } fails { Problem } {
+    if group.len() > 0 { validate_group_name(group)? }
+    let top = read_layouts_all(p)
+    let lay = match top.remove(session) { .Some(l) => move l, .None => empty_layout() }
+    if group.len() == 0 {
+        let _ = lay.groups.remove(account_id)
+    } else {
+        lay.groups.insert(account_id.clone(), group.clone())
+    }
+    let copy_json = encode_layout_json(lay)
+    top.insert(session.clone(), move lay)
+    write_layouts_all(p, top)?
+    parse_layout_val(parse_json_value(copy_json)?)
+}
+
+pub fn update_layout_rename_group(p: CorePaths, session: str, group: str, renamed: str) -> AccountLayoutRecord needs { std.sys.Fs } fails { Problem } {
+    validate_group_name(renamed)?
+    let top = read_layouts_all(p)
+    let lay = match top.remove(session) { .Some(l) => move l, .None => empty_layout() }
+    let next_groups = std.BTreeMap.new<str, str>()
+    lay.groups.for_each { gk, gv =>
+        let nv = if gv == group { renamed.clone() } else { gv.clone() }
+        next_groups.insert(gk.clone(), move nv)
+    }
+    lay.groups = move next_groups
+    let next_col: Vec<str> = []
+    for c in lay.collapsed {
+        let val = if c == group { renamed.clone() } else { c.clone() }
+        if !next_col.contains(val) { next_col.push(move val) }
+    }
+    lay.collapsed = move next_col
+    let copy_json = encode_layout_json(lay)
+    top.insert(session.clone(), move lay)
+    write_layouts_all(p, top)?
+    parse_layout_val(parse_json_value(copy_json)?)
+}
+
+pub fn update_layout_remove_group(p: CorePaths, session: str, group: str) -> AccountLayoutRecord needs { std.sys.Fs } fails { Problem } {
+    let top = read_layouts_all(p)
+    let lay = match top.remove(session) { .Some(l) => move l, .None => empty_layout() }
+    let next_groups = std.BTreeMap.new<str, str>()
+    lay.groups.for_each { gk, gv =>
+        if gv != group {
+            next_groups.insert(gk.clone(), gv.clone())
+        }
+    }
+    lay.groups = move next_groups
+    let next_col: Vec<str> = []
+    for c in lay.collapsed {
+        if c != group { next_col.push(c.clone()) }
+    }
+    lay.collapsed = move next_col
+    let copy_json = encode_layout_json(lay)
+    top.insert(session.clone(), move lay)
+    write_layouts_all(p, top)?
+    parse_layout_val(parse_json_value(copy_json)?)
+}
+
+pub fn update_layout_collapse_group(p: CorePaths, session: str, group: str, collapsed: bool) -> AccountLayoutRecord needs { std.sys.Fs } fails { Problem } {
+    if group.len() > 0 { validate_group_name(group)? }
+    let top = read_layouts_all(p)
+    let lay = match top.remove(session) { .Some(l) => move l, .None => empty_layout() }
+    let next_col: Vec<str> = []
+    for c in lay.collapsed {
+        if c != group { next_col.push(c.clone()) }
+    }
+    if collapsed { next_col.push(group.clone()) }
+    lay.collapsed = move next_col
+    let copy_json = encode_layout_json(lay)
+    top.insert(session.clone(), move lay)
+    write_layouts_all(p, top)?
+    parse_layout_val(parse_json_value(copy_json)?)
+}
+
+// --- Session Save / Create / Rename / Remove (including full preference & credential migration) ---
+
+priv fn rename_key_in_pref_map(p: CorePaths, key: str, from: str, to: str) needs { std.sys.Fs } fails { Problem } {
+    if key == "last-accounts" {
+        let m = get_last_accounts(p)
+        if m.remove(from) is .Some(v) {
+            m.insert(to.clone(), move v)
+            let out = std.bytes.Bytes.with_capacity(128)
+            push_json_str_map(mut out, m)
+            write_atomic_bytes(pref_path(p, key), out)?
+        }
+        return
+    }
+    if key == "profile-names" {
+        let top = read_profile_names_all(p)
+        if top.remove(from) is .Some(v) {
+            top.insert(to.clone(), move v)
+            write_profile_names_all(p, top)?
+        }
+        return
+    }
+    if key == "account-layout" {
+        let top = read_layouts_all(p)
+        if top.remove(from) is .Some(v) {
+            top.insert(to.clone(), move v)
+            write_layouts_all(p, top)?
+        }
+        return
+    }
+    let top = read_nested_session_str_maps(p, key)
+    if top.remove(from) is .Some(v) {
+        top.insert(to.clone(), move v)
+        write_nested_session_str_maps(p, key, top)?
+    }
+}
+
+pub fn save_session(
+    p: CorePaths,
+    session: SessionRecord,
+    creating: bool,
+    has_original: bool,
+    original_name: str,
+) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    validate_session_name(session.name)?
+    validate_start_url(session.start_url)?
+    validate_aws_region_strict(session.sso_region)?
+    validate_aws_region_strict(session.default_region)?
+
+    if creating {
+        if get_session(p, session.name)?.is_some() {
+            fail problem(.Conflict, "A session with this name already exists: ${session.name}")
+        }
+    }
+
+    let renaming = !creating && has_original && original_name != session.name
+    if renaming {
+        if get_session(p, original_name)?.is_none() {
+            fail problem(.NotFound, "SSO session not found: $original_name")
+        }
+        if get_session(p, session.name)?.is_some() {
+            fail problem(.Conflict, "A session with this name already exists: ${session.name}")
+        }
+    }
+
+    let out = std.bytes.Bytes.with_capacity(256)
+    push_session_json(mut out, session, false)
+    write_atomic_bytes(session_indexed_path(p, session.name), out)?
+
+    if renaming {
+        if get_account_cache(p, original_name) is .Some(cache) {
+            save_account_cache(p, session.name, cache)?
+        }
+        let pref_keys: [str; 6] = [
+            "last-accounts", "last-profiles", "profile-names",
+            "preferred-roles", "preferred-regions", "account-layout",
+        ]
+        for pk in pref_keys {
+            rename_key_in_pref_map(p, pk, original_name, session.name)?
+        }
+        rename_credential_tracking_session(p, original_name, session.name)?
+        remove_session_files(p, original_name)
+        remove_file_if_exists(account_cache_indexed_path(p, original_name))
+    } else if legacy_name_ok(session.name) {
+        let leg = "${sessions_dir(p)}/${session.name}.json"
+        if (try read_json_opt(leg)) is .Ok(.Some(v)) {
+            if parse_session_value(v) is .Some(s) && s.name == session.name {
+                remove_file_if_exists(leg)
+            }
+        }
+    }
+}
+
+priv fn remove_session_files(p: CorePaths, name: str) needs { std.sys.Fs } {
+    remove_file_if_exists(session_indexed_path(p, name))
+    if legacy_name_ok(name) {
+        let leg = "${sessions_dir(p)}/${name}.json"
+        if (try read_json_opt(leg)) is .Ok(.Some(v)) {
+            if parse_session_value(v) is .Some(s) && s.name == name {
+                remove_file_if_exists(leg)
+            }
+        }
+    }
+}
+
+pub fn remove_session(p: CorePaths, name: str) needs { std.sys.Fs } fails { Problem } {
+    if get_session(p, name)?.is_none() {
+        fail problem(.NotFound, "SSO session not found: $name")
+    }
+    remove_session_files(p, name)
+}
+
+// --- Access Sets (`<config_dir>/profile-groups/group-<name>.json`) ---
+
+pub fn validate_access_set_name(name: str) fails { Problem } {
+    if !is_valid_lowercase_alias(name) {
+        fail problem(.InvalidInput, "Access set names may use lowercase letters, digits, hyphens and underscores (up to 128 characters)")
+    }
+}
+
+pub fn validate_access_profile(prof: AccessProfileRecord) fails { Problem } {
+    if !is_valid_alias(prof.alias) {
+        fail problem(.InvalidInput, "Profile aliases may use letters, digits, hyphens and underscores (up to 128 characters)")
+    }
+    if eq_ascii_ci(prof.alias, b"default") || prof.alias == "__proto__" {
+        fail problem(.InvalidInput, "Reserved profile alias: ${prof.alias}")
+    }
+    if sesh_sso.trim_ini_bytes(prof.session_name).len() == 0 {
+        fail problem(.InvalidInput, "Profile ${prof.alias} requires an SSO session name")
+    }
+    if !is_valid_account_id(prof.account_id) {
+        fail problem(.InvalidInput, "Profile ${prof.alias} requires a 12-digit AWS account ID")
+    }
+    if !is_valid_role_name(prof.role_name) {
+        fail problem(.InvalidInput, "Profile ${prof.alias} requires a valid IAM role name")
+    }
+}
+
+priv fn parse_access_set_file(dir: str, filename: str) -> AccessSetRecord needs { std.sys.Fs } fails { Problem } {
+    let full = "${dir}/${filename}"
+    let .Some(v) = read_json_opt(full)? else {
+        fail problem(.NotFound, "Invalid access set file: $filename")
+    }
+    let .Some(name) = json_field_str(v, "name") else {
+        fail problem(.InvalidInput, "Invalid access set file: $filename")
+    }
+    validate_access_set_name(name)?
+    if filename != "group-${name}.json" {
+        fail problem(.InvalidInput, "Invalid access set file: $filename")
+    }
+    let .Some(pv) = json_obj_get(v, "profiles") else {
+        fail problem(.InvalidInput, "Invalid access set file: $filename")
+    }
+    let profiles: Vec<AccessProfileRecord> = []
+    let seen_aliases: Vec<str> = []
+    match pv {
+        std.json.Value.List { items } => {
+            for idx in 0..items.len() {
+                let item = items[idx]
+                let inv = "A profile requires an alias, SSO session name, account ID and role name"
+                let .Some(alias) = json_field_str(item, "alias") else { fail problem(.InvalidInput, inv) }
+                let .Some(sname) = json_field_str(item, "sessionName") else { fail problem(.InvalidInput, inv) }
+                let .Some(aid) = json_field_str(item, "accountId") else { fail problem(.InvalidInput, inv) }
+                let .Some(rname) = json_field_str(item, "roleName") else { fail problem(.InvalidInput, inv) }
+                let rec = AccessProfileRecord {
+                    alias
+                    session_name: sname
+                    account_id: aid
+                    role_name: rname
+                    has_account_name: false
+                    account_name: ""
+                }
+                validate_access_profile(rec)?
+                if seen_aliases.contains(rec.alias) {
+                    fail problem(.InvalidInput, "Duplicate profile alias: ${rec.alias}")
+                }
+                seen_aliases.push(rec.alias.clone())
+                profiles.push(move rec)
+            }
+        }
+        _ => fail problem(.InvalidInput, "At least one profile is required")
+    }
+    AccessSetRecord { name, profiles }
+}
+
+priv fn hydrate_access_set_names(p: CorePaths, mut set: AccessSetRecord) needs { std.sys.Fs } {
+    for i in 0..set.profiles.len() {
+        let sname = set.profiles[i].session_name
+        let aid = set.profiles[i].account_id
+        if get_account_cache(p, sname) is .Some(cache) {
+            for acct in cache.accounts {
+                if acct.account_id == aid && acct.name.len() > 0 {
+                    set.profiles[i].has_account_name = true
+                    set.profiles[i].account_name = acct.name.clone()
+                    break
+                }
+            }
+        }
+    }
+}
+
+pub fn list_access_sets(p: CorePaths) -> Vec<AccessSetRecord> needs { std.sys.Fs } fails { Problem } {
+    let dir = access_sets_dir(p)
+    let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return [] }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail problem(.Io, "Reading $dir")
+    }
+    let files: Vec<str> = []
+    for e in entries {
+        if e.name.starts_with("group-") && e.name.ends_with(".json") {
+            files.push(e.name.clone())
+        }
+    }
+    files.sort()
+    let sets: Vec<AccessSetRecord> = Vec.with_capacity(files.len())
+    for f in files {
+        let s = parse_access_set_file(dir, f)?
+        hydrate_access_set_names(p, mut s)
+        sets.push(move s)
+    }
+    sets
+}
+
+pub fn get_access_set(p: CorePaths, name: str) -> Option<AccessSetRecord> needs { std.sys.Fs } fails { Problem } {
+    validate_access_set_name(name)?
+    let dir = access_sets_dir(p)
+    let fname = "group-${name}.json"
+    let full = "${dir}/${fname}"
+    let exists = try { std.sys.Fs.exists(full)? } catch { std.sys.IoError { .. } => false }
+    if !exists { return .None }
+    let s = parse_access_set_file(dir, fname)?
+    hydrate_access_set_names(p, mut s)
+    .Some(move s)
+}
+
+pub fn push_access_set_json(mut out: std.bytes.Bytes, s: AccessSetRecord, include_account_name: bool) {
+    out.push_bytes(b"{\"name\":")
+    push_json_str(mut out, s.name)
+    out.push_bytes(b",\"profiles\":[")
+    for i in 0..s.profiles.len() {
+        if i > 0 { out.push_byte(',') }
+        let pr = s.profiles[i]
+        out.push_bytes(b"{\"alias\":")
+        push_json_str(mut out, pr.alias)
+        out.push_bytes(b",\"sessionName\":")
+        push_json_str(mut out, pr.session_name)
+        out.push_bytes(b",\"accountId\":")
+        push_json_str(mut out, pr.account_id)
+        out.push_bytes(b",\"roleName\":")
+        push_json_str(mut out, pr.role_name)
+        if include_account_name && pr.has_account_name {
+            out.push_bytes(b",\"accountName\":")
+            push_json_str(mut out, pr.account_name)
+        }
+        out.push_byte('}')
+    }
+    out.push_bytes(b"]}")
+}
+
+pub fn save_access_set(
+    p: CorePaths,
+    name: str,
+    move profiles: Vec<AccessProfileRecord>,
+    has_original: bool,
+    original_name: str,
+) -> AccessSetRecord needs { std.sys.Fs } fails { Problem } {
+    validate_access_set_name(name)?
+    let seen: Vec<str> = []
+    for pr in profiles {
+        validate_access_profile(pr)?
+        if seen.contains(pr.alias) {
+            fail problem(.InvalidInput, "Duplicate profile alias: ${pr.alias}")
+        }
+        seen.push(pr.alias.clone())
+        let .Some(sess) = get_session(p, pr.session_name)? else {
+            fail problem(.NotFound, "SSO session not found: ${pr.session_name}")
+        }
+        validate_aws_region_strict(sess.default_region)?
+    }
+    let dir = access_sets_dir(p)
+    let dest = "${dir}/group-${name}.json"
+    if !has_original {
+        if (try { std.sys.Fs.exists(dest)? } catch { std.sys.IoError { .. } => false }) {
+            fail problem(.Conflict, "An access set named $name already exists")
+        }
+    } else if original_name != name {
+        if (try { std.sys.Fs.exists(dest)? } catch { std.sys.IoError { .. } => false }) {
+            fail problem(.Conflict, "An access set named $name already exists")
+        }
+    }
+    let set = AccessSetRecord { name: name.clone(), profiles }
+    let buf = std.bytes.Bytes.with_capacity(256)
+    push_access_set_json(mut buf, set, false)
+    write_atomic_bytes(dest, buf)?
+    if has_original && original_name != name {
+        remove_file_if_exists("${dir}/group-${original_name}.json")
+    }
+    hydrate_access_set_names(p, mut set)
+    set
+}
+
+pub fn remove_access_set(p: CorePaths, name: str) needs { std.sys.Fs } fails { Problem } {
+    validate_access_set_name(name)?
+    let path = "${access_sets_dir(p)}/group-${name}.json"
+    if !(try { std.sys.Fs.exists(path)? } catch { std.sys.IoError { .. } => false }) {
+        fail problem(.NotFound, "Access set not found: $name")
+    }
+    remove_file_if_exists(path)
+}
+
+// --- Credential State & `~/.aws/credentials` ---
+
+priv fn parse_active_cred_val(v: std.json.Value) -> Option<ActiveCredentialRecord> {
+    let .Some(profile_name) = json_field_str(v, "profileName") else { return .None }
+    let .Some(session_name) = json_field_str(v, "sessionName") else { return .None }
+    let .Some(account_id) = json_field_str(v, "accountId") else { return .None }
+    let account_name = json_field_str(v, "accountName") ?? ""
+    let .Some(role_name) = json_field_str(v, "roleName") else { return .None }
+    let .Some(expiration) = json_field_str(v, "expiration") else { return .None }
+    let is_default = json_field_bool(v, "isDefault") ?? false
+    let (has_region, aws_region) = match json_field_str(v, "region") {
+        .Some(r) => (true, r)
+        .None => (false, "")
+    }
+    let (has_act, act) = match json_field_str(v, "activationId") {
+        .Some(a) => (true, a)
+        .None => (false, "")
+    }
+    .Some(ActiveCredentialRecord {
+        profile_name
+        session_name
+        account_id
+        account_name
+        role_name
+        expiration
+        is_default
+        has_region
+        aws_region
+        has_activation_id: has_act
+        activation_id: act
+    })
+}
+
+priv fn parse_prev_cred_val(v: std.json.Value) -> Option<PreviousCredentialRecord> {
+    let .Some(profile_name) = json_field_str(v, "profileName") else { return .None }
+    let .Some(session_name) = json_field_str(v, "sessionName") else { return .None }
+    let .Some(account_id) = json_field_str(v, "accountId") else { return .None }
+    let account_name = json_field_str(v, "accountName") ?? ""
+    let .Some(role_name) = json_field_str(v, "roleName") else { return .None }
+    let set_at = json_field_str(v, "setAt") ?? ""
+    let (has_region, aws_region) = match json_field_str(v, "region") {
+        .Some(r) => (true, r)
+        .None => (false, "")
+    }
+    .Some(PreviousCredentialRecord {
+        profile_name
+        session_name
+        account_id
+        account_name
+        role_name
+        set_at
+        has_region
+        aws_region
+    })
+}
+
+pub fn push_active_cred_json(mut out: std.bytes.Bytes, c: ActiveCredentialRecord, include_activation_id: bool) {
+    out.push_bytes(b"{\"profileName\":")
+    push_json_str(mut out, c.profile_name)
+    out.push_bytes(b",\"accountId\":")
+    push_json_str(mut out, c.account_id)
+    out.push_bytes(b",\"accountName\":")
+    push_json_str(mut out, c.account_name)
+    out.push_bytes(b",\"roleName\":")
+    push_json_str(mut out, c.role_name)
+    out.push_bytes(b",\"sessionName\":")
+    push_json_str(mut out, c.session_name)
+    out.push_bytes(b",\"expiration\":")
+    push_json_str(mut out, c.expiration)
+    out.push_bytes(b",\"isDefault\":")
+    out.push_str(if c.is_default { "true" } else { "false" })
+    if c.has_region {
+        out.push_bytes(b",\"region\":")
+        push_json_str(mut out, c.aws_region)
+    }
+    if include_activation_id && c.has_activation_id {
+        out.push_bytes(b",\"activationId\":")
+        push_json_str(mut out, c.activation_id)
+    }
+    out.push_byte('}')
+}
+
+priv fn push_prev_cred_json(mut out: std.bytes.Bytes, c: PreviousCredentialRecord) {
+    out.push_bytes(b"{\"profileName\":")
+    push_json_str(mut out, c.profile_name)
+    out.push_bytes(b",\"sessionName\":")
+    push_json_str(mut out, c.session_name)
+    out.push_bytes(b",\"accountId\":")
+    push_json_str(mut out, c.account_id)
+    out.push_bytes(b",\"accountName\":")
+    push_json_str(mut out, c.account_name)
+    out.push_bytes(b",\"roleName\":")
+    push_json_str(mut out, c.role_name)
+    out.push_bytes(b",\"setAt\":")
+    push_json_str(mut out, c.set_at)
+    if c.has_region {
+        out.push_bytes(b",\"region\":")
+        push_json_str(mut out, c.aws_region)
+    }
+    out.push_byte('}')
+}
+
+pub fn read_credential_state(p: CorePaths, now_ms: i64) -> CredentialStateRecord needs { std.sys.Fs } fails { Problem } {
+    let st = empty_cred_state()
+    let .Some(val) = read_json_opt(cred_active_path(p))? else { return st }
+    let legacy = false
+    match val {
+        std.json.Value.List { items } => {
+            legacy = true
+            for idx in 0..items.len() {
+                let it = items[idx]
+                if parse_active_cred_val(it) is .Some(c) {
+                    if sesh_sso.is_expiration_active(c.expiration, now_ms) {
+                        st.active.push(move c)
+                    }
+                }
+            }
+        }
+        std.json.Value.Object { .. } => {
+            let .Some(av) = json_obj_get(val, "active") else {
+                fail problem(.InvalidJson, "Invalid active credential tracking state")
+            }
+            match av {
+                std.json.Value.List { items } => {
+                    for idx in 0..items.len() {
+                        let it = items[idx]
+                        let .Some(c) = parse_active_cred_val(it) else {
+                            fail problem(.InvalidJson, "Invalid active credential record")
+                        }
+                        if sesh_sso.is_expiration_active(c.expiration, now_ms) {
+                            st.active.push(move c)
+                        }
+                    }
+                }
+                _ => fail problem(.InvalidJson, "Invalid active credential tracking state")
+            }
+            if json_obj_get(val, "selection") is .Some(sel) {
+                if json_field_str(sel, "kind") is .Some(kind) {
+                    if kind == "single" {
+                        let act_id = json_field_str(sel, "activationId") ?? ""
+                        let matched = for ac in st.active {
+                            if ac.has_activation_id && ac.activation_id == act_id { break true }
+                        } else { false }
+                        if matched {
+                            if json_obj_get(sel, "credential") is .Some(cv) {
+                                if parse_prev_cred_val(cv) is .Some(pc) {
+                                    st.has_single_selection = true
+                                    st.single_activation_id = act_id
+                                    st.single_cred = move pc
+                                }
+                            }
+                        }
+                    } else if kind == "access-set" {
+                        st.has_access_set_selection = true
+                        st.access_set_activation_id = json_field_str(sel, "activationId") ?? ""
+                        st.access_set_name = json_field_str(sel, "name") ?? ""
+                        st.access_set_at = json_field_str(sel, "setAt") ?? ""
+                        if json_obj_get(sel, "profiles") is .Some(pv) {
+                            if pv is std.json.Value.List { items } {
+                                for idx in 0..items.len() {
+                                    if parse_active_cred_val(items[idx]) is .Some(c) {
+                                        st.access_set_profiles.push(move c)
+                                    }
+                                }
+                            }
+                        }
+                    } else if kind == "profiles" {
+                        st.has_profiles_selection = true
+                    }
+                }
+            }
+        }
+        _ => fail problem(.InvalidJson, "Invalid active credential tracking state")
+    }
+    if legacy {
+        if (try read_json_opt(cred_last_set_path(p))) is .Ok(.Some(lv)) {
+            if parse_prev_cred_val(lv) is .Some(pc) {
+                let matched = for ac in st.active {
+                    if ac.profile_name == pc.profile_name
+                        && ac.session_name == pc.session_name
+                        && ac.account_id == pc.account_id
+                        && ac.role_name == pc.role_name
+                    {
+                        break true
+                    }
+                } else { false }
+                if matched {
+                    st.has_single_selection = true
+                    st.single_cred = move pc
+                }
+            }
+        }
+    }
+    st
+}
+
+pub fn write_credential_state(p: CorePaths, st: CredentialStateRecord) needs { std.sys.Fs } fails { Problem } {
+    let out = std.bytes.Bytes.with_capacity(512)
+    out.push_bytes(b"{\"active\":[")
+    for i in 0..st.active.len() {
+        if i > 0 { out.push_byte(',') }
+        push_active_cred_json(mut out, st.active[i], true)
+    }
+    out.push_bytes(b"],\"selection\":")
+    if st.has_single_selection {
+        out.push_bytes(b"{\"kind\":\"single\",\"activationId\":")
+        push_json_str(mut out, st.single_activation_id)
+        out.push_bytes(b",\"credential\":")
+        push_prev_cred_json(mut out, st.single_cred)
+        out.push_byte('}')
+    } else if st.has_access_set_selection {
+        out.push_bytes(b"{\"kind\":\"access-set\",\"activationId\":")
+        push_json_str(mut out, st.access_set_activation_id)
+        out.push_bytes(b",\"name\":")
+        push_json_str(mut out, st.access_set_name)
+        out.push_bytes(b",\"setAt\":")
+        push_json_str(mut out, st.access_set_at)
+        out.push_bytes(b",\"profiles\":[")
+        for i in 0..st.access_set_profiles.len() {
+            if i > 0 { out.push_byte(',') }
+            push_active_cred_json(mut out, st.access_set_profiles[i], false)
+        }
+        out.push_bytes(b"]}")
+    } else if st.has_profiles_selection {
+        out.push_bytes(b"{\"kind\":\"profiles\"}")
+    } else {
+        out.push_bytes(b"null")
+    }
+    out.push_byte('}')
+    write_atomic_bytes(cred_active_path(p), out)?
+}
+
+priv fn rename_credential_tracking_session(p: CorePaths, from: str, to: str) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let now_ms = now_utc_ms()
+    let st = read_credential_state(p, now_ms)?
+    let changed = false
+    for i in 0..st.active.len() {
+        if st.active[i].session_name == from {
+            st.active[i].session_name = to.clone()
+            changed = true
+        }
+    }
+    if st.has_single_selection && st.single_cred.session_name == from {
+        st.single_cred.session_name = to.clone()
+        changed = true
+    }
+    if changed {
+        write_credential_state(p, st)?
+    }
+}
+
+/// Writes a single profile to `~/.aws/credentials` (using `sesh_sso`'s zero-regex SIMD engine) and updates active tracking state.
+pub struct CommitCredInput {
+    pub session_name: str
+    pub account_id: str
+    pub account_name: str
+    pub role_name: str
+    pub aws_region: str
+    pub profile_name: str
+    pub access_key_id: str
+    pub secret_access_key: str
+    pub session_token: str
+    pub expiration_ms: i64
+    pub remember_account: bool
+}
+
+priv fn clone_active_cred(c: ActiveCredentialRecord) -> ActiveCredentialRecord {
+    ActiveCredentialRecord {
+        profile_name: c.profile_name.clone()
+        session_name: c.session_name.clone()
+        account_id: c.account_id.clone()
+        account_name: c.account_name.clone()
+        role_name: c.role_name.clone()
+        expiration: c.expiration.clone()
+        is_default: c.is_default
+        has_region: c.has_region
+        aws_region: c.aws_region.clone()
+        has_activation_id: c.has_activation_id
+        activation_id: c.activation_id.clone()
+    }
+}
+
+pub fn commit_single_credential(p: CorePaths, inp: CommitCredInput) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { Problem } {
+    let chosen = if inp.profile_name.len() > 0 {
+        inp.profile_name.clone()
+    } else {
+        get_configured_profile_name(p, inp.session_name, inp.account_name, inp.role_name) ?? ""
+    }
+    let is_default = chosen.len() == 0
+    let prof_name = if is_default { "default" } else { chosen }
+
+    try {
+        sesh_sso.validate_profile_bytes(prof_name, inp.access_key_id, inp.secret_access_key, inp.session_token, inp.aws_region)?
+    } catch {
+        sesh_sso.Problem { message, .. } => fail problem(.InvalidInput, message)
+    }
+
+    let creds_path = "${p.aws_dir}/credentials"
+    let orig: Vec<u8> = match read_file_opt(creds_path)? {
+        .Some(b) => move b
+        .None => []
+    }
+    let spans: Vec<sesh_sso.IniSectionSpan> = Vec.with_capacity(64)
+    let updated = std.bytes.Bytes.with_capacity(orig.len() + 256)
+    sesh_sso.replace_single_profile_into(
+        orig,
+        prof_name,
+        inp.access_key_id,
+        inp.secret_access_key,
+        inp.session_token,
+        inp.aws_region,
+        false,
+        mut spans,
+        mut updated,
+    )
+    write_atomic_bytes(creds_path, updated)?
+
+    let now_ms = now_utc_ms()
+    let st = read_credential_state(p, now_ms)?
+    let act_id = uuid_v4()
+    let exp_iso = format_rfc3339_ms(inp.expiration_ms)
+    let set_at = format_rfc3339_ms(now_ms)
+    let next_active: Vec<ActiveCredentialRecord> = Vec.with_capacity(st.active.len() + 1)
+    for c in st.active {
+        if c.profile_name != prof_name {
+            let copy_c = clone_active_cred(c)
+            if is_default { copy_c.is_default = false }
+            next_active.push(move copy_c)
+        }
+    }
+    next_active.push(ActiveCredentialRecord {
+        profile_name: prof_name.clone()
+        session_name: inp.session_name.clone()
+        account_id: inp.account_id.clone()
+        account_name: inp.account_name.clone()
+        role_name: inp.role_name.clone()
+        expiration: exp_iso
+        is_default
+        has_region: inp.aws_region.len() > 0
+        aws_region: inp.aws_region.clone()
+        has_activation_id: true
+        activation_id: act_id.clone()
+    })
+    st.active = move next_active
+    st.has_single_selection = true
+    st.single_activation_id = act_id
+    st.single_cred = PreviousCredentialRecord {
+        profile_name: prof_name.clone()
+        session_name: inp.session_name.clone()
+        account_id: inp.account_id.clone()
+        account_name: inp.account_name.clone()
+        role_name: inp.role_name.clone()
+        set_at
+        has_region: inp.aws_region.len() > 0
+        aws_region: inp.aws_region.clone()
+    }
+    st.has_access_set_selection = false
+    st.has_profiles_selection = false
+    write_credential_state(p, st)?
+
+    set_session_account_pref(p, "last-profiles", inp.session_name, inp.account_id, prof_name)?
+    if inp.remember_account {
+        set_last_account(p, inp.session_name, inp.account_id)?
+    }
+    prof_name
+}
+
+pub fn clear_credential(p: CorePaths, account_id: str, role_name: str, profile_name: str) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let now_ms = now_utc_ms()
+    let st = read_credential_state(p, now_ms)?
+    let to_remove: Vec<str> = []
+    let kept: Vec<ActiveCredentialRecord> = []
+    for c in st.active {
+        let match_prof = if profile_name.len() > 0 {
+            c.profile_name == profile_name && c.account_id == account_id && c.role_name == role_name
+        } else {
+            c.account_id == account_id && c.role_name == role_name
+        }
+        if match_prof {
+            if !to_remove.contains(c.profile_name) { to_remove.push(c.profile_name.clone()) }
+        } else {
+            kept.push(clone_active_cred(c))
+        }
+    }
+    if profile_name.len() > 0 && !to_remove.contains(profile_name) {
+        to_remove.push(profile_name.clone())
+    }
+    if to_remove.len() > 0 {
+        let creds_path = "${p.aws_dir}/credentials"
+        if read_file_opt(creds_path)? is .Some(orig) {
+            let cur = std.bytes.Bytes.with_capacity(orig.len())
+            cur.push_bytes(orig)
+            let next = std.bytes.Bytes.with_capacity(orig.len())
+            let spans: Vec<sesh_sso.IniSectionSpan> = Vec.with_capacity(64)
+            for pname in to_remove {
+                sesh_sso.replace_single_profile_into(cur, pname, b"", b"", b"", b"", true, mut spans, mut next)
+                cur.clear()
+                cur.push_bytes(next)
+            }
+            write_atomic_bytes(creds_path, cur)?
+        }
+    }
+    st.active = move kept
+    write_credential_state(p, st)?
+}
+
+pub fn clear_all_credentials(p: CorePaths) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let now_ms = now_utc_ms()
+    let st = read_credential_state(p, now_ms)?
+    let creds_path = "${p.aws_dir}/credentials"
+    if st.active.len() > 0 {
+        if read_file_opt(creds_path)? is .Some(orig) {
+            let cur = std.bytes.Bytes.with_capacity(orig.len())
+            cur.push_bytes(orig)
+            let next = std.bytes.Bytes.with_capacity(orig.len())
+            let spans: Vec<sesh_sso.IniSectionSpan> = Vec.with_capacity(64)
+            for c in st.active {
+                sesh_sso.replace_single_profile_into(cur, c.profile_name, b"", b"", b"", b"", true, mut spans, mut next)
+                cur.clear()
+                cur.push_bytes(next)
+            }
+            write_atomic_bytes(creds_path, cur)?
+        }
+    }
+    write_credential_state(p, empty_cred_state())?
+}
+
+// --- Snapshot & DesktopStartup JSON Builder (exact `crates/sesh-core` wire parity!) ---
+
+priv struct AccountViewBuilt {
+    cached: bool
+    json: str
+    accounts_json: str
+    collapsed_json: str
+    has_last_account: bool
+    last_account: str
+}
+
+priv struct LoadedPrefs {
+    pref_roles: std.BTreeMap<str, std.BTreeMap<str, str>>
+    pref_regions: std.BTreeMap<str, std.BTreeMap<str, str>>
+    last_profs: std.BTreeMap<str, std.BTreeMap<str, str>>
+    profile_names: std.BTreeMap<str, std.BTreeMap<str, std.BTreeMap<str, str>>>
+    layouts: std.BTreeMap<str, AccountLayoutRecord>
+    last_accounts: std.BTreeMap<str, str>
+}
+
+priv fn load_all_prefs(p: CorePaths) -> LoadedPrefs needs { std.sys.Fs } {
+    LoadedPrefs {
+        pref_roles: read_nested_session_str_maps(p, "preferred-roles")
+        pref_regions: read_nested_session_str_maps(p, "preferred-regions")
+        last_profs: read_nested_session_str_maps(p, "last-profiles")
+        profile_names: read_profile_names_all(p)
+        layouts: read_layouts_all(p)
+        last_accounts: get_last_accounts(p)
+    }
+}
+
+priv fn build_account_view(
+    p: CorePaths,
+    s: SessionRecord,
+    has_token: bool,
+    tok: TokenRecord,
+    cred_state: CredentialStateRecord,
+    mut prefs: LoadedPrefs,
+) -> AccountViewBuilt needs { std.sys.Fs } {
+    let pref_roles = match prefs.pref_roles.remove(s.name) {
+        .Some(m) => move m
+        .None => std.BTreeMap.new<str, str>()
+    }
+    let pref_regions = match prefs.pref_regions.remove(s.name) {
+        .Some(m) => move m
+        .None => std.BTreeMap.new<str, str>()
+    }
+    let last_profs = match prefs.last_profs.remove(s.name) {
+        .Some(m) => move m
+        .None => std.BTreeMap.new<str, str>()
+    }
+    let sess_pnames = match prefs.profile_names.remove(s.name) {
+        .Some(m) => move m
+        .None => std.BTreeMap.new<str, std.BTreeMap<str, str>>()
+    }
+    let layout = match prefs.layouts.remove(s.name) {
+        .Some(l) => move l
+        .None => empty_layout()
+    }
+    let (has_last_acct, last_acct) = match prefs.last_accounts.remove(s.name) {
+        .Some(a) => (true, a)
+        .None => (false, "")
+    }
+
+    let active_profs = std.BTreeMap.new<str, str>()
+    for c in cred_state.active {
+        if c.session_name == s.name {
+            active_profs.insert(c.account_id.clone(), c.profile_name.clone())
+        }
+    }
+
+    let cache_opt = get_account_cache(p, s.name)
+    let cached = cache_opt.is_some()
+    let accts_buf = std.bytes.Bytes.with_capacity(512)
+    accts_buf.push_byte('[')
+    if cache_opt is .Some(cache) {
+        let roles_current = if has_token && cache.has_role_scope {
+            compute_role_scope(tok, s) == cache.role_scope
+        } else {
+            false
+        }
+        let default_reg: view str = s.default_region
+        for i in 0..cache.accounts.len() {
+            if i > 0 { accts_buf.push_byte(',') }
+            let a = cache.accounts[i]
+            let empty_roles: Vec<str> = []
+            let roles_eff = if roles_current { a.roles } else { empty_roles }
+            let roles_loaded_eff = if roles_current { a.roles_loaded } else { false }
+            let reg_v: view str = match pref_regions.get_view(a.account_id) {
+                .Some(r) => r
+                .None => default_reg
+            }
+            let pref_role_opt: Option<view str> = match pref_roles.get_view(a.account_id) {
+                .Some(pr) => if roles_eff.contains(pr) { .Some(pr) } else { .None }
+                .None => .None
+            }
+            let last_prof_opt: Option<view str> = match last_profs.get_view(a.account_id) {
+                .Some(lp) => .Some(lp)
+                .None => if cred_state.has_single_selection
+                    && cred_state.single_cred.session_name == s.name
+                    && cred_state.single_cred.account_id == a.account_id
+                {
+                    .Some(cred_state.single_cred.profile_name)
+                } else {
+                    active_profs.get_view(a.account_id)
+                }
+            }
+            let pinned = layout.pinned.contains(a.account_id)
+            let grp_opt = layout.groups.get_view(a.account_id)
+
+            accts_buf.push_bytes(b"{\"accountId\":")
+            push_json_str(mut accts_buf, a.account_id)
+            accts_buf.push_bytes(b",\"name\":")
+            push_json_str(mut accts_buf, a.name)
+            accts_buf.push_bytes(b",\"roles\":")
+            push_json_str_list(mut accts_buf, roles_eff)
+            accts_buf.push_bytes(b",\"rolesLoaded\":")
+            accts_buf.push_str(if roles_loaded_eff { "true" } else { "false" })
+            if pref_role_opt is .Some(pr) {
+                accts_buf.push_bytes(b",\"preferredRole\":")
+                push_json_str(mut accts_buf, pr)
+            }
+            accts_buf.push_bytes(b",\"region\":")
+            push_json_str(mut accts_buf, reg_v)
+            accts_buf.push_bytes(b",\"profiles\":")
+            match sess_pnames.get_view(a.name) {
+                .Some(pm) => push_json_str_map(mut accts_buf, pm)
+                .None => accts_buf.push_bytes(b"{}")
+            }
+            if last_prof_opt is .Some(lp) {
+                accts_buf.push_bytes(b",\"lastProfile\":")
+                push_json_str(mut accts_buf, lp)
+            }
+            accts_buf.push_bytes(b",\"pinned\":")
+            accts_buf.push_str(if pinned { "true" } else { "false" })
+            if grp_opt is .Some(g) {
+                accts_buf.push_bytes(b",\"group\":")
+                push_json_str(mut accts_buf, g)
+            }
+            accts_buf.push_byte('}')
+        }
+    }
+    accts_buf.push_byte(']')
+    let accounts_json = try { std.bytes.Bytes.into_str(move accts_buf)? } catch { std.Malformed { .. } => "[]" }
+
+    let col_buf = std.bytes.Bytes.with_capacity(64)
+    push_json_str_list(mut col_buf, layout.collapsed)
+    let collapsed_json = try { std.bytes.Bytes.into_str(move col_buf)? } catch { std.Malformed { .. } => "[]" }
+
+    let view_buf = std.bytes.Bytes.with_capacity(accounts_json.len() + 128)
+    view_buf.push_bytes(b"{\"cached\":")
+    view_buf.push_str(if cached { "true" } else { "false" })
+    view_buf.push_bytes(b",\"accounts\":")
+    view_buf.push_str(accounts_json)
+    view_buf.push_bytes(b",\"collapsedGroups\":")
+    view_buf.push_str(collapsed_json)
+    if has_last_acct {
+        view_buf.push_bytes(b",\"lastAccount\":")
+        push_json_str(mut view_buf, last_acct)
+    }
+    view_buf.push_byte('}')
+    let view_json = try { std.bytes.Bytes.into_str(move view_buf)? } catch { std.Malformed { .. } => "{}" }
+
+    AccountViewBuilt {
+        cached
+        json: view_json
+        accounts_json
+        collapsed_json
+        has_last_account: has_last_acct
+        last_account: last_acct
+    }
+}
+
+priv fn dummy_token() -> TokenRecord {
+    TokenRecord { token: "", expires_at: "", start_url: "", has_sign_in_id: false, sign_in_id: "" }
+}
+
+/// Builds the exact `Snapshot` / `desktopStartup` JSON matching `crates/sesh-core/src/snapshot/mod.rs`.
+pub fn build_snapshot_json(
+    p: CorePaths,
+    has_session_name: bool,
+    session_name: str,
+    include_views: bool,
+    include_access_sets: bool,
+) -> str needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let now_ms = now_utc_ms()
+    let sessions = list_sessions(p)
+    let cred_state = read_credential_state(p, now_ms)?
+
+    // Resolve auth status per session.
+    let valid_tokens = std.BTreeMap.new<str, TokenRecord>()
+    for i in 0..sessions.len() {
+        let tok_res = try get_valid_token(p, sessions[i].start_url, now_ms)
+        if tok_res is .Ok(.Some(t)) {
+            sessions[i].authenticated = true
+            valid_tokens.insert(sessions[i].name.clone(), move t)
+        }
+    }
+
+    // If a specific session was requested, it MUST exist.
+    let has_selected = false
+    let selected_view = AccountViewBuilt {
+        cached: false
+        json: ""
+        accounts_json: "[]"
+        collapsed_json: "[]"
+        has_last_account: false
+        last_account: ""
+    }
+    if has_session_name && session_name.len() > 0 {
+        let .Some(sel_sess) = get_session(p, session_name)? else {
+            fail problem(.NotFound, "SSO session not found: $session_name")
+        }
+        has_selected = true
+        let (ht, tok) = match (try get_valid_token(p, sel_sess.start_url, now_ms)) {
+            .Ok(.Some(t)) => (true, move t)
+            _ => (false, dummy_token())
+        }
+        let sel_prefs = load_all_prefs(p)
+        selected_view = build_account_view(p, sel_sess, ht, tok, cred_state, mut sel_prefs)
+    }
+
+    let last_sel = get_last_selected(p)
+    let last_sess_opt = get_last_session(p)
+
+    let out = std.bytes.Bytes.with_capacity(2048)
+    out.push_bytes(b"{\"sessions\":[")
+    for i in 0..sessions.len() {
+        if i > 0 { out.push_byte(',') }
+        push_session_json(mut out, sessions[i], true)
+    }
+    out.push_byte(']')
+    if has_selected {
+        out.push_bytes(b",\"session\":")
+        push_json_str(mut out, session_name)
+    }
+    out.push_bytes(b",\"accounts\":")
+    out.push_str(selected_view.accounts_json)
+    out.push_bytes(b",\"accountsCached\":")
+    out.push_str(if selected_view.cached { "true" } else { "false" })
+    out.push_bytes(b",\"collapsedGroups\":")
+    out.push_str(selected_view.collapsed_json)
+    out.push_bytes(b",\"credentials\":[")
+    for i in 0..cred_state.active.len() {
+        if i > 0 { out.push_byte(',') }
+        push_active_cred_json(mut out, cred_state.active[i], false)
+    }
+    out.push_bytes(b"],\"lastSelected\":{")
+    let ls_first = true
+    if last_sel.has_session {
+        out.push_bytes(b"\"session\":")
+        push_json_str(mut out, last_sel.session)
+        ls_first = false
+    }
+    if last_sel.has_account {
+        if !ls_first { out.push_byte(',') }
+        out.push_bytes(b"\"account\":")
+        push_json_str(mut out, last_sel.account)
+        ls_first = false
+    }
+    if last_sel.has_role {
+        if !ls_first { out.push_byte(',') }
+        out.push_bytes(b"\"role\":")
+        push_json_str(mut out, last_sel.role)
+    }
+    out.push_byte('}')
+    if selected_view.has_last_account {
+        out.push_bytes(b",\"lastAccount\":")
+        push_json_str(mut out, selected_view.last_account)
+    }
+    if last_sess_opt is .Some(ls) {
+        out.push_bytes(b",\"lastSession\":")
+        push_json_str(mut out, ls)
+    }
+    if include_views {
+        // Load all 6 preference JSON files ONCE across all sessions!
+        let all_prefs = load_all_prefs(p)
+        out.push_bytes(b",\"accountViews\":{")
+        let first_v = true
+        for s in sessions {
+            let (ht, tok) = match valid_tokens.get_view(s.name) {
+                .Some(t) => (true, TokenRecord {
+                    token: t.token.clone()
+                    expires_at: t.expires_at.clone()
+                    start_url: t.start_url.clone()
+                    has_sign_in_id: t.has_sign_in_id
+                    sign_in_id: t.sign_in_id.clone()
+                })
+                .None => (false, dummy_token())
+            }
+            let v = build_account_view(p, s, ht, tok, cred_state, mut all_prefs)
+            if v.cached || !s.authenticated {
+                if !first_v { out.push_byte(',') }
+                push_json_str(mut out, s.name)
+                out.push_byte(':')
+                out.push_str(v.json)
+                first_v = false
+            }
+        }
+        out.push_byte('}')
+    }
+    if include_access_sets {
+        match (try list_access_sets(p)) {
+            .Ok(sets) => {
+                out.push_bytes(b",\"accessSets\":[")
+                for i in 0..sets.len() {
+                    if i > 0 { out.push_byte(',') }
+                    push_access_set_json(mut out, sets[i], true)
+                }
+                out.push_byte(']')
+            }
+            .Err(err) => {
+                out.push_bytes(b",\"accessSetsError\":")
+                push_json_str(mut out, err.message)
+            }
+        }
+    }
+    out.push_byte('}')
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+}

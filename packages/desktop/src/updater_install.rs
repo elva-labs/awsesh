@@ -2,14 +2,14 @@ use crate::updater_release::{desktop_asset, validate_version};
 use anyhow::{Context, Result};
 
 /// Stages an update and starts a separate process that waits for the desktop to quit.
-pub async fn install(version: &str) -> Result<()> {
+pub fn install(version: &str) -> Result<()> {
     validate_version(version)?;
     let asset = desktop_asset().context("Updates are not available on this platform")?;
     #[cfg(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(windows, target_arch = "x86_64")
     ))]
-    return native::install(version, asset).await;
+    return native::install(version, asset);
     #[cfg(not(any(
         all(target_os = "macos", target_arch = "aarch64"),
         all(windows, target_arch = "x86_64")
@@ -51,13 +51,13 @@ mod native {
 
     const PACKAGED_BUILD: &str = "Updates can only be installed from a packaged Sesh build";
 
-    pub async fn install(version: &str, asset: &str) -> Result<()> {
+    pub fn install(version: &str, asset: &str) -> Result<()> {
         let executable =
             env::current_exe().context("Could not locate the running Sesh executable")?;
         let target = platform::target(&executable).context(PACKAGED_BUILD)?;
         platform::validate_target(&executable, target)?;
         let root = staging_directory(&platform::staging_parent(target)?)?;
-        let archive = download_release(version, asset, root.path()).await?;
+        let archive = download_release(version, asset, root.path())?;
         let extracted = root.path().join("staged");
         fs::create_dir(&extracted).context("Could not create the update extraction directory")?;
         let staged = platform::extract(&archive, &extracted, target, version)?;
@@ -415,7 +415,10 @@ mod native {
             let path = dir.join("sesh-update.log");
             if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
                 use std::io::Write;
-                let now = chrono::Local::now().format("%Y-%m-%dT%H:%M:%S");
+                let secs = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |d| d.as_secs() as i64);
+                let now = sesh_blood::format_local_datetime(secs, false);
                 let _ = writeln!(file, "{now} {message}");
             }
         }

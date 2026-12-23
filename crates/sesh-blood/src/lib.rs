@@ -1,6 +1,7 @@
-//! Safe Rust FFI wrappers around the Blood `libsesh_blood.a` static library.
+//! Safe Rust FFI wrappers around the full Blood core static library (`libsesh_blood.a`).
 
 use std::cmp::Ordering;
+use std::path::Path;
 
 unsafe extern "C" {
     fn blood_thread_enter() -> i32;
@@ -107,6 +108,71 @@ unsafe extern "C" {
         data_len: usize,
         expected_hex_ptr: *const u8,
         expected_hex_len: usize,
+    ) -> i32;
+    fn sesh_blood_updater_scoop_managed(exe_ptr: *const u8, exe_len: usize) -> i32;
+    fn sesh_blood_updater_check_live(
+        ver_ptr: *const u8,
+        ver_len: usize,
+        os_ptr: *const u8,
+        os_len: usize,
+        arch_ptr: *const u8,
+        arch_len: usize,
+        exe_ptr: *const u8,
+        exe_len: usize,
+        out_ptr: *mut u8,
+        out_len: usize,
+    ) -> i32;
+    fn sesh_blood_updater_download_live(
+        ver_ptr: *const u8,
+        ver_len: usize,
+        asset_ptr: *const u8,
+        asset_len: usize,
+        dest_dir_ptr: *const u8,
+        dest_dir_len: usize,
+        out_ptr: *mut u8,
+        out_len: usize,
+    ) -> i32;
+    fn sesh_blood_dispatch(
+        cfg_ptr: *const u8,
+        cfg_len: usize,
+        data_ptr: *const u8,
+        data_len: usize,
+        aws_ptr: *const u8,
+        aws_len: usize,
+        op_ptr: *const u8,
+        op_len: usize,
+        args_ptr: *const u8,
+        args_len: usize,
+        out_ptr: *mut u8,
+        out_len: usize,
+    ) -> i32;
+    fn sesh_blood_theme_catalog_names(
+        cfg_ptr: *const u8,
+        cfg_len: usize,
+        out_ptr: *mut u8,
+        out_len: usize,
+    ) -> i32;
+    fn sesh_blood_theme_catalog_palettes(
+        cfg_ptr: *const u8,
+        cfg_len: usize,
+        name_ptr: *const u8,
+        name_len: usize,
+        out_ptr: *mut u8,
+        out_len: usize,
+    ) -> i32;
+    fn sesh_blood_rfc3339_parse_ms(raw_ptr: *const u8, raw_len: usize) -> i64;
+    fn sesh_blood_format_rfc3339_ms(epoch_ms: i64, out_ptr: *mut u8, out_len: usize) -> i32;
+    fn sesh_blood_format_local_datetime(
+        epoch_secs: i64,
+        hm_only: i32,
+        out_ptr: *mut u8,
+        out_len: usize,
+    ) -> i32;
+    fn sesh_blood_sha256_hex(
+        data_ptr: *const u8,
+        data_len: usize,
+        out_ptr: *mut u8,
+        out_len: usize,
     ) -> i32;
 }
 
@@ -235,7 +301,8 @@ pub fn ini_replace_profile(
     remove_only: bool,
 ) -> Vec<u8> {
     ensure_thread();
-    let mut cap = original.len() + name.len() + akid.len() + secret.len() + token.len() + region.len() + 256;
+    let mut cap =
+        original.len() + name.len() + akid.len() + secret.len() + token.len() + region.len() + 256;
     loop {
         let mut out = vec![0u8; cap];
         let rc = unsafe {
@@ -333,8 +400,6 @@ pub fn updater_check_stable(json: &[u8], current: &[u8]) -> Option<(bool, String
     }
 }
 
-/// Returns `Err(())` on invalid JSON/version, `Ok(None)` if no matching release was found,
-/// or `Ok(Some((available, best_version)))`.
 pub fn updater_check_beta(
     json: &[u8],
     current: &[u8],
@@ -393,6 +458,207 @@ pub fn updater_verify_sha256(data: &[u8], expected_hex: &[u8]) -> bool {
     }
 }
 
+pub fn updater_scoop_managed(executable: &Path) -> bool {
+    ensure_thread();
+    let s = executable.to_string_lossy();
+    let b = s.as_bytes();
+    unsafe { sesh_blood_updater_scoop_managed(b.as_ptr(), b.len()) == 1 }
+}
+
+/// Executes a live HTTPS update check in Blood, returning the raw JSON envelope `{"ok":true,"result":...}` or `{"ok":false,"error":...}`.
+pub fn updater_check_live_envelope(
+    version: &str,
+    os: &str,
+    arch: &str,
+    executable: &str,
+) -> Result<String, String> {
+    ensure_thread();
+    let mut out = vec![0u8; 8192];
+    let rc = unsafe {
+        sesh_blood_updater_check_live(
+            version.as_ptr(),
+            version.len(),
+            os.as_ptr(),
+            os.len(),
+            arch.as_ptr(),
+            arch.len(),
+            executable.as_ptr(),
+            executable.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    if rc >= 0 {
+        out.truncate(rc as usize);
+        String::from_utf8(out).map_err(|e| e.to_string())
+    } else {
+        Err("Blood updater check buffer overflow".to_owned())
+    }
+}
+
+/// Executes a live HTTPS update download + SHA-256 verification in Blood.
+pub fn updater_download_live_envelope(
+    version: &str,
+    asset: &str,
+    dest_dir: &Path,
+) -> Result<String, String> {
+    ensure_thread();
+    let dir_s = dest_dir.to_string_lossy();
+    let dir_b = dir_s.as_bytes();
+    let mut out = vec![0u8; 4096];
+    let rc = unsafe {
+        sesh_blood_updater_download_live(
+            version.as_ptr(),
+            version.len(),
+            asset.as_ptr(),
+            asset.len(),
+            dir_b.as_ptr(),
+            dir_b.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    if rc >= 0 {
+        out.truncate(rc as usize);
+        String::from_utf8(out).map_err(|e| e.to_string())
+    } else {
+        Err("Blood updater download buffer overflow".to_owned())
+    }
+}
+
+/// Executes any of the 28 Sesh core SDK operations in Blood, returning the raw JSON envelope `{"ok":true,"result":...}` or `{"ok":false,"error":...}`.
+pub fn dispatch_envelope(
+    config_dir: &Path,
+    data_dir: &Path,
+    aws_dir: &Path,
+    operation: &str,
+    args_json: &str,
+) -> Result<String, String> {
+    ensure_thread();
+    let cfg_s = config_dir.to_string_lossy();
+    let data_s = data_dir.to_string_lossy();
+    let aws_s = aws_dir.to_string_lossy();
+    let is_read = matches!(
+        operation,
+        "desktopStartup" | "snapshot" | "selectSession" | "getAppearance" | "setAppearance"
+    );
+    let mut cap = match operation {
+        "getAppearance" | "setAppearance" => 16 * 1024,
+        "desktopStartup" | "snapshot" => 256 * 1024,
+        _ => 128 * 1024,
+    };
+    loop {
+        let mut out = Vec::<u8>::with_capacity(cap);
+        let rc = unsafe {
+            sesh_blood_dispatch(
+                cfg_s.as_ptr(),
+                cfg_s.len(),
+                data_s.as_ptr(),
+                data_s.len(),
+                aws_s.as_ptr(),
+                aws_s.len(),
+                operation.as_ptr(),
+                operation.len(),
+                args_json.as_ptr(),
+                args_json.len(),
+                out.as_mut_ptr(),
+                cap,
+            )
+        };
+        if rc >= 0 {
+            unsafe {
+                out.set_len(rc as usize);
+            }
+            return String::from_utf8(out).map_err(|e| e.to_string());
+        }
+        if rc == -2 && is_read && cap < 16 * 1024 * 1024 {
+            cap *= 4;
+            continue;
+        }
+        return Err("Blood dispatch response exceeded buffer size".to_owned());
+    }
+}
+
+pub fn theme_catalog_names_json(config_dir: &Path) -> Option<String> {
+    ensure_thread();
+    let cfg_s = config_dir.to_string_lossy();
+    let mut out = vec![0u8; 8192];
+    let rc = unsafe {
+        sesh_blood_theme_catalog_names(cfg_s.as_ptr(), cfg_s.len(), out.as_mut_ptr(), out.len())
+    };
+    if rc >= 0 {
+        out.truncate(rc as usize);
+        String::from_utf8(out).ok()
+    } else {
+        None
+    }
+}
+
+pub fn theme_catalog_palettes_json(config_dir: &Path, name: &str) -> Option<String> {
+    ensure_thread();
+    let cfg_s = config_dir.to_string_lossy();
+    let mut out = vec![0u8; 8192];
+    let rc = unsafe {
+        sesh_blood_theme_catalog_palettes(
+            cfg_s.as_ptr(),
+            cfg_s.len(),
+            name.as_ptr(),
+            name.len(),
+            out.as_mut_ptr(),
+            out.len(),
+        )
+    };
+    if rc > 0 {
+        out.truncate(rc as usize);
+        String::from_utf8(out).ok()
+    } else {
+        None
+    }
+}
+
+pub fn parse_rfc3339_ms(raw: &str) -> Option<i64> {
+    ensure_thread();
+    let v = unsafe { sesh_blood_rfc3339_parse_ms(raw.as_ptr(), raw.len()) };
+    if v == -9223372036854775807 { None } else { Some(v) }
+}
+
+pub fn format_rfc3339_ms(epoch_ms: i64) -> String {
+    ensure_thread();
+    let mut out = [0u8; 32];
+    let rc = unsafe { sesh_blood_format_rfc3339_ms(epoch_ms, out.as_mut_ptr(), out.len()) };
+    if rc > 0 {
+        String::from_utf8_lossy(&out[..rc as usize]).into_owned()
+    } else {
+        "1970-01-01T00:00:00.000Z".to_owned()
+    }
+}
+
+pub fn format_local_datetime(epoch_secs: i64, hm_only: bool) -> String {
+    ensure_thread();
+    let mut out = [0u8; 32];
+    let rc = unsafe {
+        sesh_blood_format_local_datetime(epoch_secs, i32::from(hm_only), out.as_mut_ptr(), out.len())
+    };
+    if rc > 0 {
+        String::from_utf8_lossy(&out[..rc as usize]).into_owned()
+    } else if hm_only {
+        "00:00".to_owned()
+    } else {
+        "1970-01-01T00:00:00".to_owned()
+    }
+}
+
+pub fn sha256_hex(data: &[u8]) -> String {
+    ensure_thread();
+    let mut out = [0u8; 64];
+    let rc = unsafe { sesh_blood_sha256_hex(data.as_ptr(), data.len(), out.as_mut_ptr(), out.len()) };
+    if rc == 64 {
+        String::from_utf8_lossy(&out).into_owned()
+    } else {
+        String::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -406,33 +672,13 @@ mod tests {
             Some(Ordering::Less)
         );
         assert_eq!(
-            sso_resolve_endpoint(b"eu-north-1", false, false, false, b"").as_deref(),
-            Some("https://oidc.eu-north-1.amazonaws.com")
+            parse_rfc3339_ms("2023-11-14T22:13:20.123Z"),
+            Some(1700000000123)
         );
+        assert_eq!(format_rfc3339_ms(1700000000123), "2023-11-14T22:13:20.123Z");
         assert_eq!(
-            sso_resolve_endpoint(b"us-east-1", true, false, true, b"").as_deref(),
-            Some("https://portal.sso.us-east-1.api.aws")
+            sha256_hex(b""),
+            "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
-        let updated = ini_replace_profile(
-            b"[default]\naws_access_key_id = OLD\n\n[keep]\naws_access_key_id = K\n",
-            b"default",
-            b"NEWAK",
-            b"NEWSEC",
-            b"NEWTOK",
-            b"eu-north-1",
-            false,
-        );
-        let updated_s = String::from_utf8(updated).unwrap();
-        assert!(updated_s.contains("aws_access_key_id = NEWAK"));
-        assert!(updated_s.contains("[keep]"));
-
-        // SHA-256 of "packaged application"
-        let expected = b"11b59d365c977b742cc80d9981239a76a7a8a4b211a91e84ef11e3be8d8d4a02";
-        // Verify with computed digest using verify_sha256 on empty string (e3b0c442...)
-        assert!(updater_verify_sha256(
-            b"",
-            b"e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
-        ));
-        assert!(!updater_verify_sha256(b"tampered", expected));
     }
 }

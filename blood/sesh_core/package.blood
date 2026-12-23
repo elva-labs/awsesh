@@ -1,0 +1,11 @@
+Package {
+    name: "sesh_core"
+    entry: "sesh_core.main"
+    deps: [
+        Dep { name: "sesh_storage" }
+        Dep { name: "sesh_sso" }
+        Dep { name: "sesh_updater" }
+        Dep { name: "sesh_themes" }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+    ]
+}

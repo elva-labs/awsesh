@@ -8,6 +8,22 @@ priv fn copy_into_out(src: [u8], mut out: [u8]) -> i32 {
     src.len().to_i32()
 }
 
+priv fn write_envelope_ok(result_json: str, mut out: [u8]) -> i32 {
+    let buf = std.bytes.Bytes.with_capacity(result_json.len() + 24)
+    buf.push_bytes(b"{\"ok\":true,\"result\":")
+    buf.push_str(result_json)
+    buf.push_byte('}')
+    copy_into_out(buf.view_of(), mut out)
+}
+
+priv fn write_envelope_err(msg: str, mut out: [u8]) -> i32 {
+    let buf = std.bytes.Bytes.with_capacity(msg.len() + 32)
+    buf.push_bytes(b"{\"ok\":false,\"error\":")
+    sesh_storage.push_json_str(mut buf, msg)
+    buf.push_byte('}')
+    copy_into_out(buf.view_of(), mut out)
+}
+
 /// C-ABI: returns 0 if `json` is a valid awsesh theme document, non-zero otherwise.
 @export("sesh_blood_validate_theme")
 pub fn validate_theme_c(json: [u8]) -> i32 {
@@ -16,7 +32,6 @@ pub fn validate_theme_c(json: [u8]) -> i32 {
 }
 
 /// C-ABI: resolves a theme JSON document and writes normalized `{"light":{...},"dark":{...}}` into `out`.
-/// Returns byte length written (>= 0), -1 on invalid theme, or -2 if `out` is too small.
 @export("sesh_blood_resolve_theme_json")
 pub fn resolve_theme_json_c(json: [u8], mut out: [u8]) -> i32 {
     let scratch = sesh_themes.ThemeScratch.new()
@@ -66,7 +81,6 @@ pub fn ini_check_collision_c(creds: [u8], config: [u8], target: [u8], tracked: i
 }
 
 /// C-ABI: replaces/appends (or removes when `remove_only != 0`) a profile in AWS credentials INI bytes.
-/// Returns output byte length (>= 0) or -2 if `out` is too small.
 @export("sesh_blood_ini_replace_profile")
 pub fn ini_replace_profile_c(
     original: [u8],
@@ -81,21 +95,13 @@ pub fn ini_replace_profile_c(
     let spans: Vec<sesh_sso.IniSectionSpan> = Vec.with_capacity(64)
     let buf = std.bytes.Bytes.with_capacity(original.len() + 256)
     sesh_sso.replace_single_profile_into(
-        original,
-        name,
-        akid,
-        secret,
-        token,
-        aws_region,
-        remove_only != 0,
-        mut spans,
-        mut buf,
+        original, name, akid, secret, token, aws_region,
+        remove_only != 0, mut spans, mut buf,
     )
     copy_into_out(buf.view_of(), mut out)
 }
 
-/// C-ABI: resolves an AWS SSO OIDC (`is_portal == 0`) or Portal (`is_portal != 0`) endpoint URL into `out`.
-/// Returns byte length written (>= 0), -1 on invalid region/config, or -2 if `out` is too small.
+/// C-ABI: resolves an AWS SSO OIDC or Portal endpoint URL into `out`.
 @export("sesh_blood_sso_resolve_endpoint")
 pub fn sso_resolve_endpoint_c(
     raw_region: [u8],
@@ -131,8 +137,6 @@ pub fn updater_compare_versions_c(a: [u8], b: [u8]) -> i32 {
 }
 
 /// C-ABI: checks `release.json` for a stable update.
-/// Writes `out[0] = 1` (available) or `0` (not newer), followed by version bytes `out[1..1+len]`.
-/// Returns `1 + len` on success, `-1` on invalid metadata/version, `-2` if `out` is too small.
 @export("sesh_blood_updater_check_stable")
 pub fn updater_check_stable_c(json: [u8], current: [u8], mut out: [u8]) -> i32 {
     let scratch = sesh_updater.UpdaterScratch.new()
@@ -142,15 +146,11 @@ pub fn updater_check_stable_c(json: [u8], current: [u8], mut out: [u8]) -> i32 {
     let ver = scratch.best_tag.view_of()
     if ver.len() + 1 > out.len() { return -2 }
     out[0] = if avail { 1u8 } else { 0u8 }
-    for i in 0..ver.len() {
-        out[1 + i] = ver[i]
-    }
+    for i in 0..ver.len() { out[1 + i] = ver[i] }
     (1 + ver.len()).to_i32()
 }
 
 /// C-ABI: checks GitHub `/releases?per_page=30` JSON array for the highest published beta/stable release.
-/// Returns `0` if no valid release matched, `1 + len` with `out[0] = avail` & `out[1..]` = version,
-/// `-1` on invalid JSON/version, or `-2` if `out` is too small.
 @export("sesh_blood_updater_check_beta")
 pub fn updater_check_beta_c(json: [u8], current: [u8], asset: [u8], mut out: [u8]) -> i32 {
     let scratch = sesh_updater.UpdaterScratch.new()
@@ -161,19 +161,14 @@ pub fn updater_check_beta_c(json: [u8], current: [u8], asset: [u8], mut out: [u8
     if ver.len() == 0 { return 0 }
     if ver.len() + 1 > out.len() { return -2 }
     out[0] = if avail { 1u8 } else { 0u8 }
-    for i in 0..ver.len() {
-        out[1 + i] = ver[i]
-    }
+    for i in 0..ver.len() { out[1 + i] = ver[i] }
     (1 + ver.len()).to_i32()
 }
 
 /// C-ABI: extracts the 64-byte lowercase hex SHA-256 checksum for `asset` from `SHA256SUMS`.
-/// Returns `64` if found, `0` if missing, or `-2` if `out` is smaller than 64 bytes.
 @export("sesh_blood_updater_find_sha256sum")
 pub fn updater_find_sha256sum_c(sums: [u8], asset: [u8], mut out: [u8]) -> i32 {
-    let .Some(hex) = sesh_updater.find_sha256sum_bytes(sums, asset) else {
-        return 0
-    }
+    let .Some(hex) = sesh_updater.find_sha256sum_bytes(sums, asset) else { return 0 }
     copy_into_out(hex, mut out)
 }
 
@@ -181,4 +176,133 @@ pub fn updater_find_sha256sum_c(sums: [u8], asset: [u8], mut out: [u8]) -> i32 {
 @export("sesh_blood_updater_verify_sha256")
 pub fn updater_verify_sha256_c(data: [u8], expected_hex: [u8]) -> i32 {
     if sesh_updater.verify_sha256_bytes(data, expected_hex) { 0 } else { 1 }
+}
+
+/// C-ABI: returns 1 if `exe_path` sits beside Scoop manifest/install receipts, 0 otherwise.
+@export("sesh_blood_updater_scoop_managed")
+pub fn updater_scoop_managed_c(exe_path: [u8]) -> i32 {
+    let path = try { std.text.from_utf8_slice(exe_path)? } catch { std.Malformed { .. } => return 0 }
+    provide { std.sys.Host } {
+        if sesh_updater.scoop_managed(path) { 1 } else { 0 }
+    }
+}
+
+/// C-ABI: checks for desktop updates over live Blood HTTPS+TLS. Writes JSON envelope into `out`.
+@export("sesh_blood_updater_check_live")
+pub fn updater_check_live_c(ver: [u8], os: [u8], arch: [u8], exe: [u8], mut out: [u8]) -> i32 {
+    let v_s = try { std.text.from_utf8_slice(ver)? } catch { std.Malformed { .. } => return write_envelope_err("Invalid UTF-8", mut out) }
+    let o_s = try { std.text.from_utf8_slice(os)? } catch { std.Malformed { .. } => return write_envelope_err("Invalid UTF-8", mut out) }
+    let a_s = try { std.text.from_utf8_slice(arch)? } catch { std.Malformed { .. } => return write_envelope_err("Invalid UTF-8", mut out) }
+    let e_s = try { std.text.from_utf8_slice(exe)? } catch { std.Malformed { .. } => return write_envelope_err("Invalid UTF-8", mut out) }
+    provide { std.sys.Host } {
+        match (try sesh_core.updater_check_live_json(v_s, o_s, a_s, e_s)) {
+            .Ok(res) => write_envelope_ok(res, mut out)
+            .Err(err) => write_envelope_err(err.message, mut out)
+        }
+    }
+}
+
+/// C-ABI: downloads + verifies SHA-256 + atomically stages a desktop update over live Blood HTTPS+TLS.
+@export("sesh_blood_updater_download_live")
+pub fn updater_download_live_c(ver: [u8], asset: [u8], dest_dir: [u8], mut out: [u8]) -> i32 {
+    let v_s = try { std.text.from_utf8_slice(ver)? } catch { std.Malformed { .. } => return write_envelope_err("Invalid UTF-8", mut out) }
+    let a_s = try { std.text.from_utf8_slice(asset)? } catch { std.Malformed { .. } => return write_envelope_err("Invalid UTF-8", mut out) }
+    let d_s = try { std.text.from_utf8_slice(dest_dir)? } catch { std.Malformed { .. } => return write_envelope_err("Invalid UTF-8", mut out) }
+    provide { std.sys.Host } {
+        match (try sesh_core.updater_download_live(v_s, a_s, d_s)) {
+            .Ok(path) => {
+                let jb = std.bytes.Bytes.with_capacity(path.len() + 4)
+                sesh_storage.push_json_str(mut jb, path)
+                let js = try { std.bytes.Bytes.into_str(move jb)? } catch { std.Malformed { .. } => "\"\"" }
+                write_envelope_ok(js, mut out)
+            }
+            .Err(err) => write_envelope_err(err.message, mut out)
+        }
+    }
+}
+
+/// C-ABI: executes any of the 28 Sesh core SDK operations in pure Blood. Writes `{"ok":true,"result":...}` or `{"ok":false,"error":...}` into `out`.
+@export("sesh_blood_dispatch")
+pub fn dispatch_c(
+    config_dir: [u8],
+    data_dir: [u8],
+    aws_dir: [u8],
+    op: [u8],
+    args_json: [u8],
+    mut out: [u8],
+) -> i32 {
+    let cfg_s = try { std.text.from_utf8_slice(config_dir)? } catch { std.Malformed { .. } => return write_envelope_err("Invalid UTF-8", mut out) }
+    let data_s = try { std.text.from_utf8_slice(data_dir)? } catch { std.Malformed { .. } => return write_envelope_err("Invalid UTF-8", mut out) }
+    let aws_s = try { std.text.from_utf8_slice(aws_dir)? } catch { std.Malformed { .. } => return write_envelope_err("Invalid UTF-8", mut out) }
+    let op_s = try { std.text.from_utf8_slice(op)? } catch { std.Malformed { .. } => return write_envelope_err("Invalid UTF-8", mut out) }
+    let paths = sesh_storage.CorePaths { config_dir: cfg_s, data_dir: data_s, aws_dir: aws_s }
+    provide { std.sys.Host } {
+        match (try sesh_core.dispatch_operation(paths, op_s, args_json)) {
+            .Ok(res) => write_envelope_ok(res, mut out)
+            .Err(err) => write_envelope_err(err.message, mut out)
+        }
+    }
+}
+
+/// C-ABI: lists all available theme names (bundled + custom) as a JSON array.
+@export("sesh_blood_theme_catalog_names")
+pub fn theme_catalog_names_c(config_dir: [u8], mut out: [u8]) -> i32 {
+    let cfg_s = try { std.text.from_utf8_slice(config_dir)? } catch { std.Malformed { .. } => return -1 }
+    provide { std.sys.Host } {
+        let names = try { sesh_storage.theme_catalog_names(cfg_s)? } catch {
+            sesh_storage.Problem { .. } => return -1
+        }
+        let buf = std.bytes.Bytes.with_capacity(512)
+        sesh_storage.push_json_str_list(mut buf, names)
+        copy_into_out(buf.view_of(), mut out)
+    }
+}
+
+/// C-ABI: resolves light/dark palettes for a named theme from the catalog (custom + bundled).
+/// Returns byte length (> 0), 0 if not found, -1 on error, -2 if buffer too small.
+@export("sesh_blood_theme_catalog_palettes")
+pub fn theme_catalog_palettes_c(config_dir: [u8], name: [u8], mut out: [u8]) -> i32 {
+    let cfg_s = try { std.text.from_utf8_slice(config_dir)? } catch { std.Malformed { .. } => return -1 }
+    let name_s = try { std.text.from_utf8_slice(name)? } catch { std.Malformed { .. } => return -1 }
+    provide { std.sys.Host } {
+        let opt = try { sesh_storage.resolve_catalog_palette_json(cfg_s, name_s)? } catch {
+            sesh_storage.Problem { .. } => return -1
+        }
+        match opt {
+            .Some(pal) => copy_into_out(pal, mut out)
+            .None => 0
+        }
+    }
+}
+
+/// C-ABI: parses an RFC3339 timestamp to Unix epoch milliseconds, or `-9223372036854775807` if invalid.
+@export("sesh_blood_rfc3339_parse_ms")
+pub fn rfc3339_parse_ms_c(raw: [u8]) -> i64 {
+    match sesh_sso.parse_rfc3339_ms(raw) {
+        .Some(ms) => ms
+        .None => -9223372036854775807i64
+    }
+}
+
+/// C-ABI: formats Unix epoch milliseconds as `YYYY-MM-DDTHH:MM:SS.fffZ`.
+@export("sesh_blood_format_rfc3339_ms")
+pub fn format_rfc3339_ms_c(epoch_ms: i64, mut out: [u8]) -> i32 {
+    let s = sesh_storage.format_rfc3339_ms(epoch_ms)
+    copy_into_out(s, mut out)
+}
+
+/// C-ABI: formats Unix epoch seconds in local timezone as `YYYY-MM-DDTHH:MM:SS` (`hm_only == 0`) or `HH:MM` (`hm_only != 0`).
+@export("sesh_blood_format_local_datetime")
+pub fn format_local_datetime_c(epoch_secs: i64, hm_only: i32, mut out: [u8]) -> i32 {
+    provide { std.sys.Host } {
+        let s = sesh_storage.format_local_datetime(epoch_secs, hm_only != 0)
+        copy_into_out(s, mut out)
+    }
+}
+
+/// C-ABI: computes lowercase 64-byte SHA-256 hex digest of `data` using hardware-accelerated `std.crypto.sha256_into`.
+@export("sesh_blood_sha256_hex")
+pub fn sha256_hex_c(data: [u8], mut out: [u8]) -> i32 {
+    let s = sesh_storage.sha256_hex(data)
+    copy_into_out(s, mut out)
 }

@@ -2078,14 +2078,12 @@ fn inspector(
     } else if s.screen == Screen::Credentials {
         if let Some(credential) = s.credential() {
             let signed_in = s.session_authenticated(&credential.session_name);
-            let expiration = chrono::DateTime::parse_from_rfc3339(&credential.expiration)
-                .map(|expiration| {
-                    expiration
-                        .with_timezone(&chrono::Local)
-                        .format("%Y-%m-%d %H:%M:%S")
-                        .to_string()
+            let expiration = sesh_blood::parse_rfc3339_ms(&credential.expiration)
+                .map(|ms| {
+                    sesh_blood::format_local_datetime(ms.div_euclid(1000), false)
+                        .replace('T', " ")
                 })
-                .unwrap_or_else(|_| credential.expiration.clone());
+                .unwrap_or_else(|| credential.expiration.clone());
             heading = heading
                 .child(
                     inspector_copy_value(
@@ -3404,7 +3402,9 @@ pub fn view(s: &Sesh, cx: &mut Cx<Sesh>) -> El {
     let c = theme.colors;
     let k = &theme.kit;
     let theme_fingerprint = theme.fingerprint;
-    let now_ts = chrono::Utc::now().timestamp();
+    let now_ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64);
     if let Some(window) = &s.window {
         platform::apply_window_appearance(
             window,
@@ -3640,7 +3640,12 @@ pub fn preview_authenticated(s: &mut Sesh) {
         account_name: "Management".into(),
         role_name: "AdministratorAccess".into(),
         session_name: "Donedev".into(),
-        expiration: (chrono::Utc::now() + chrono::Duration::hours(1)).to_rfc3339(),
+        expiration: {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_millis() as i64);
+            sesh_blood::format_rfc3339_ms(now_ms + 3_600_000)
+        },
         is_default: false,
         region: Some("eu-north-1".into()),
     }];

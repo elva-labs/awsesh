@@ -1,0 +1,667 @@
+namespace sesh_storage
+
+@derive(Copy, Eq, Show)
+pub enum Fault {
+    Io
+    InvalidJson
+    InvalidInput
+    NotFound
+    Conflict
+    Unauthorized
+}
+
+@derive(Eq, Show)
+pub struct Problem {
+    pub kind: Fault = .InvalidInput
+    pub message: str
+}
+
+@cold
+pub fn problem(kind: Fault, message: str) -> Problem {
+    Problem { kind, message: message.clone() }
+}
+
+/// Application config, data, and AWS directory paths.
+pub struct CorePaths {
+    pub config_dir: str
+    pub data_dir: str
+    pub aws_dir: str
+}
+
+pub struct SessionRecord {
+    pub name: str
+    pub start_url: str
+    pub sso_region: str
+    pub default_region: str
+    pub has_is_china: bool
+    pub is_china: bool
+    pub authenticated: bool
+}
+
+pub struct TokenRecord {
+    pub token: str
+    pub expires_at: str
+    pub start_url: str
+    pub has_sign_in_id: bool
+    pub sign_in_id: str
+}
+
+pub struct CachedAccount {
+    pub account_id: str
+    pub name: str
+    pub roles: Vec<str>
+    pub roles_loaded: bool
+}
+
+pub struct AccountCacheRecord {
+    pub accounts: Vec<CachedAccount>
+    pub last_updated: i64
+    pub has_role_scope: bool
+    pub role_scope: str
+}
+
+pub struct AccountLayoutRecord {
+    pub pinned: Vec<str>
+    pub groups: std.BTreeMap<str, str>
+    pub collapsed: Vec<str>
+    pub has_favorites_collapsed: bool
+    pub favorites_collapsed: bool
+}
+
+pub struct LastSelectedRecord {
+    pub has_session: bool
+    pub session: str
+    pub has_account: bool
+    pub account: str
+    pub has_role: bool
+    pub role: str
+}
+
+pub struct AccessProfileRecord {
+    pub alias: str
+    pub session_name: str
+    pub account_id: str
+    pub role_name: str
+    pub has_account_name: bool
+    pub account_name: str
+}
+
+pub struct AccessSetRecord {
+    pub name: str
+    pub profiles: Vec<AccessProfileRecord>
+}
+
+pub struct ActiveCredentialRecord {
+    pub profile_name: str
+    pub session_name: str
+    pub account_id: str
+    pub account_name: str
+    pub role_name: str
+    pub expiration: str
+    pub is_default: bool
+    pub has_region: bool
+    pub aws_region: str
+    pub has_activation_id: bool
+    pub activation_id: str
+}
+
+pub struct PreviousCredentialRecord {
+    pub profile_name: str
+    pub session_name: str
+    pub account_id: str
+    pub account_name: str
+    pub role_name: str
+    pub set_at: str
+    pub has_region: bool
+    pub aws_region: str
+}
+
+pub struct CredentialStateRecord {
+    pub active: Vec<ActiveCredentialRecord>
+    pub has_single_selection: bool
+    pub single_activation_id: str
+    pub single_cred: PreviousCredentialRecord
+    pub has_access_set_selection: bool
+    pub access_set_activation_id: str
+    pub access_set_name: str
+    pub access_set_at: str
+    pub access_set_profiles: Vec<ActiveCredentialRecord>
+    pub has_profiles_selection: bool
+}
+
+pub fn empty_prev_cred() -> PreviousCredentialRecord {
+    PreviousCredentialRecord {
+        profile_name: ""
+        session_name: ""
+        account_id: ""
+        account_name: ""
+        role_name: ""
+        set_at: ""
+        has_region: false
+        aws_region: ""
+    }
+}
+
+pub fn empty_cred_state() -> CredentialStateRecord {
+    CredentialStateRecord {
+        active: []
+        has_single_selection: false
+        single_activation_id: ""
+        single_cred: empty_prev_cred()
+        has_access_set_selection: false
+        access_set_activation_id: ""
+        access_set_name: ""
+        access_set_at: ""
+        access_set_profiles: []
+        has_profiles_selection: false
+    }
+}
+
+pub fn empty_layout() -> AccountLayoutRecord {
+    AccountLayoutRecord {
+        pinned: []
+        groups: std.BTreeMap.new<str, str>()
+        collapsed: []
+        has_favorites_collapsed: false
+        favorites_collapsed: false
+    }
+}
+
+/// Computes lowercase hex SHA-256 of `input`.
+pub fn sha256_hex(input: [u8]) -> str {
+    let digest: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(input, mut digest)
+    let hex: [u8; 16] = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(64)
+    for i in 0..32 {
+        let b = digest[i]
+        out.push_byte(hex[(b >> 4).to_u64()])
+        out.push_byte(hex[(b & 0x0f).to_u64()])
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "" }
+}
+
+/// Computes the 16-char lowercase hex SHA-256 prefix used for token cache filenames.
+pub fn sha256_hex16(input: [u8]) -> str {
+    let full = sha256_hex(input)
+    if full.len() >= 16 { full[0..16].clone() } else { full }
+}
+
+/// Current wall-clock UTC time in milliseconds since Unix epoch.
+pub fn now_utc_ms() -> i64 needs { std.sys.Clock } {
+    let ts = std.sys.Clock.wall()
+    ts.ns / 1_000_000i64
+}
+
+priv fn push_2d(mut out: std.bytes.Bytes, v: i64) {
+    let clamped = if v < 0 { 0i64 } else { v }
+    out.push_byte((48i64 + (clamped / 10) % 10).to_u8())
+    out.push_byte((48i64 + clamped % 10).to_u8())
+}
+
+priv fn push_3d(mut out: std.bytes.Bytes, v: i64) {
+    let clamped = if v < 0 { 0i64 } else { v }
+    out.push_byte((48i64 + (clamped / 100) % 10).to_u8())
+    out.push_byte((48i64 + (clamped / 10) % 10).to_u8())
+    out.push_byte((48i64 + clamped % 10).to_u8())
+}
+
+priv fn push_4d(mut out: std.bytes.Bytes, v: i64) {
+    let clamped = if v < 0 { 0i64 } else { v }
+    out.push_byte((48i64 + (clamped / 1000) % 10).to_u8())
+    out.push_byte((48i64 + (clamped / 100) % 10).to_u8())
+    out.push_byte((48i64 + (clamped / 10) % 10).to_u8())
+    out.push_byte((48i64 + clamped % 10).to_u8())
+}
+
+/// Howard Hinnant's civil-from-days algorithm: converts UTC epoch ms to `YYYY-MM-DDTHH:MM:SS.fffZ`.
+pub fn format_rfc3339_ms(epoch_ms: i64) -> str {
+    let secs = if epoch_ms >= 0 { epoch_ms / 1000 } else { (epoch_ms - 999) / 1000 }
+    let ms = epoch_ms - secs * 1000
+    let days = if secs >= 0 { secs / 86400 } else { (secs - 86399) / 86400 }
+    let rem = secs - days * 86400
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let sec = rem % 60
+
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = if m <= 2 { y0 + 1 } else { y0 }
+
+    let out = std.bytes.Bytes.with_capacity(24)
+    push_4d(mut out, y)
+    out.push_byte('-')
+    push_2d(mut out, m)
+    out.push_byte('-')
+    push_2d(mut out, d)
+    out.push_byte('T')
+    push_2d(mut out, hour)
+    out.push_byte(':')
+    push_2d(mut out, min)
+    out.push_byte(':')
+    push_2d(mut out, sec)
+    out.push_byte('.')
+    push_3d(mut out, ms)
+    out.push_byte('Z')
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "1970-01-01T00:00:00.000Z" }
+}
+
+/// Formats UTC epoch seconds adjusted by local timezone offset into `YYYY-MM-DDTHH:MM:SS` or `HH:MM`.
+pub fn format_local_datetime(epoch_secs: i64, hm_only: bool) -> str needs { std.sys.Clock } {
+    let ts = std.time.Timestamp { ns: epoch_secs * 1_000_000_000i64 }
+    let off = try { std.sys.Clock.zone_offset(ts)? } catch { std.sys.IoError { .. } => 0i64 }
+    let local_secs = epoch_secs + off
+    let days = if local_secs >= 0 { local_secs / 86400 } else { (local_secs - 86399) / 86400 }
+    let rem = local_secs - days * 86400
+    let hour = rem / 3600
+    let min = (rem % 3600) / 60
+    let sec = rem % 60
+    if hm_only {
+        let out = std.bytes.Bytes.with_capacity(5)
+        push_2d(mut out, hour)
+        out.push_byte(':')
+        push_2d(mut out, min)
+        return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "00:00" }
+    }
+    let z = days + 719468
+    let era = if z >= 0 { z / 146097 } else { (z - 146096) / 146097 }
+    let doe = z - era * 146097
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    let y0 = yoe + era * 400
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100)
+    let mp = (5 * doy + 2) / 153
+    let d = doy - (153 * mp + 2) / 5 + 1
+    let m = if mp < 10 { mp + 3 } else { mp - 9 }
+    let y = if m <= 2 { y0 + 1 } else { y0 }
+    let out = std.bytes.Bytes.with_capacity(19)
+    push_4d(mut out, y)
+    out.push_byte('-')
+    push_2d(mut out, m)
+    out.push_byte('-')
+    push_2d(mut out, d)
+    out.push_byte('T')
+    push_2d(mut out, hour)
+    out.push_byte(':')
+    push_2d(mut out, min)
+    out.push_byte(':')
+    push_2d(mut out, sec)
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "1970-01-01T00:00:00" }
+}
+
+/// Generates a random UUID v4 string using `std.sys.Random`.
+pub fn uuid_v4() -> str needs { std.sys.Random } {
+    let raw = try { std.sys.Random.bytes(16)? } catch {
+        std.os.Errno { .. } => return "00000000-0000-4000-8000-000000000000"
+    }
+    if raw.len() < 16 { return "00000000-0000-4000-8000-000000000000" }
+    let bytes: [u8; 16] = [0u8; 16]
+    for i in 0..16 { bytes[i] = raw[i] }
+    bytes[6] = (bytes[6] & 0x0fu8) | 0x40u8
+    bytes[8] = (bytes[8] & 0x3fu8) | 0x80u8
+    let hex: [u8; 16] = b"0123456789abcdef"
+    let out = std.bytes.Bytes.with_capacity(36)
+    for i in 0..16 {
+        if i == 4 || i == 6 || i == 8 || i == 10 { out.push_byte('-') }
+        let b = bytes[i]
+        out.push_byte(hex[(b >> 4).to_u64()])
+        out.push_byte(hex[(b & 0x0f).to_u64()])
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "00000000-0000-4000-8000-000000000000" }
+}
+
+// --- JSON encoding helpers ---
+
+pub fn push_json_str(mut out: std.bytes.Bytes, s: [u8]) {
+    let hex: [u8; 16] = b"0123456789abcdef"
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s[i]
+        if b == '"' {
+            out.push_bytes(b"\\\"")
+        } else if b == '\\' {
+            out.push_bytes(b"\\\\")
+        } else if b == '\n' {
+            out.push_bytes(b"\\n")
+        } else if b == '\r' {
+            out.push_bytes(b"\\r")
+        } else if b == '\t' {
+            out.push_bytes(b"\\t")
+        } else if b < 0x20u8 {
+            out.push_bytes(b"\\u00")
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 0x0f).to_u64()])
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+pub fn push_json_i64(mut out: std.bytes.Bytes, v: i64) {
+    if v < 0 {
+        out.push_byte('-')
+        out.push_u64((-v).to_u64())
+    } else {
+        out.push_u64(v.to_u64())
+    }
+}
+
+pub fn push_json_str_list(mut out: std.bytes.Bytes, items: [str]) {
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        push_json_str(mut out, items[i])
+    }
+    out.push_byte(']')
+}
+
+pub fn push_json_str_map(mut out: std.bytes.Bytes, m: std.BTreeMap<str, str>) {
+    out.push_byte('{')
+    let first = true
+    m.for_each { k, v =>
+        if !first { out.push_byte(',') }
+        push_json_str(mut out, k)
+        out.push_byte(':')
+        push_json_str(mut out, v)
+        first = false
+    }
+    out.push_byte('}')
+}
+
+// --- JSON Value inspection helpers ---
+
+pub fn json_obj_get(v: std.json.Value, key: str) -> Option<view std.json.Value> {
+    match v {
+        std.json.Value.Object { keys, values } => {
+            // Last matching key wins (matching serde_json/JSON.parse)
+            let found: Option<u64> = .None
+            for i in 0..keys.len() {
+                if keys[i] == key { found = .Some(i) }
+            }
+            match found {
+                .Some(idx) => .Some(values[idx])
+                .None => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn json_as_str(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Str { value } => .Some(value.clone())
+        _ => .None
+    }
+}
+
+pub fn json_as_bool(v: std.json.Value) -> Option<bool> {
+    match v {
+        std.json.Value.Bool { value } => .Some(value)
+        _ => .None
+    }
+}
+
+pub fn json_as_f64(v: std.json.Value) -> Option<f64> {
+    match v {
+        std.json.Value.Number { value } => {
+            try { .Some(std.num.parse_f64(value.text)?) } catch {
+                std.Malformed { .. } => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn json_as_i64(v: std.json.Value) -> Option<i64> {
+    match v {
+        std.json.Value.Number { value } => {
+            try { .Some(std.num.parse_i64(value.text)?) } catch {
+                std.Malformed { .. } => .None
+                std.Overflow { .. } => .None
+            }
+        }
+        _ => .None
+    }
+}
+
+pub fn json_field_str(v: std.json.Value, key: str) -> Option<str> {
+    match json_obj_get(v, key) {
+        .Some(fv) => json_as_str(fv)
+        .None => .None
+    }
+}
+
+pub fn json_field_bool(v: std.json.Value, key: str) -> Option<bool> {
+    match json_obj_get(v, key) {
+        .Some(fv) => json_as_bool(fv)
+        .None => .None
+    }
+}
+
+pub fn json_field_i64(v: std.json.Value, key: str) -> Option<i64> {
+    match json_obj_get(v, key) {
+        .Some(fv) => json_as_i64(fv)
+        .None => .None
+    }
+}
+
+pub fn parse_json_value(bytes: [u8]) -> std.json.Value fails { Problem } {
+    let slice: [u8] = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        bytes[3..bytes.len()]
+    } else {
+        bytes
+    }
+    let text = try { std.text.from_utf8_slice(slice)? } catch {
+        std.Malformed { .. } => fail problem(.InvalidJson, "Invalid UTF-8 in JSON")
+    }
+    try { std.json.decode<std.json.Value>(text)? } catch {
+        std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON")
+    }
+}
+
+// --- Filesystem helpers ---
+
+pub fn parent_dir(path: str) -> str {
+    let raw: [u8] = path
+    let i = raw.len()
+    while i > 0 {
+        i -= 1
+        if raw[i] == '/' || raw[i] == '\\' {
+            if i == 0 { return "/" }
+            return path[0..i].clone()
+        }
+    }
+    "."
+}
+
+pub fn read_file_opt(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } fails { Problem } {
+    let exists = try { std.sys.Fs.exists(path)? } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !exists { return .None }
+    let data = try { std.sys.Fs.read(path)? } catch {
+        std.sys.IoError { .. } => fail problem(.Io, "Unable to read $path")
+    }
+    .Some(move data)
+}
+
+pub fn read_json_opt(path: str) -> Option<std.json.Value> needs { std.sys.Fs } fails { Problem } {
+    let .Some(bytes) = read_file_opt(path)? else { return .None }
+    .Some(parse_json_value(bytes)?)
+}
+
+pub fn write_atomic_bytes(path: str, bytes: [u8]) needs { std.sys.Fs } fails { Problem } {
+    let dir = parent_dir(path)
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => fail problem(.Io, "Unable to create directory $dir")
+    }
+    try { std.sys.Fs.write_atomic(path, bytes)? } catch {
+        std.sys.IoError { .. } => fail problem(.Io, "Unable to write $path")
+    }
+}
+
+pub fn remove_file_if_exists(path: str) needs { std.sys.Fs } {
+    let ok = try {
+        std.sys.Fs.remove(path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    let _ = ok
+}
+
+pub fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind is .File
+}
+
+pub fn is_directory(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind is .Dir
+}
+
+// --- Validators matching `crates/sesh-workflow/src/validation.rs` & `crates/sesh-core/src/snapshot/access_sets.rs` ---
+
+pub fn validate_session_name(name: str) fails { Problem } {
+    if sesh_sso.trim_ini_bytes(name).len() == 0 {
+        fail problem(.InvalidInput, "Session name is required")
+    }
+}
+
+/// Validates `https://...` with non-empty host and no embedded userinfo (`@`).
+pub fn validate_start_url(url: str) fails { Problem } {
+    let b: [u8] = url
+    if b.len() < 9 || !std.bytes.eq(b[0..8], b"https://") {
+        fail problem(.InvalidInput, "SSO start URL must use HTTPS")
+    }
+    let rest = b[8..b.len()]
+    let slash = std.bytes.find_byte(rest, 0, rest.len(), '/')
+    let authority = rest[0..slash]
+    if authority.len() == 0 || std.bytes.find_byte(authority, 0, authority.len(), '@') < authority.len() {
+        fail problem(.InvalidInput, "SSO start URL must use HTTPS")
+    }
+}
+
+/// Matches `^[a-z]{2}(?:-[a-z]+)+-[0-9]+$` with zero regex!
+pub fn is_valid_aws_region_strict(raw: [u8]) -> bool {
+    let n = raw.len()
+    if n < 6 { return false }
+    if raw[0] < 'a' || raw[0] > 'z' || raw[1] < 'a' || raw[1] > 'z' || raw[2] != '-' {
+        return false
+    }
+    let pos: u64 = 3
+    let middle_parts: u64 = 0
+    while pos < n {
+        let dash = std.bytes.find_byte(raw, pos, n, '-')
+        if dash >= n {
+            // Final numeric segment `[0-9]+`
+            if pos >= n || middle_parts == 0 { return false }
+            for i in pos..n {
+                if raw[i] < '0' || raw[i] > '9' { return false }
+            }
+            return true
+        }
+        // Middle `[a-z]+` segment
+        if dash == pos { return false }
+        for i in pos..dash {
+            if raw[i] < 'a' || raw[i] > 'z' { return false }
+        }
+        middle_parts += 1
+        pos = dash + 1
+    }
+    false
+}
+
+pub fn validate_aws_region_strict(aws_region: str) fails { Problem } {
+    if !is_valid_aws_region_strict(aws_region) {
+        fail problem(.InvalidInput, "Invalid AWS region")
+    }
+}
+
+pub fn is_valid_alias(raw: [u8]) -> bool {
+    let n = raw.len()
+    if n == 0 || n > 128 { return false }
+    for i in 0..n {
+        let c = raw[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn is_valid_lowercase_alias(raw: [u8]) -> bool {
+    if !is_valid_alias(raw) { return false }
+    for i in 0..raw.len() {
+        if raw[i] >= 'A' && raw[i] <= 'Z' { return false }
+    }
+    true
+}
+
+pub fn validate_profile_alias_opt(profile: str) fails { Problem } {
+    if profile.len() > 0 && !is_valid_alias(profile) {
+        fail problem(.InvalidInput, "Invalid CLI profile name")
+    }
+}
+
+pub fn validate_group_name(name: str) fails { Problem } {
+    let b: [u8] = name
+    let n = b.len()
+    if n == 0 || sesh_sso.trim_ini_bytes(b).len() != n {
+        fail problem(.InvalidInput, "Group names must be 1–64 characters without leading or trailing spaces")
+    }
+    // Count UTF-8 codepoints and reject ASCII control chars (< 0x20 or 0x7f).
+    let chars: u64 = 0
+    for i in 0..n {
+        let c = b[i]
+        if c < 0x20u8 || c == 0x7fu8 {
+            fail problem(.InvalidInput, "Group names must be 1–64 characters without leading or trailing spaces")
+        }
+        if (c & 0xc0u8) != 0x80u8 {
+            chars += 1
+        }
+    }
+    if chars == 0 || chars > 64 {
+        fail problem(.InvalidInput, "Group names must be 1–64 characters without leading or trailing spaces")
+    }
+}
+
+pub fn is_valid_account_id(raw: [u8]) -> bool {
+    if raw.len() != 12 { return false }
+    for i in 0..12 {
+        if raw[i] < '0' || raw[i] > '9' { return false }
+    }
+    true
+}
+
+pub fn is_valid_role_name(raw: [u8]) -> bool {
+    let n = raw.len()
+    if n == 0 || n > 64 { return false }
+    for i in 0..n {
+        let c = raw[i]
+        let ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')
+            || c == '_' || c == '+' || c == '=' || c == ',' || c == '.' || c == '@' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+pub fn eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() {
+        let ca = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32 } else { a[i] }
+        let cb = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32 } else { b[i] }
+        if ca != cb { return false }
+    }
+    true
+}

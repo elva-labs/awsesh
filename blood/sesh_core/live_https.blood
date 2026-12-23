@@ -1,0 +1,382 @@
+namespace sesh_core
+
+priv const RELEASES_BASE: str = "https://github.com/elva-labs/awsesh/releases"
+priv const LATEST_META_URL: str = "https://github.com/elva-labs/awsesh/releases/latest/download/release.json"
+priv const RELEASE_LIST_URL: str = "https://api.github.com/repos/elva-labs/awsesh/releases?per_page=30"
+
+priv fn env_opt(key: str) -> str needs { std.sys.Env } {
+    match std.sys.Env.var(key) {
+        .Some(v) => v
+        .None => ""
+    }
+}
+
+priv fn env_flag(key: str) -> bool needs { std.sys.Env } {
+    env_opt(key) == "true"
+}
+
+/// Resolves the AWS SSO OIDC or Portal base endpoint honoring standard AWS env overrides.
+pub fn resolve_sso_endpoint_env(aws_region: str, service: sesh_sso.Service) -> str needs { std.sys.Env } fails { sesh_storage.Problem } {
+    let custom = if env_flag("AWS_IGNORE_CONFIGURED_ENDPOINT_URLS") {
+        ""
+    } else {
+        let svc_var = match service {
+            .Oidc => env_opt("AWS_ENDPOINT_URL_SSO_OIDC")
+            .Portal => env_opt("AWS_ENDPOINT_URL_SSO")
+        }
+        if svc_var.len() > 0 { svc_var } else { env_opt("AWS_ENDPOINT_URL") }
+    }
+    let flags = sesh_sso.EndpointFlags {
+        fips: env_flag("AWS_USE_FIPS_ENDPOINT")
+        dual_stack: env_flag("AWS_USE_DUALSTACK_ENDPOINT")
+    }
+    try {
+        sesh_sso.resolve_endpoint_url(aws_region, service, flags, custom)?
+    } catch {
+        sesh_sso.Problem { message, .. } => fail sesh_storage.problem(.InvalidInput, message)
+    }
+}
+
+priv fn join_url(base: str, path: str) -> str {
+    let b = if base.ends_with("/") { base[0..base.len() - 1].clone() } else { base.clone() }
+    "${b}${path}"
+}
+
+priv fn url_encode_query(s: str) -> str {
+    let raw: [u8] = s
+    let hex: [u8; 16] = b"0123456789ABCDEF"
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 16)
+    for i in 0..raw.len() {
+        let b = raw[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if ok {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 0x0f).to_u64()])
+        }
+    }
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => s.clone() }
+}
+
+priv fn sso_execute(req: http.ClientRequest) -> http.ClientResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { sesh_storage.Problem } {
+    // Allow http:// + private IPs when user overrides AWS_ENDPOINT_URL (e.g., localhost tests/proxies).
+    let cfg = http.ClientFetchConfig { allow_http: true, allow_private_ips: true }
+    provide { http.DnsLookup } {
+        provide { http.ClientFetch(cfg) } {
+            try { http.Client.execute(req)? } catch {
+                _ => fail sesh_storage.problem(.Io, "AWS SSO HTTP request failed")
+            }
+        }
+    }
+}
+
+priv fn extract_aws_error_code(resp: http.ClientResponse) -> str {
+    if resp.header("x-amzn-errortype") is .Some(et) {
+        let norm = sesh_sso.normalize_error_code_bytes(et)
+        let s = std.text.from_utf8_lossy(norm)
+        if s.len() > 0 { return s }
+    }
+    if (try sesh_storage.parse_json_value(resp.bytes())) is .Ok(v) {
+        if sesh_storage.json_field_str(v, "error") is .Some(e) { return e }
+        if sesh_storage.json_field_str(v, "code") is .Some(c) { return c }
+        if sesh_storage.json_field_str(v, "__type") is .Some(t) {
+            return std.text.from_utf8_lossy(sesh_sso.normalize_error_code_bytes(t))
+        }
+    }
+    "Unknown"
+}
+
+/// Live HTTPS `POST /client/register` + `POST /device_authorization`.
+pub fn sso_start_login_live(aws_region: str, start_url: str) -> sesh_sso.SsoLoginInfo needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { sesh_storage.Problem } {
+    let base = resolve_sso_endpoint_env(aws_region, .Oidc)?
+    let req1 = http.ClientRequest.post(join_url(base, "/client/register"))
+        .with_json_body("{\"clientName\":\"awsesh\",\"clientType\":\"public\"}")
+    let resp1 = sso_execute(req1)?
+    if !resp1.is_ok() {
+        let code = extract_aws_error_code(resp1)
+        fail sesh_storage.problem(.Io, "AWS SSO register failed (HTTP ${resp1.status}: $code)")
+    }
+    let v1 = sesh_storage.parse_json_value(resp1.bytes())?
+    let client_id = sesh_storage.json_field_str(v1, "clientId") ?? ""
+    let client_secret = sesh_storage.json_field_str(v1, "clientSecret") ?? ""
+
+    let body2 = std.bytes.Bytes.with_capacity(256)
+    body2.push_bytes(b"{\"clientId\":")
+    sesh_storage.push_json_str(mut body2, client_id)
+    body2.push_bytes(b",\"clientSecret\":")
+    sesh_storage.push_json_str(mut body2, client_secret)
+    body2.push_bytes(b",\"startUrl\":")
+    sesh_storage.push_json_str(mut body2, start_url)
+    body2.push_byte('}')
+    let body2_s = try { std.bytes.Bytes.into_str(move body2)? } catch { std.Malformed { .. } => "{}" }
+
+    let req2 = http.ClientRequest.post(join_url(base, "/device_authorization"))
+        .with_json_body(body2_s)
+    let resp2 = sso_execute(req2)?
+    if !resp2.is_ok() {
+        let code = extract_aws_error_code(resp2)
+        fail sesh_storage.problem(.Io, "AWS SSO device authorization failed (HTTP ${resp2.status}: $code)")
+    }
+    let v2 = sesh_storage.parse_json_value(resp2.bytes())?
+    sesh_sso.SsoLoginInfo {
+        verification_uri: sesh_storage.json_field_str(v2, "verificationUri") ?? ""
+        verification_uri_complete: sesh_storage.json_field_str(v2, "verificationUriComplete") ?? ""
+        user_code: sesh_storage.json_field_str(v2, "userCode") ?? ""
+        device_code: sesh_storage.json_field_str(v2, "deviceCode") ?? ""
+        interval: sesh_storage.json_field_i64(v2, "interval") ?? 5i64
+        client_id
+        client_secret
+        expires_in: sesh_storage.json_field_i64(v2, "expiresIn") ?? 600i64
+        start_url: start_url.clone()
+    }
+}
+
+/// Live HTTPS `POST /token` poll (returns `.None` when pending/slow_down).
+pub fn sso_poll_token_live(
+    aws_region: str,
+    client_id: str,
+    client_secret: str,
+    device_code: str,
+) -> Option<sesh_sso.TokenResult> needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { sesh_storage.Problem } {
+    let base = resolve_sso_endpoint_env(aws_region, .Oidc)?
+    let body = std.bytes.Bytes.with_capacity(256)
+    body.push_bytes(b"{\"clientId\":")
+    sesh_storage.push_json_str(mut body, client_id)
+    body.push_bytes(b",\"clientSecret\":")
+    sesh_storage.push_json_str(mut body, client_secret)
+    body.push_bytes(b",\"grantType\":\"urn:ietf:params:oauth:grant-type:device_code\",\"deviceCode\":")
+    sesh_storage.push_json_str(mut body, device_code)
+    body.push_byte('}')
+    let body_s = try { std.bytes.Bytes.into_str(move body)? } catch { std.Malformed { .. } => "{}" }
+    let req = http.ClientRequest.post(join_url(base, "/token")).with_json_body(body_s)
+    let resp = sso_execute(req)?
+    if !resp.is_ok() {
+        let code = extract_aws_error_code(resp)
+        if sesh_sso.is_pending_code(code) { return .None }
+        if sesh_sso.is_expired_code(code) {
+            fail sesh_storage.problem(.Unauthorized, "Device code expired - please try again")
+        }
+        fail sesh_storage.problem(.Io, "AWS SSO token poll failed (HTTP ${resp.status}: $code)")
+    }
+    let v = sesh_storage.parse_json_value(resp.bytes())?
+    let tok = sesh_storage.json_field_str(v, "accessToken") ?? ""
+    if tok.len() == 0 { return .None }
+    let exp = sesh_storage.json_field_i64(v, "expiresIn") ?? 28800i64
+    .Some(sesh_sso.TokenResult { token: tok, expires_in: exp })
+}
+
+/// Live HTTPS paginated `GET /assignment/accounts`.
+pub fn sso_list_accounts_live(aws_region: str, access_token: str) -> Vec<sesh_storage.CachedAccount> needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { sesh_storage.Problem } {
+    let base = resolve_sso_endpoint_env(aws_region, .Portal)?
+    let out: Vec<sesh_storage.CachedAccount> = []
+    let next_token = ""
+    loop {
+        let path = if next_token.len() > 0 {
+            "/assignment/accounts?next_token=${url_encode_query(next_token)}"
+        } else {
+            "/assignment/accounts"
+        }
+        let req0 = http.ClientRequest.get(join_url(base, path))
+        let req = try { req0.with_header("x-amz-sso_bearer_token", access_token)? } catch {
+            _ => fail sesh_storage.problem(.InvalidInput, "Invalid SSO bearer token")
+        }
+        let resp = sso_execute(req)?
+        if resp.status == 401u16 {
+            fail sesh_storage.problem(.Unauthorized, "SSO session expired; sign in again")
+        }
+        if !resp.is_ok() {
+            let code = extract_aws_error_code(resp)
+            fail sesh_storage.problem(.Io, "AWS SSO listAccounts failed (HTTP ${resp.status}: $code)")
+        }
+        let v = sesh_storage.parse_json_value(resp.bytes())?
+        if sesh_storage.json_obj_get(v, "accountList") is .Some(av) {
+            if av is std.json.Value.List { items } {
+                for i in 0..items.len() {
+                    let it = items[i]
+                    let aid = sesh_storage.json_field_str(it, "accountId") ?? ""
+                    let aname = sesh_storage.json_field_str(it, "accountName") ?? ""
+                    if aid.len() > 0 {
+                        out.push(sesh_storage.CachedAccount {
+                            account_id: aid
+                            name: aname
+                            roles: []
+                            roles_loaded: false
+                        })
+                    }
+                }
+            }
+        }
+        next_token = sesh_storage.json_field_str(v, "nextToken") ?? ""
+        if next_token.len() == 0 { break }
+    }
+    out.sort_by { a, b => a.name.cmp(b.name) }
+    out
+}
+
+/// Live HTTPS paginated `GET /assignment/roles`.
+pub fn sso_list_roles_live(aws_region: str, access_token: str, account_id: str) -> Vec<str> needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { sesh_storage.Problem } {
+    let base = resolve_sso_endpoint_env(aws_region, .Portal)?
+    let out: Vec<str> = []
+    let next_token = ""
+    loop {
+        let path = if next_token.len() > 0 {
+            "/assignment/roles?account_id=${url_encode_query(account_id)}&next_token=${url_encode_query(next_token)}"
+        } else {
+            "/assignment/roles?account_id=${url_encode_query(account_id)}"
+        }
+        let req0 = http.ClientRequest.get(join_url(base, path))
+        let req = try { req0.with_header("x-amz-sso_bearer_token", access_token)? } catch {
+            _ => fail sesh_storage.problem(.InvalidInput, "Invalid SSO bearer token")
+        }
+        let resp = sso_execute(req)?
+        if resp.status == 401u16 {
+            fail sesh_storage.problem(.Unauthorized, "SSO session expired; sign in again")
+        }
+        if !resp.is_ok() {
+            let code = extract_aws_error_code(resp)
+            fail sesh_storage.problem(.Io, "AWS SSO listAccountRoles failed (HTTP ${resp.status}: $code)")
+        }
+        let v = sesh_storage.parse_json_value(resp.bytes())?
+        if sesh_storage.json_obj_get(v, "roleList") is .Some(rv) {
+            if rv is std.json.Value.List { items } {
+                for i in 0..items.len() {
+                    if sesh_storage.json_field_str(items[i], "roleName") is .Some(rn) {
+                        if rn.len() > 0 { out.push(move rn) }
+                    }
+                }
+            }
+        }
+        next_token = sesh_storage.json_field_str(v, "nextToken") ?? ""
+        if next_token.len() == 0 { break }
+    }
+    out.sort()
+    out
+}
+
+/// Live HTTPS `GET /federation/credentials`.
+pub fn sso_get_role_credentials_live(
+    aws_region: str,
+    access_token: str,
+    account_id: str,
+    role_name: str,
+) -> sesh_sso.RoleCredentials needs { std.sys.Env, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { sesh_storage.Problem } {
+    let base = resolve_sso_endpoint_env(aws_region, .Portal)?
+    let path = "/federation/credentials?account_id=${url_encode_query(account_id)}&role_name=${url_encode_query(role_name)}"
+    let req0 = http.ClientRequest.get(join_url(base, path))
+    let req = try { req0.with_header("x-amz-sso_bearer_token", access_token)? } catch {
+        _ => fail sesh_storage.problem(.InvalidInput, "Invalid SSO bearer token")
+    }
+    let resp = sso_execute(req)?
+    if resp.status == 401u16 {
+        fail sesh_storage.problem(.Unauthorized, "SSO session expired; sign in again")
+    }
+    if !resp.is_ok() {
+        let code = extract_aws_error_code(resp)
+        fail sesh_storage.problem(.Io, "AWS SSO getRoleCredentials failed (HTTP ${resp.status}: $code)")
+    }
+    try {
+        sesh_sso.parse_role_credentials_json(resp.bytes())?
+    } catch {
+        sesh_sso.Problem { message, .. } => fail sesh_storage.problem(.InvalidJson, message)
+    }
+}
+
+// --- Live HTTPS Auto-Updater (replaces reqwest + sha2 in `packages/desktop/src/updater_release.rs`!) ---
+
+priv fn updater_https_get(url: str, accept: str, timeout_ms: u64, max_bytes: u64) -> http.ClientResponse needs { std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { sesh_storage.Problem } {
+    let req0 = http.ClientRequest.get(url)
+        .with_timeout(http.ClientTimeout { connect_ms: 15_000, headers_ms: timeout_ms, total_ms: timeout_ms, idle_ms: 30_000 })
+        .with_max_response_bytes(max_bytes)
+    let req1 = try { req0.with_header("User-Agent", "Sesh")? } catch {
+        _ => fail sesh_storage.problem(.InvalidInput, "Invalid User-Agent header")
+    }
+    let req = try { req1.with_header("Accept", accept)? } catch {
+        _ => fail sesh_storage.problem(.InvalidInput, "Invalid Accept header")
+    }
+    let cfg = http.ClientFetchConfig.default()
+    let resp = provide { http.DnsLookup } {
+        provide { http.ClientFetch(cfg) } {
+            try { http.execute_with_redirects(req, http.RedirectConfig {})? } catch {
+                _ => fail sesh_storage.problem(.Io, "Update HTTP request failed")
+            }
+        }
+    }
+    if !resp.is_ok() {
+        fail sesh_storage.problem(.Io, "Update server returned ${resp.status}")
+    }
+    resp
+}
+
+/// Live HTTPS check for stable or beta desktop updates, returning exact `updater_release::Check` JSON.
+pub fn updater_check_live_json(
+    version: str,
+    os_name: str,
+    arch_name: str,
+    exe_path: str,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { sesh_storage.Problem } {
+    let .Some(cur_span) = sesh_updater.parse_version_span(version) else {
+        fail sesh_storage.problem(.InvalidInput, sesh_updater.INVALID_VERSION_MSG)
+    }
+    let asset_opt = sesh_updater.desktop_asset_for_target(os_name, arch_name)
+    let .Some(asset) = asset_opt else {
+        return "{\"supported\":false,\"available\":false,\"version\":null,\"url\":null,\"command\":null}"
+    }
+    let is_win = os_name == "windows"
+    let scoop = if is_win && exe_path.len() > 0 { sesh_updater.scoop_managed(exe_path) } else { false }
+    let url = if cur_span.is_beta { RELEASE_LIST_URL } else { LATEST_META_URL }
+    let accept = if cur_span.is_beta { "application/vnd.github+json" } else { "*/*" }
+    let resp = updater_https_get(url, accept, 15_000, 4_194_304)?
+    let res = try {
+        sesh_updater.check_release_json(resp.bytes(), version, asset, scoop)?
+    } catch {
+        sesh_updater.Problem { message, .. } => fail sesh_storage.problem(.InvalidInput, message)
+    }
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_bytes(b"{\"supported\":true,\"available\":")
+    out.push_str(if res.available { "true" } else { "false" })
+    out.push_bytes(b",\"version\":")
+    if res.has_version { sesh_storage.push_json_str(mut out, res.version) } else { out.push_bytes(b"null") }
+    out.push_bytes(b",\"url\":")
+    if res.has_version { sesh_storage.push_json_str(mut out, res.url) } else { out.push_bytes(b"null") }
+    out.push_bytes(b",\"command\":")
+    if res.command.len() > 0 { sesh_storage.push_json_str(mut out, res.command) } else { out.push_bytes(b"null") }
+    out.push_byte('}')
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+}
+
+/// Live HTTPS download + SHA256SUMS + hardware SHA-256 verification + atomic staging persist.
+pub fn updater_download_live(
+    version: str,
+    asset: str,
+    dest_dir: str,
+) -> str needs { std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { sesh_storage.Problem } {
+    try { sesh_updater.validate_version_bytes(version)? } catch {
+        sesh_updater.Problem { message, .. } => fail sesh_storage.problem(.InvalidInput, message)
+    }
+    if !sesh_updater.is_valid_desktop_asset(asset) {
+        fail sesh_storage.problem(.InvalidInput, "Invalid desktop release asset")
+    }
+    let base = "${RELEASES_BASE}/download/v${version}"
+    let sums_resp = updater_https_get("${base}/SHA256SUMS", "*/*", 30_000, 1_048_576)?
+    let .Some(exp_slice) = sesh_updater.find_sha256sum_bytes(sums_resp.bytes(), asset) else {
+        fail sesh_storage.problem(.InvalidInput, "The $version release has no checksum for $asset")
+    }
+    let expected: [u8; 64] = [0u8; 64]
+    for i in 0..64 { expected[i] = exp_slice[i] }
+
+    // Download release archive (up to 128 MiB) over HTTPS with redirects, verify hardware SHA-256, and atomic-write.
+    let arch_resp = updater_https_get("${base}/${asset}", "*/*", 600_000, 134_217_728)?
+    let body = arch_resp.bytes()
+    if body.len() == 0 {
+        fail sesh_storage.problem(.Io, "Empty update download")
+    }
+    if !sesh_updater.verify_sha256_bytes(body, expected) {
+        fail sesh_storage.problem(.InvalidInput, "The downloaded update does not match its published checksum")
+    }
+    let dest = "${dest_dir}/${asset}"
+    sesh_storage.write_atomic_bytes(dest, body)?
+    dest
+}

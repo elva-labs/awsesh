@@ -1,0 +1,783 @@
+namespace sesh_core
+
+priv fn req_str(args: std.json.Value, key: str) -> str fails { sesh_storage.Problem } {
+    let .Some(s) = sesh_storage.json_field_str(args, key) else {
+        fail sesh_storage.problem(.InvalidInput, "Expected a string argument")
+    }
+    s
+}
+
+priv fn opt_str(args: std.json.Value, key: str) -> Option<str> fails { sesh_storage.Problem } {
+    match sesh_storage.json_obj_get(args, key) {
+        .None => .None
+        .Some(v) => match v {
+            std.json.Value.Null => .None
+            std.json.Value.Str { value } => .Some(value.clone())
+            _ => fail sesh_storage.problem(.InvalidInput, "Expected a string argument")
+        }
+    }
+}
+
+priv fn str_or_empty(args: std.json.Value, key: str) -> str fails { sesh_storage.Problem } {
+    match sesh_storage.json_obj_get(args, key) {
+        .None => ""
+        .Some(v) => match v {
+            std.json.Value.Str { value } => value.clone()
+            _ => fail sesh_storage.problem(.InvalidInput, "Expected a string argument")
+        }
+    }
+}
+
+priv fn flag_bool(args: std.json.Value, key: str) -> bool {
+    sesh_storage.json_field_bool(args, key) ?? false
+}
+
+priv fn parse_profiles_arg(args: std.json.Value, key: str) -> Vec<sesh_storage.AccessProfileRecord> fails { sesh_storage.Problem } {
+    let .Some(pv) = sesh_storage.json_obj_get(args, key) else {
+        fail sesh_storage.problem(.InvalidInput, "Expected a list of profiles")
+    }
+    let out: Vec<sesh_storage.AccessProfileRecord> = []
+    match pv {
+        std.json.Value.List { items } => {
+            for i in 0..items.len() {
+                let it = items[i]
+                let alias = req_str(it, "alias")?
+                let session_name = req_str(it, "sessionName")?
+                let account_id = req_str(it, "accountId")?
+                let role_name = req_str(it, "roleName")?
+                out.push(sesh_storage.AccessProfileRecord {
+                    alias
+                    session_name
+                    account_id
+                    role_name
+                    has_account_name: false
+                    account_name: ""
+                })
+            }
+        }
+        _ => fail sesh_storage.problem(.InvalidInput, "Expected a list of profiles")
+    }
+    out
+}
+
+priv fn pending_login_path(p: sesh_storage.CorePaths, name: str) -> str {
+    "${p.data_dir}/storage/pending-login/${sesh_storage.sha256_hex(name)}.json"
+}
+
+priv fn require_session(p: sesh_storage.CorePaths, name: str) -> sesh_storage.SessionRecord needs { std.sys.Fs } fails { sesh_storage.Problem } {
+    let .Some(s) = sesh_storage.get_session(p, name)? else {
+        fail sesh_storage.problem(.NotFound, "SSO session not found: $name")
+    }
+    s
+}
+
+priv fn require_account_in_cache(p: sesh_storage.CorePaths, name: str, account_id: str) -> sesh_storage.CachedAccount needs { std.sys.Fs } fails { sesh_storage.Problem } {
+    let .Some(cache) = sesh_storage.get_account_cache(p, name) else {
+        fail sesh_storage.problem(.NotFound, "Account not found; refresh the account list")
+    }
+    for a in cache.accounts {
+        if a.account_id == account_id {
+            return sesh_storage.CachedAccount {
+                account_id: a.account_id.clone()
+                name: a.name.clone()
+                roles: a.roles.clone()
+                roles_loaded: a.roles_loaded
+            }
+        }
+    }
+    fail sesh_storage.problem(.NotFound, "Account not found; refresh the account list")
+}
+
+priv fn refresh_accounts_op(
+    p: sesh_storage.CorePaths,
+    name: str,
+) -> sesh_storage.AccountCacheRecord needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { sesh_storage.Problem } {
+    let sess = require_session(p, name)?
+    let now_ms = sesh_storage.now_utc_ms()
+    let .Some(tok) = sesh_storage.get_valid_token(p, sess.start_url, now_ms)? else {
+        fail sesh_storage.problem(.Unauthorized, "Sign in to this SSO session first")
+    }
+    let scope = sesh_storage.compute_role_scope(tok, sess)
+    let fresh = sso_list_accounts_live(sess.sso_region, tok.token)?
+    if sesh_storage.get_account_cache(p, name) is .Some(prev) {
+        if prev.has_role_scope && prev.role_scope == scope {
+            for i in 0..fresh.len() {
+                let aid = fresh[i].account_id
+                for pa in prev.accounts {
+                    if pa.account_id == aid && pa.roles_loaded {
+                        fresh[i].roles = pa.roles.clone()
+                        fresh[i].roles_loaded = true
+                        break
+                    }
+                }
+            }
+        }
+    }
+    let cache = sesh_storage.AccountCacheRecord {
+        accounts: move fresh
+        last_updated: sesh_storage.now_utc_ms()
+        has_role_scope: true
+        role_scope: scope
+    }
+    sesh_storage.save_account_cache(p, name, cache)?
+    cache
+}
+
+priv fn load_roles_op(
+    p: sesh_storage.CorePaths,
+    name: str,
+    account_id: str,
+    refresh: bool,
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { sesh_storage.Problem } {
+    let sess = require_session(p, name)?
+    let now_ms = sesh_storage.now_utc_ms()
+    let .Some(tok) = sesh_storage.get_valid_token(p, sess.start_url, now_ms)? else {
+        fail sesh_storage.problem(.Unauthorized, "Sign in to this SSO session first")
+    }
+    let scope = sesh_storage.compute_role_scope(tok, sess)
+    let need_fetch = refresh
+    if !need_fetch {
+        let cached = sesh_storage.get_account_cache(p, name)
+        match cached {
+            .Some(c) => {
+                if !c.has_role_scope || c.role_scope != scope {
+                    need_fetch = true
+                } else {
+                    let loaded = for a in c.accounts {
+                        if a.account_id == account_id { break a.roles_loaded }
+                    } else { false }
+                    if !loaded { need_fetch = true }
+                }
+            }
+            .None => need_fetch = true
+        }
+    }
+    if need_fetch {
+        let roles = sso_list_roles_live(sess.sso_region, tok.token, account_id)?
+        let .Some(cache) = sesh_storage.get_account_cache(p, name) else {
+            fail sesh_storage.problem(.NotFound, "Account cache no longer exists")
+        }
+        let scope_match = cache.has_role_scope && cache.role_scope == scope
+        for i in 0..cache.accounts.len() {
+            if !scope_match {
+                cache.accounts[i].roles = []
+                cache.accounts[i].roles_loaded = false
+            }
+            if cache.accounts[i].account_id == account_id {
+                cache.accounts[i].roles = roles.clone()
+                cache.accounts[i].roles_loaded = true
+            }
+        }
+        cache.has_role_scope = true
+        cache.role_scope = scope
+        sesh_storage.save_account_cache(p, name, cache)?
+    }
+    sesh_storage.build_snapshot_json(p, true, name, false, false)?
+}
+
+priv fn workspace_file(p: sesh_storage.CorePaths) -> str {
+    "${p.config_dir}/workspace.json"
+}
+
+priv fn is_wsl_enabled(p: sesh_storage.CorePaths) -> bool needs { std.sys.Fs } fails { sesh_storage.Problem } {
+    let .Some(v) = sesh_storage.read_json_opt(workspace_file(p))? else { return false }
+    match sesh_storage.json_obj_get(v, "useWslWorkspace") {
+        .Some(bv) => {
+            let .Some(b) = sesh_storage.json_as_bool(bv) else {
+                fail sesh_storage.problem(.InvalidInput, "Invalid workspace setting")
+            }
+            b
+        }
+        .None => false
+    }
+}
+
+/// Complete 28-operation Blood core dispatcher replacing `sesh-dispatch` + `sesh-workflow` + `sesh-core` + `sesh-storage` + `sesh-appearance` + `sesh-profiles` + `sesh-credentials` + `sesh-sso`.
+pub fn dispatch_operation(
+    p: sesh_storage.CorePaths,
+    op: str,
+    args_json: [u8],
+) -> str needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots } fails { sesh_storage.Problem } {
+    let args = sesh_storage.parse_json_value(args_json)?
+    if !(args is std.json.Value.Object { .. }) {
+        fail sesh_storage.problem(.InvalidInput, "Invalid SDK arguments")
+    }
+
+    // --- Appearance & Themes ---
+    if op == "getAppearance" {
+        return sesh_storage.configure_appearance_json(p.config_dir, p.data_dir, false, b"")?
+    }
+    if op == "setAppearance" {
+        return sesh_storage.configure_appearance_json(p.config_dir, p.data_dir, true, args_json)?
+    }
+    if op == "openThemeDirectory" {
+        let dir = sesh_storage.prepare_theme_directory(p.config_dir)?
+        let out = std.bytes.Bytes.with_capacity(dir.len() + 4)
+        sesh_storage.push_json_str(mut out, dir)
+        return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "\"\"" }
+    }
+
+    // --- Workspace ---
+    if op == "wslStatus" {
+        let enabled = is_wsl_enabled(p)?
+        return if enabled { "{\"available\":false,\"enabled\":true}" } else { "{\"available\":false,\"enabled\":false}" }
+    }
+    if op == "setUseWslWorkspace" {
+        let .Some(ev) = sesh_storage.json_obj_get(args, "enabled") else {
+            fail sesh_storage.problem(.InvalidInput, "Expected a boolean enabled argument")
+        }
+        let .Some(enabled) = sesh_storage.json_as_bool(ev) else {
+            fail sesh_storage.problem(.InvalidInput, "Expected a boolean enabled argument")
+        }
+        if enabled {
+            fail sesh_storage.problem(.InvalidInput, "WSL workspace is only available on Windows")
+        }
+        let snap = sesh_storage.build_snapshot_json(p, false, "", false, false)?
+        sesh_storage.write_atomic_bytes(workspace_file(p), b"{\"useWslWorkspace\":false}")?
+        return "{\"enabled\":false,\"snapshot\":${snap}}"
+    }
+
+    // --- Startup & Snapshots ---
+    if op == "desktopStartup" {
+        return sesh_storage.build_snapshot_json(p, false, "", true, true)?
+    }
+    if op == "snapshot" {
+        let name_opt = opt_str(args, "name")?
+        let inc_cached = flag_bool(args, "includeCachedSessions")
+        match name_opt {
+            .Some(n) => return sesh_storage.build_snapshot_json(p, true, n, inc_cached, false)?
+            .None => return sesh_storage.build_snapshot_json(p, false, "", inc_cached, false)?
+        }
+    }
+
+    // --- Sessions ---
+    if op == "saveSession" {
+        if sesh_storage.json_obj_get(args, "startUrl").is_none()
+            || sesh_storage.json_obj_get(args, "ssoRegion").is_none()
+            || sesh_storage.json_obj_get(args, "defaultRegion").is_none()
+        {
+            fail sesh_storage.problem(.InvalidInput, "Incomplete SSO session")
+        }
+        let name = req_str(args, "name")?
+        let start_url = req_str(args, "startUrl")?
+        let sso_region = req_str(args, "ssoRegion")?
+        let default_region = req_str(args, "defaultRegion")?
+        let (has_cn, cn) = match sesh_storage.json_field_bool(args, "isChina") {
+            .Some(b) => (true, b)
+            .None => (false, false)
+        }
+        let creating = flag_bool(args, "creating")
+        let orig_opt = opt_str(args, "originalName")?
+        let (has_orig, orig_name) = match orig_opt {
+            .Some(o) => (true, o)
+            .None => (false, "")
+        }
+        let rec = sesh_storage.SessionRecord {
+            name: name.clone()
+            start_url
+            sso_region
+            default_region
+            has_is_china: has_cn
+            is_china: cn
+            authenticated: false
+        }
+        sesh_storage.save_session(p, rec, creating, has_orig, orig_name)?
+        if has_orig && orig_name != name {
+            sesh_storage.remove_file_if_exists(pending_login_path(p, orig_name))
+        }
+        return sesh_storage.build_snapshot_json(p, false, "", false, false)?
+    }
+    if op == "removeSession" {
+        let name = req_str(args, "name")?
+        sesh_storage.remove_session(p, name)?
+        sesh_storage.remove_file_if_exists(pending_login_path(p, name))
+        return sesh_storage.build_snapshot_json(p, false, "", false, false)?
+    }
+    if op == "selectSession" {
+        let name = req_str(args, "name")?
+        let _ = require_session(p, name)?
+        if !flag_bool(args, "cachedOnly") {
+            if flag_bool(args, "refresh") || sesh_storage.get_account_cache(p, name).is_none() {
+                let _ = refresh_accounts_op(p, name)?
+            }
+        }
+        sesh_storage.set_last_session(p, name)?
+        return sesh_storage.build_snapshot_json(p, true, name, false, false)?
+    }
+    if op == "revalidateAccounts" {
+        let name = req_str(args, "name")?
+        let _ = refresh_accounts_op(p, name)?
+        return "null"
+    }
+    if op == "refreshAccounts" {
+        let name = req_str(args, "name")?
+        let cache = refresh_accounts_op(p, name)?
+        let out = std.bytes.Bytes.with_capacity(512)
+        out.push_bytes(b"{\"accounts\":[")
+        for i in 0..cache.accounts.len() {
+            if i > 0 { out.push_byte(',') }
+            let a = cache.accounts[i]
+            out.push_bytes(b"{\"accountId\":")
+            sesh_storage.push_json_str(mut out, a.account_id)
+            out.push_bytes(b",\"name\":")
+            sesh_storage.push_json_str(mut out, a.name)
+            out.push_bytes(b",\"roles\":")
+            sesh_storage.push_json_str_list(mut out, a.roles)
+            out.push_bytes(b",\"rolesLoaded\":")
+            out.push_str(if a.roles_loaded { "true" } else { "false" })
+            out.push_byte('}')
+        }
+        out.push_bytes(b"],\"lastUpdated\":")
+        sesh_storage.push_json_i64(mut out, cache.last_updated)
+        if cache.has_role_scope {
+            out.push_bytes(b",\"roleScope\":")
+            sesh_storage.push_json_str(mut out, cache.role_scope)
+        }
+        out.push_byte('}')
+        return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+    }
+
+    // --- Access Sets ---
+    if op == "listAccessSets" {
+        let sets = sesh_storage.list_access_sets(p)?
+        let out = std.bytes.Bytes.with_capacity(256)
+        out.push_byte('[')
+        for i in 0..sets.len() {
+            if i > 0 { out.push_byte(',') }
+            sesh_storage.push_access_set_json(mut out, sets[i], true)
+        }
+        out.push_byte(']')
+        return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "[]" }
+    }
+    if op == "saveAccessSet" {
+        let name = req_str(args, "name")?
+        let orig_opt = opt_str(args, "originalName")?
+        let (has_orig, orig_name) = match orig_opt { .Some(o) => (true, o), .None => (false, "") }
+        let profiles = parse_profiles_arg(args, "profiles")?
+        let saved = sesh_storage.save_access_set(p, name, move profiles, has_orig, orig_name)?
+        let out = std.bytes.Bytes.with_capacity(256)
+        sesh_storage.push_access_set_json(mut out, saved, true)
+        return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+    }
+    if op == "removeAccessSet" {
+        let name = req_str(args, "name")?
+        let orig_opt = opt_str(args, "originalName")?
+        let orig_ok = match orig_opt { .Some(o) => o == name, .None => false }
+        if !orig_ok {
+            fail sesh_storage.problem(.InvalidInput, "Expected the original access set name")
+        }
+        sesh_storage.remove_access_set(p, name)?
+        return "null"
+    }
+    if op == "accessSetAccounts" {
+        let name = req_str(args, "name")?
+        if flag_bool(args, "refresh") {
+            let _ = refresh_accounts_op(p, name)?
+        }
+        let snap_s = sesh_storage.build_snapshot_json(p, true, name, false, false)?
+        let snap_v = sesh_storage.parse_json_value(snap_s)?
+        match sesh_storage.json_obj_get(snap_v, "accounts") {
+            .Some(av) => return std.json.encode(av)
+            .None => return "[]"
+        }
+    }
+    if op == "accessSetRoles" {
+        let name = req_str(args, "name")?
+        let account_id = req_str(args, "accountId")?
+        let snap_s = load_roles_op(p, name, account_id, flag_bool(args, "refresh"))?
+        let snap_v = sesh_storage.parse_json_value(snap_s)?
+        match sesh_storage.json_obj_get(snap_v, "accounts") {
+            .Some(av) => return std.json.encode(av)
+            .None => return "[]"
+        }
+    }
+    if op == "assumeAccessSet" {
+        let name = req_str(args, "name")?
+        let .Some(set) = sesh_storage.get_access_set(p, name)? else {
+            fail sesh_storage.problem(.NotFound, "Access set not found: $name")
+        }
+        if set.profiles.len() == 0 {
+            fail sesh_storage.problem(.InvalidInput, "Add a profile before assuming access set $name")
+        }
+        let committed_json = std.bytes.Bytes.with_capacity(512)
+        committed_json.push_byte('[')
+        let now_ms = sesh_storage.now_utc_ms()
+        for i in 0..set.profiles.len() {
+            let pr = set.profiles[i]
+            let sess = require_session(p, pr.session_name)?
+            let .Some(tok) = sesh_storage.get_valid_token(p, sess.start_url, now_ms)? else {
+                fail sesh_storage.problem(.Unauthorized, "Sign in to this SSO session first")
+            }
+            let creds = sso_get_role_credentials_live(sess.sso_region, tok.token, pr.account_id, pr.role_name)?
+            let reg_map = sesh_storage.get_session_account_pref_map(p, "preferred-regions", sess.name)
+            let reg: str = match reg_map.get_view(pr.account_id) {
+                .Some(r) => r.to_owned()
+                .None => sess.default_region.clone()
+            }
+            let aname = if pr.has_account_name { pr.account_name.clone() } else { pr.account_id.clone() }
+            let pname = sesh_storage.commit_single_credential(p, sesh_storage.CommitCredInput {
+                session_name: sess.name.clone()
+                account_id: pr.account_id.clone()
+                account_name: aname.clone()
+                role_name: pr.role_name.clone()
+                aws_region: reg.clone()
+                profile_name: pr.alias.clone()
+                access_key_id: creds.access_key_id
+                secret_access_key: creds.secret_access_key
+                session_token: creds.session_token
+                expiration_ms: creds.expiration_ms
+                remember_account: false
+            })?
+            if i > 0 { committed_json.push_byte(',') }
+            let ac = sesh_storage.ActiveCredentialRecord {
+                profile_name: pname
+                session_name: sess.name.clone()
+                account_id: pr.account_id.clone()
+                account_name: aname
+                role_name: pr.role_name.clone()
+                expiration: sesh_storage.format_rfc3339_ms(creds.expiration_ms)
+                is_default: false
+                has_region: true
+                aws_region: reg
+                has_activation_id: false
+                activation_id: ""
+            }
+            sesh_storage.push_active_cred_json(mut committed_json, ac, false)
+        }
+        committed_json.push_byte(']')
+        if flag_bool(args, "returnProfiles") {
+            return try { std.bytes.Bytes.into_str(move committed_json)? } catch { std.Malformed { .. } => "[]" }
+        }
+        let sopt = opt_str(args, "sessionName")?
+        match sopt {
+            .Some(sn) => return sesh_storage.build_snapshot_json(p, true, sn, false, false)?
+            .None => return sesh_storage.build_snapshot_json(p, false, "", false, false)?
+        }
+    }
+
+    // --- Device Authorization Login ---
+    if op == "startLogin" {
+        let name = req_str(args, "name")?
+        let sess = require_session(p, name)?
+        let info = sso_start_login_live(sess.sso_region, sess.start_url)?
+        let exp_ms = sesh_storage.now_utc_ms() + info.expires_in * 1000i64
+        let pbuf = std.bytes.Bytes.with_capacity(256)
+        pbuf.push_bytes(b"{\"clientId\":")
+        sesh_storage.push_json_str(mut pbuf, info.client_id)
+        pbuf.push_bytes(b",\"clientSecret\":")
+        sesh_storage.push_json_str(mut pbuf, info.client_secret)
+        pbuf.push_bytes(b",\"deviceCode\":")
+        sesh_storage.push_json_str(mut pbuf, info.device_code)
+        pbuf.push_bytes(b",\"interval\":")
+        sesh_storage.push_json_i64(mut pbuf, info.interval)
+        pbuf.push_bytes(b",\"expiresAtMs\":")
+        sesh_storage.push_json_i64(mut pbuf, exp_ms)
+        pbuf.push_bytes(b",\"startUrl\":")
+        sesh_storage.push_json_str(mut pbuf, sess.start_url)
+        pbuf.push_bytes(b",\"ssoRegion\":")
+        sesh_storage.push_json_str(mut pbuf, sess.sso_region)
+        pbuf.push_byte('}')
+        sesh_storage.write_atomic_bytes(pending_login_path(p, name), pbuf)?
+        let prompt_url = if info.verification_uri_complete.len() > 0 { info.verification_uri_complete } else { info.verification_uri }
+        let out = std.bytes.Bytes.with_capacity(192)
+        out.push_bytes(b"{\"url\":")
+        sesh_storage.push_json_str(mut out, prompt_url)
+        out.push_bytes(b",\"code\":")
+        sesh_storage.push_json_str(mut out, info.user_code)
+        out.push_byte('}')
+        return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+    }
+    if op == "pollLogin" {
+        let name = req_str(args, "name")?
+        let sess = require_session(p, name)?
+        let lpath = pending_login_path(p, name)
+        let .Some(lv) = sesh_storage.read_json_opt(lpath)? else {
+            fail sesh_storage.problem(.InvalidInput, "Start a new SSO login")
+        }
+        let exp_ms = sesh_storage.json_field_i64(lv, "expiresAtMs") ?? 0i64
+        if exp_ms <= sesh_storage.now_utc_ms() {
+            sesh_storage.remove_file_if_exists(lpath)
+            fail sesh_storage.problem(.Unauthorized, "SSO authorization expired; sign in again")
+        }
+        let interval_s = sesh_storage.json_field_i64(lv, "interval") ?? 5i64
+        let wait_ms: i64 = if interval_s > 0 { interval_s * 1000i64 } else { 1000i64 }
+        std.sys.Clock.sleep(std.time.millis(wait_ms))
+        let cid = sesh_storage.json_field_str(lv, "clientId") ?? ""
+        let csec = sesh_storage.json_field_str(lv, "clientSecret") ?? ""
+        let dcode = sesh_storage.json_field_str(lv, "deviceCode") ?? ""
+        match sso_poll_token_live(sess.sso_region, cid, csec, dcode)? {
+            .Some(tok) => {
+                let tok_exp = sesh_storage.now_utc_ms() + tok.expires_in * 1000i64
+                let _ = sesh_storage.save_token(p, sess.start_url, tok.token, tok_exp)?
+                sesh_storage.remove_file_if_exists(lpath)
+                return "{\"complete\":true}"
+            }
+            .None => return "{\"complete\":false}"
+        }
+    }
+    if op == "cancelLogin" {
+        let name = req_str(args, "name")?
+        sesh_storage.remove_file_if_exists(pending_login_path(p, name))
+        return "null"
+    }
+
+    // --- Roles & Account Preferences ---
+    if op == "loadRoles" {
+        let name = req_str(args, "name")?
+        let account_id = req_str(args, "accountId")?
+        return load_roles_op(p, name, account_id, flag_bool(args, "refresh"))?
+    }
+    if op == "preferRole" {
+        let name = req_str(args, "name")?
+        let account_id = req_str(args, "accountId")?
+        let role = req_str(args, "role")?
+        let _ = require_session(p, name)?
+        let _ = require_account_in_cache(p, name, account_id)?
+        sesh_storage.set_session_account_pref(p, "preferred-roles", name, account_id, role)?
+        return sesh_storage.build_snapshot_json(p, true, name, false, false)?
+    }
+    if op == "setRegion" {
+        let name = req_str(args, "name")?
+        let account_id = req_str(args, "accountId")?
+        let reg = str_or_empty(args, "region")?
+        let _ = require_session(p, name)?
+        let _ = require_account_in_cache(p, name, account_id)?
+        if reg.len() > 0 { sesh_storage.validate_aws_region_strict(reg)? }
+        sesh_storage.set_session_account_pref(p, "preferred-regions", name, account_id, reg)?
+        return sesh_storage.build_snapshot_json(p, true, name, false, false)?
+    }
+    if op == "setProfile" {
+        let name = req_str(args, "name")?
+        let account_id = req_str(args, "accountId")?
+        let role = req_str(args, "role")?
+        let prof = str_or_empty(args, "profile")?
+        let _ = require_session(p, name)?
+        let acct = require_account_in_cache(p, name, account_id)?
+        sesh_storage.validate_profile_alias_opt(prof)?
+        sesh_storage.set_profile_name(p, name, acct.name, role, prof)?
+        return sesh_storage.build_snapshot_json(p, true, name, false, false)?
+    }
+
+    // --- Layout Operations ---
+    if op == "layout.pinAccount" || op == "pinAccount" {
+        let name = req_str(args, "name")?
+        let account_id = req_str(args, "accountId")?
+        let _ = require_session(p, name)?
+        let _ = require_account_in_cache(p, name, account_id)?
+        let lay = sesh_storage.update_layout_pin(p, name, account_id, flag_bool(args, "pinned"))?
+        if op == "layout.pinAccount" { return sesh_storage.encode_layout_json(lay) }
+        return sesh_storage.build_snapshot_json(p, true, name, false, false)?
+    }
+    if op == "layout.setAccountGroup" || op == "setAccountGroup" {
+        let name = req_str(args, "name")?
+        let account_id = req_str(args, "accountId")?
+        let group = str_or_empty(args, "group")?
+        let _ = require_session(p, name)?
+        let _ = require_account_in_cache(p, name, account_id)?
+        let lay = sesh_storage.update_layout_set_group(p, name, account_id, group)?
+        if op == "layout.setAccountGroup" { return sesh_storage.encode_layout_json(lay) }
+        return sesh_storage.build_snapshot_json(p, true, name, false, false)?
+    }
+    if op == "layout.renameAccountGroup" || op == "renameAccountGroup" {
+        let name = req_str(args, "name")?
+        let group = req_str(args, "group")?
+        let renamed = req_str(args, "renamed")?
+        let _ = require_session(p, name)?
+        let lay = sesh_storage.update_layout_rename_group(p, name, group, renamed)?
+        if op == "layout.renameAccountGroup" { return sesh_storage.encode_layout_json(lay) }
+        return sesh_storage.build_snapshot_json(p, true, name, false, false)?
+    }
+    if op == "layout.removeAccountGroup" || op == "removeAccountGroup" {
+        let name = req_str(args, "name")?
+        let group = req_str(args, "group")?
+        let _ = require_session(p, name)?
+        let lay = sesh_storage.update_layout_remove_group(p, name, group)?
+        if op == "layout.removeAccountGroup" { return sesh_storage.encode_layout_json(lay) }
+        return sesh_storage.build_snapshot_json(p, true, name, false, false)?
+    }
+    if op == "layout.collapseAccountGroup" || op == "collapseAccountGroup" {
+        let name = req_str(args, "name")?
+        let group = req_str(args, "group")?
+        let _ = require_session(p, name)?
+        let lay = sesh_storage.update_layout_collapse_group(p, name, group, flag_bool(args, "collapsed"))?
+        if op == "layout.collapseAccountGroup" { return sesh_storage.encode_layout_json(lay) }
+        return sesh_storage.build_snapshot_json(p, true, name, false, false)?
+    }
+
+    // --- Credentials, Console URL & Sign Out ---
+    if op == "assumeRole" {
+        let name = req_str(args, "name")?
+        let account_id = req_str(args, "accountId")?
+        let role = req_str(args, "role")?
+        let sess = require_session(p, name)?
+        let acct = require_account_in_cache(p, name, account_id)?
+        let now_ms = sesh_storage.now_utc_ms()
+        let .Some(tok) = sesh_storage.get_valid_token(p, sess.start_url, now_ms)? else {
+            fail sesh_storage.problem(.Unauthorized, "Sign in to this SSO session first")
+        }
+        let creds = sso_get_role_credentials_live(sess.sso_region, tok.token, account_id, role)?
+        let reg_map = sesh_storage.get_session_account_pref_map(p, "preferred-regions", name)
+        let reg: str = match reg_map.get_view(account_id) {
+            .Some(r) => r.to_owned()
+            .None => sess.default_region.clone()
+        }
+        let _ = sesh_storage.commit_single_credential(p, sesh_storage.CommitCredInput {
+            session_name: name.clone()
+            account_id
+            account_name: acct.name
+            role_name: role
+            aws_region: reg
+            profile_name: ""
+            access_key_id: creds.access_key_id
+            secret_access_key: creds.secret_access_key
+            session_token: creds.session_token
+            expiration_ms: creds.expiration_ms
+            remember_account: true
+        })?
+        return sesh_storage.build_snapshot_json(p, true, name, false, false)?
+    }
+    if op == "renewCredential" {
+        let name = req_str(args, "name")?
+        let account_id = req_str(args, "accountId")?
+        let role = req_str(args, "role")?
+        let profile = req_str(args, "profile")?
+        let sess = require_session(p, name)?
+        let now_ms = sesh_storage.now_utc_ms()
+        let .Some(tok) = sesh_storage.get_valid_token(p, sess.start_url, now_ms)? else {
+            fail sesh_storage.problem(.Unauthorized, "Sign in to this SSO session first")
+        }
+        let creds = sso_get_role_credentials_live(sess.sso_region, tok.token, account_id, role)?
+        let aname = match sesh_storage.get_account_cache(p, name) {
+            .Some(c) => {
+                let found = for a in c.accounts {
+                    if a.account_id == account_id { break a.name.clone() }
+                } else { account_id.clone() }
+                found
+            }
+            .None => account_id.clone()
+        }
+        let reg_map = sesh_storage.get_session_account_pref_map(p, "preferred-regions", name)
+        let reg: str = match reg_map.get_view(account_id) {
+            .Some(r) => r.to_owned()
+            .None => sess.default_region.clone()
+        }
+        let _ = sesh_storage.commit_single_credential(p, sesh_storage.CommitCredInput {
+            session_name: name.clone()
+            account_id
+            account_name: aname
+            role_name: role
+            aws_region: reg
+            profile_name: profile
+            access_key_id: creds.access_key_id
+            secret_access_key: creds.secret_access_key
+            session_token: creds.session_token
+            expiration_ms: creds.expiration_ms
+            remember_account: false
+        })?
+        return sesh_storage.build_snapshot_json(p, true, name, false, false)?
+    }
+    if op == "consoleUrl" {
+        let name = req_str(args, "name")?
+        let sess = require_session(p, name)?
+        let acct_opt = opt_str(args, "accountId")?
+        let role_opt = opt_str(args, "role")?
+        let url = match (acct_opt, role_opt) {
+            (.Some(a), .Some(r)) => sesh_sso.account_url(a, sess.start_url, r)
+            _ => sesh_sso.dashboard_url(sess.start_url)
+        }
+        let out = std.bytes.Bytes.with_capacity(url.len() + 4)
+        sesh_storage.push_json_str(mut out, url)
+        return try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "\"\"" }
+    }
+    if op == "clearCredential" {
+        let account_id = req_str(args, "accountId")?
+        let role = req_str(args, "role")?
+        let profile = str_or_empty(args, "profile")?
+        let name_opt = opt_str(args, "name")?
+        sesh_storage.clear_credential(p, account_id, role, profile)?
+        match name_opt {
+            .Some(n) => return sesh_storage.build_snapshot_json(p, true, n, false, false)?
+            .None => return sesh_storage.build_snapshot_json(p, false, "", false, false)?
+        }
+    }
+    if op == "clearAllCredentials" {
+        let name_opt = opt_str(args, "name")?
+        sesh_storage.clear_all_credentials(p)?
+        match name_opt {
+            .Some(n) => return sesh_storage.build_snapshot_json(p, true, n, false, false)?
+            .None => return sesh_storage.build_snapshot_json(p, false, "", false, false)?
+        }
+    }
+    if op == "signOut" {
+        let name = req_str(args, "name")?
+        let sess = require_session(p, name)?
+        sesh_storage.remove_token(p, sess.start_url)
+        sesh_storage.remove_file_if_exists(pending_login_path(p, name))
+        return sesh_storage.build_snapshot_json(p, true, name, false, false)?
+    }
+
+    fail sesh_storage.problem(.InvalidInput, "Unknown SDK operation")
+}
+
+priv fn write_line(line: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1)
+    out.push_str(line)
+    out.push_byte('\n')
+    let ok = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("warning: failed to write stdout")
+    }
+}
+
+/// Standalone Blood core CLI & bench runner (also serves NDJSON SDK requests).
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Net, std.sys.Clock, std.sys.Poll, std.sys.Random, std.sys.Dns, std.sys.TlsRoots, std.sys.Stdio } {
+    let args = std.os.args()
+    if args.len() < 1 {
+        std.sys.Stdio.eprintln("Usage: sesh-core <dispatch <cfg> <data> <aws> <op> <args_json> | bench-startup <cfg> <data> [iters]>")
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "dispatch" && args.len() >= 6 {
+        let paths = sesh_storage.CorePaths {
+            config_dir: args[1].clone()
+            data_dir: args[2].clone()
+            aws_dir: args[3].clone()
+        }
+        match (try dispatch_operation(paths, args[4], args[5])) {
+            .Ok(res) => { write_line(res); return 0 }
+            .Err(err) => { std.sys.Stdio.eprintln(err.message); return 1 }
+        }
+    }
+    if cmd == "bench-startup" && args.len() >= 3 {
+        let iters: u64 = if args.len() >= 4 {
+            try { std.num.parse_u64(args[3])? } catch {
+                std.Malformed { .. } => 200u64
+                std.Overflow { .. } => 200u64
+            }
+        } else { 200u64 }
+        let paths = sesh_storage.CorePaths {
+            config_dir: args[1].clone()
+            data_dir: args[2].clone()
+            aws_dir: "${args[2]}/.aws"
+        }
+        let total_bytes: u64 = 0
+        for _ in 0..iters {
+            let app = try { sesh_storage.configure_appearance_json(paths.config_dir, paths.data_dir, false, b"")? } catch {
+                sesh_storage.Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+            }
+            let snap = try { sesh_storage.build_snapshot_json(paths, false, "", true, true)? } catch {
+                sesh_storage.Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+            }
+            total_bytes += app.len() + snap.len()
+        }
+        write_line("iters=$iters total_bytes=$total_bytes")
+        return 0
+    }
+    std.sys.Stdio.eprintln("Unknown command: $cmd")
+    2
+}

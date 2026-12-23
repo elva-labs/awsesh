@@ -49,33 +49,18 @@ pub enum Event {
     Complete(u64, Response),
 }
 
-fn runtime_error(error: &std::io::Error) -> anyhow::Error {
-    anyhow::anyhow!("Cannot start update worker: {error}")
-}
-
 pub fn start_worker(respond: impl Fn(Event) -> bool + Send + 'static) -> Sender<Request> {
     let (sender, requests) = mpsc::channel::<Request>();
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Builder::new_current_thread()
-            .enable_all()
-            .build();
-        if runtime.is_ok() && !respond(Event::Ready) {
+        if !respond(Event::Ready) {
             return;
         }
         while let Ok(request) = requests.recv() {
             let result = match request.operation {
-                Operation::Check => Response::Checked(
-                    runtime
-                        .as_ref()
-                        .map_err(runtime_error)
-                        .and_then(|runtime| runtime.block_on(updater_release::check(VERSION))),
-                ),
-                Operation::Install(version) => Response::Installed(
-                    runtime
-                        .as_ref()
-                        .map_err(runtime_error)
-                        .and_then(|runtime| runtime.block_on(updater_install::install(&version))),
-                ),
+                Operation::Check => Response::Checked(updater_release::check(VERSION)),
+                Operation::Install(version) => {
+                    Response::Installed(updater_install::install(&version))
+                }
             };
             if !respond(Event::Complete(request.id, result)) {
                 break;

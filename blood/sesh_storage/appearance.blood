@@ -1,0 +1,479 @@
+namespace sesh_storage
+
+// Full pure-Blood remake of `crates/sesh-appearance`:
+// theme catalog (35 bundled themes + custom `<config_dir>/themes/*.json`),
+// preference validation, legacy `desktop-appearance.json` migration, and atomic `desktop.json` persistence.
+
+priv fn is_ascii_lower_or_us(b: u8) -> bool {
+    (b >= 'a' && b <= 'z') || b == '_'
+}
+
+priv fn validate_shortcuts_obj(v: std.json.Value) -> std.BTreeMap<str, str> fails { Problem } {
+    let out = std.BTreeMap.new<str, str>()
+    match v {
+        std.json.Value.Object { keys, values } => {
+            for i in 0..keys.len() {
+                let action = keys[i]
+                let ab: [u8] = action
+                if ab.len() == 0 || ab.len() > 64 || ab[0] < 'a' || ab[0] > 'z' {
+                    fail problem(.InvalidInput, "Invalid shortcut preference")
+                }
+                for j in 0..ab.len() {
+                    if !is_ascii_lower_or_us(ab[j]) {
+                        fail problem(.InvalidInput, "Invalid shortcut preference")
+                    }
+                }
+                let .Some(sc) = json_as_str(values[i]) else {
+                    fail problem(.InvalidInput, "Invalid shortcut preference")
+                }
+                let sb: [u8] = sc
+                if sb.len() > 192 {
+                    fail problem(.InvalidInput, "Invalid shortcut preference")
+                }
+                for j in 0..sb.len() {
+                    let c = sb[j]
+                    if c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == 0x0b || c == 0x0c {
+                        fail problem(.InvalidInput, "Invalid shortcut preference")
+                    }
+                    if c == 0xef && j + 2 < sb.len() && sb[j + 1] == 0xbb && sb[j + 2] == 0xbf {
+                        fail problem(.InvalidInput, "Invalid shortcut preference")
+                    }
+                }
+                out.insert(action.clone(), move sc)
+            }
+        }
+        _ => fail problem(.InvalidInput, "Shortcuts must be an object")
+    }
+    out
+}
+
+priv struct AppearancePrefs {
+    theme: str
+    mode: str
+    translucency: f64
+    sidebar_visible: bool
+    sidebar_width: f64
+    access_set_list_width: f64
+    has_inspector_width: bool
+    inspector_width: f64
+    compact_accounts: bool
+    shortcuts: std.BTreeMap<str, str>
+}
+
+priv fn validate_and_normalize_prefs(obj: std.json.Value) -> AppearancePrefs fails { Problem } {
+    let .Some(theme_v) = json_obj_get(obj, "theme") else {
+        fail problem(.InvalidInput, "Appearance preferences must contain theme and mode")
+    }
+    let .Some(mode_v) = json_obj_get(obj, "mode") else {
+        fail problem(.InvalidInput, "Appearance preferences must contain theme and mode")
+    }
+    let .Some(theme) = json_as_str(theme_v) else {
+        fail problem(.InvalidInput, "Theme must be a name")
+    }
+    let .Some(mode) = json_as_str(mode_v) else {
+        fail problem(.InvalidInput, "Appearance must be system, light or dark")
+    }
+    if mode != "system" && mode != "light" && mode != "dark" {
+        fail problem(.InvalidInput, "Appearance must be system, light or dark")
+    }
+
+    let opaque = false
+    if json_obj_get(obj, "translucent") is .Some(lv) {
+        let .Some(lb) = json_as_bool(lv) else {
+            fail problem(.InvalidInput, "Translucent mode must be a boolean")
+        }
+        if !lb { opaque = true }
+    }
+
+    let translucency: f64 = if opaque {
+        0.0
+    } else if json_obj_get(obj, "translucency") is .Some(tv) {
+        let .Some(n) = json_as_f64(tv) else {
+            fail problem(.InvalidInput, "Translucency must be between 0 and 100")
+        }
+        if n < 0.0 || n > 100.0 {
+            fail problem(.InvalidInput, "Translucency must be between 0 and 100")
+        }
+        n
+    } else {
+        10.0
+    }
+
+    let sidebar_visible = match json_obj_get(obj, "sidebarVisible") {
+        .Some(v) => {
+            let .Some(b) = json_as_bool(v) else {
+                fail problem(.InvalidInput, "Sidebar visibility must be a boolean")
+            }
+            b
+        }
+        .None => true
+    }
+
+    let compact_accounts = match json_obj_get(obj, "compactAccounts") {
+        .Some(v) => {
+            let .Some(b) = json_as_bool(v) else {
+                fail problem(.InvalidInput, "Compact accounts must be a boolean")
+            }
+            b
+        }
+        .None => false
+    }
+
+    let sidebar_width = match json_obj_get(obj, "sidebarWidth") {
+        .Some(v) => {
+            let .Some(n) = json_as_f64(v) else {
+                fail problem(.InvalidInput, "Sidebar width must be between 192 and 400")
+            }
+            if n < 192.0 || n > 400.0 {
+                fail problem(.InvalidInput, "Sidebar width must be between 192 and 400")
+            }
+            n
+        }
+        .None => 216.0
+    }
+
+    let access_set_list_width = match json_obj_get(obj, "accessSetListWidth") {
+        .Some(v) => {
+            let .Some(n) = json_as_f64(v) else {
+                fail problem(.InvalidInput, "Access set list width must be between 208 and 380")
+            }
+            if n < 208.0 || n > 380.0 {
+                fail problem(.InvalidInput, "Access set list width must be between 208 and 380")
+            }
+            n
+        }
+        .None => 286.0
+    }
+
+    let has_inspector_width = false
+    let inspector_width: f64 = 0.0
+    if json_obj_get(obj, "inspectorWidth") is .Some(iv) {
+        if !(iv is std.json.Value.Null) {
+            let .Some(n) = json_as_f64(iv) else {
+                fail problem(.InvalidInput, "Inspector width must be between 272 and 560")
+            }
+            if n < 272.0 || n > 560.0 {
+                fail problem(.InvalidInput, "Inspector width must be between 272 and 560")
+            }
+            has_inspector_width = true
+            inspector_width = n
+        }
+    }
+
+    let shortcuts = match json_obj_get(obj, "shortcuts") {
+        .Some(sv) => validate_shortcuts_obj(sv)?
+        .None => std.BTreeMap.new<str, str>()
+    }
+
+    AppearancePrefs {
+        theme
+        mode
+        translucency
+        sidebar_visible
+        sidebar_width
+        access_set_list_width
+        has_inspector_width
+        inspector_width
+        compact_accounts
+        shortcuts
+    }
+}
+
+priv fn push_json_num_clean(mut out: std.bytes.Bytes, v: f64) {
+    let iv = v.to_i64()
+    if iv.to_f64() == v {
+        push_json_i64(mut out, iv)
+    } else {
+        out.push_str(std.json.encode(v))
+    }
+}
+
+priv fn push_prefs_fields(mut out: std.bytes.Bytes, p: AppearancePrefs, theme_override: str) {
+    let tname = if theme_override.len() > 0 { theme_override } else { p.theme }
+    out.push_bytes(b"\"theme\":")
+    push_json_str(mut out, tname)
+    out.push_bytes(b",\"mode\":")
+    push_json_str(mut out, p.mode)
+    out.push_bytes(b",\"translucency\":")
+    push_json_num_clean(mut out, p.translucency)
+    out.push_bytes(b",\"sidebarVisible\":")
+    out.push_str(if p.sidebar_visible { "true" } else { "false" })
+    out.push_bytes(b",\"sidebarWidth\":")
+    push_json_num_clean(mut out, p.sidebar_width)
+    out.push_bytes(b",\"accessSetListWidth\":")
+    push_json_num_clean(mut out, p.access_set_list_width)
+    out.push_bytes(b",\"inspectorWidth\":")
+    if p.has_inspector_width {
+        push_json_num_clean(mut out, p.inspector_width)
+    } else {
+        out.push_bytes(b"null")
+    }
+    out.push_bytes(b",\"compactAccounts\":")
+    out.push_str(if p.compact_accounts { "true" } else { "false" })
+    out.push_bytes(b",\"shortcuts\":")
+    push_json_str_map(mut out, p.shortcuts)
+}
+
+priv fn encode_prefs_json(p: AppearancePrefs) -> std.bytes.Bytes {
+    let out = std.bytes.Bytes.with_capacity(256)
+    out.push_byte('{')
+    push_prefs_fields(mut out, p, "")
+    out.push_byte('}')
+    out
+}
+
+/// Custom theme catalog loaded from `<config_dir>/themes/*.json`.
+priv struct CustomThemes {
+    palettes: std.BTreeMap<str, str>
+    warnings: Vec<str>
+}
+
+priv fn load_custom_themes(config_dir: str) -> CustomThemes needs { std.sys.Fs } fails { Problem } {
+    let dir = "${config_dir}/themes"
+    let palettes = std.BTreeMap.new<str, str>()
+    let warnings: Vec<str> = []
+    let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return CustomThemes { palettes, warnings }
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail problem(.Io, "Reading $dir")
+    }
+    let files: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        if entry.name.ends_with(".json") {
+            files.push(entry.name.clone())
+        }
+    }
+    files.sort()
+    let scratch = sesh_themes.ThemeScratch.new()
+    let enc_buf = std.bytes.Bytes.with_capacity(2800)
+    for filename in files {
+        let name: str = if filename.len() > 5 {
+            filename[0..filename.len() - 5].clone()
+        } else {
+            filename.clone()
+        }
+        if name == "system" {
+            warnings.push("${filename}: The system theme is reserved for the interface's native appearance")
+            continue
+        }
+        let full = "${dir}/${filename}"
+        if is_directory(full) {
+            warnings.push("${filename}: Directories cannot be read like files")
+            continue
+        }
+        let raw = try { std.sys.Fs.read(full)? } catch {
+            std.sys.IoError { .. } => {
+                warnings.push("${filename}: Unable to read theme file")
+                continue
+            }
+        }
+        let resolved_res = try sesh_themes.resolve_theme_hex_scratch(raw, mut scratch)
+        match resolved_res {
+            .Ok(pal) => {
+                sesh_themes.encode_hex_palettes_into(pal, mut enc_buf)
+                let pal_json = std.text.from_utf8_lossy(enc_buf.view_of())
+                palettes.insert(move name, move pal_json)
+            }
+            .Err(err) => {
+                warnings.push("${filename}: ${err.message}")
+            }
+        }
+    }
+    CustomThemes { palettes, warnings }
+}
+
+/// Lists `"system"` followed by sorted bundled + custom theme names.
+pub fn theme_catalog_names(config_dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
+    let custom = load_custom_themes(config_dir)?
+    let bundled = sesh_themes.bundled_theme_names()
+    let combined: Vec<str> = Vec.with_capacity(bundled.len() + custom.palettes.len())
+    for b in bundled {
+        combined.push(b.clone())
+    }
+    custom.palettes.for_each { ck, _ =>
+        if !combined.contains(ck) {
+            combined.push(ck.clone())
+        }
+    }
+    combined.sort()
+    let out: Vec<str> = Vec.with_capacity(combined.len() + 1)
+    out.push("system")
+    for n in combined {
+        out.push(n.clone())
+    }
+    out
+}
+
+/// Resolves the light/dark palette JSON string for a theme name (custom overrides bundled).
+pub fn resolve_catalog_palette_json(config_dir: str, name: str) -> Option<str> needs { std.sys.Fs } fails { Problem } {
+    if name == "system" { return .None }
+    let custom = load_custom_themes(config_dir)?
+    if custom.palettes.get_view(name) is .Some(p) {
+        return .Some(p.to_owned())
+    }
+    let .Some(src) = sesh_themes.bundled_theme_source(name) else { return .None }
+    let scratch = sesh_themes.ThemeScratch.new()
+    let pal = try { sesh_themes.resolve_theme_hex_scratch(src, mut scratch)? } catch {
+        sesh_themes.Problem { message, .. } => fail problem(.InvalidInput, message)
+    }
+    let out = std.bytes.Bytes.with_capacity(2800)
+    sesh_themes.encode_hex_palettes_into(pal, mut out)
+    .Some(std.text.from_utf8_lossy(out.view_of()))
+}
+
+/// Creates `<config_dir>/themes` and writes `theme.json.example` (from bundled `github`) if absent.
+pub fn prepare_theme_directory(config_dir: str) -> str needs { std.sys.Fs } fails { Problem } {
+    let dir = "${config_dir}/themes"
+    try { std.sys.Fs.make_dir_all(dir)? } catch {
+        std.sys.IoError { .. } => fail problem(.Io, "Creating $dir")
+    }
+    let example = "${dir}/theme.json.example"
+    let exists = try { std.sys.Fs.exists(example)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        if sesh_themes.bundled_theme_source("github") is .Some(github_src) {
+            write_atomic_bytes(example, github_src)?
+        }
+    }
+    dir
+}
+
+priv fn merge_pref_field(
+    mut keys: buf<str>,
+    mut values: buf<std.json.Value>,
+    field: str,
+    move val: std.json.Value,
+) {
+    for i in 0..keys.len() {
+        if keys[i] == field {
+            values[i] = move val
+            return
+        }
+    }
+    keys.push(field.clone())
+    values.push(move val)
+}
+
+/// Full Blood remake of `sesh_appearance::configure(config_dir, data_dir, selection_json)`.
+pub fn configure_appearance_json(
+    config_dir: str,
+    data_dir: str,
+    has_selection: bool,
+    selection_json: [u8],
+) -> str needs { std.sys.Fs } fails { Problem } {
+    let custom = load_custom_themes(config_dir)?
+    let filename = "${config_dir}/desktop.json"
+
+    // Read stored preferences or migrate legacy `desktop-appearance.json`.
+    let base_val = match read_json_opt(filename)? {
+        .Some(v) => move v
+        .None => {
+            let legacy_path = "${data_dir}/storage/preference/desktop-appearance.json"
+            let mode = match read_json_opt(legacy_path)? {
+                .Some(lv) => match json_field_str(lv, "appearance") {
+                    .Some(m) => if m == "light" || m == "dark" { m } else { "system" }
+                    .None => "system"
+                }
+                .None => "system"
+            }
+            parse_json_value("{\"theme\":\"system\",\"mode\":\"${mode}\"}")?
+        }
+    }
+    let normalized_base = validate_and_normalize_prefs(base_val)?
+    let base_obj = parse_json_value(encode_prefs_json(normalized_base))?
+
+    let explicit_theme = false
+    let final_prefs = if has_selection {
+        let sel_val = parse_json_value(selection_json)?
+        if !(sel_val is std.json.Value.Object { .. }) {
+            fail problem(.InvalidInput, "Invalid appearance preferences")
+        }
+        if json_obj_get(sel_val, "theme").is_some() {
+            explicit_theme = true
+        }
+        let merged_keys: buf<str> = std.buf.new<str>()
+        let merged_vals: buf<std.json.Value> = std.buf.new<std.json.Value>()
+        match move base_obj {
+            std.json.Value.Object { keys, values } => {
+                merged_keys = move keys
+                merged_vals = move values
+            }
+            _ => ()
+        }
+        let pref_fields: [str; 9] = [
+            "theme", "mode", "translucency", "sidebarVisible", "sidebarWidth",
+            "accessSetListWidth", "inspectorWidth", "compactAccounts", "shortcuts",
+        ]
+        for f in pref_fields {
+            if json_obj_get(sel_val, f) is .Some(sv) {
+                let sv_copy = parse_json_value(std.json.encode(sv))?
+                merge_pref_field(mut merged_keys, mut merged_vals, f, move sv_copy)
+            }
+        }
+        let merged = std.json.Value.Object { keys: move merged_keys, values: move merged_vals }
+        validate_and_normalize_prefs(merged)?
+    } else {
+        normalized_base
+    }
+
+    // Resolve palettes
+    let has_palettes = false
+    let palettes_json = ""
+    if final_prefs.theme != "system" {
+        if custom.palettes.get_view(final_prefs.theme) is .Some(p) {
+            has_palettes = true
+            palettes_json = p.to_owned()
+        } else if sesh_themes.bundled_theme_source(final_prefs.theme) is .Some(src) {
+            let scratch = sesh_themes.ThemeScratch.new()
+            let pal = try { sesh_themes.resolve_theme_hex_scratch(src, mut scratch)? } catch {
+                sesh_themes.Problem { message, .. } => fail problem(.InvalidInput, message)
+            }
+            let buf = std.bytes.Bytes.with_capacity(2800)
+            sesh_themes.encode_hex_palettes_into(pal, mut buf)
+            has_palettes = true
+            palettes_json = std.text.from_utf8_lossy(buf.view_of())
+        }
+    }
+
+    let selected_theme_override = ""
+    let warnings = custom.warnings
+    if final_prefs.theme != "system" && !has_palettes {
+        if explicit_theme {
+            fail problem(.InvalidInput, "Theme not found: ${final_prefs.theme}")
+        }
+        warnings.push("Theme \"${final_prefs.theme}\" is unavailable; using the system theme")
+        selected_theme_override = "system"
+    }
+
+    // Build themes list
+    let bundled = sesh_themes.bundled_theme_names()
+    let combined: Vec<str> = Vec.with_capacity(bundled.len() + custom.palettes.len())
+    for b in bundled { combined.push(b.clone()) }
+    custom.palettes.for_each { ck, _ =>
+        if !combined.contains(ck) { combined.push(ck.clone()) }
+    }
+    combined.sort()
+    let theme_names: Vec<str> = Vec.with_capacity(combined.len() + 1)
+    theme_names.push("system")
+    for n in combined { theme_names.push(n.clone()) }
+
+    if has_selection {
+        let persisted = encode_prefs_json(final_prefs)
+        write_atomic_bytes(filename, persisted)?
+    }
+
+    let out = std.bytes.Bytes.with_capacity(if has_palettes { 3500 } else { 768 })
+    out.push_byte('{')
+    push_prefs_fields(mut out, final_prefs, selected_theme_override)
+    out.push_bytes(b",\"themes\":")
+    push_json_str_list(mut out, theme_names)
+    if has_palettes {
+        out.push_bytes(b",\"palettes\":")
+        out.push_str(palettes_json)
+    }
+    out.push_bytes(b",\"warnings\":")
+    push_json_str_list(mut out, warnings)
+    out.push_byte('}')
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
+}

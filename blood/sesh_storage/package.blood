@@ -1,0 +1,7 @@
+Package {
+    name: "sesh_storage"
+    deps: [
+        Dep { name: "sesh_sso" }
+        Dep { name: "sesh_themes" }
+    ]
+}

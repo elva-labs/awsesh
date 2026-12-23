@@ -5,6 +5,8 @@ Package {
         Dep { name: "sesh_verify" }
         Dep { name: "sesh_sso" }
         Dep { name: "sesh_updater" }
+        Dep { name: "sesh_storage", caps: [.Clock, .Fs, .Random] }
+        Dep { name: "sesh_core", caps: [.Clock, .Env, .Fs, .Net, .Process, .Random, .Scheduler] }
     ]
     ffi: Ffi {
         symbols: [
@@ -22,6 +24,16 @@ Package {
             "sesh_blood_updater_check_beta"
             "sesh_blood_updater_find_sha256sum"
             "sesh_blood_updater_verify_sha256"
+            "sesh_blood_updater_scoop_managed"
+            "sesh_blood_updater_check_live"
+            "sesh_blood_updater_download_live"
+            "sesh_blood_dispatch"
+            "sesh_blood_theme_catalog_names"
+            "sesh_blood_theme_catalog_palettes"
+            "sesh_blood_rfc3339_parse_ms"
+            "sesh_blood_format_rfc3339_ms"
+            "sesh_blood_format_local_datetime"
+            "sesh_blood_sha256_hex"
         ]
     }
 }

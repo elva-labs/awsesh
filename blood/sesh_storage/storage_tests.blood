@@ -1,0 +1,106 @@
+namespace sesh_storage
+
+test "sessions, rename migration, tokens, access sets, credentials, and desktopStartup snapshot" {
+    provide { std.sys.Host } {
+    let tmp = std.r#test.TempDir.with_prefix("blood-sesh-storage-")?
+    defer {
+        let ok = try {
+            std.r#test.TempDir.close(move tmp)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _ = ok
+    }
+    let root = tmp.path()
+    let paths = CorePaths {
+        config_dir: "${root}/config"
+        data_dir: "${root}/data"
+        aws_dir: "${root}/.aws"
+    }
+
+    // 1. Save session, rename with Unicode, verify preferences stay intact
+    let s1 = SessionRecord {
+        name: "Lantmännen"
+        start_url: "https://example.awsapps.com/start"
+        sso_region: "eu-north-1"
+        default_region: "eu-north-1"
+        has_is_china: false
+        is_china: false
+        authenticated: false
+    }
+    save_session(paths, s1, true, false, "")?
+    assert get_session(paths, "Lantmännen")?.is_some()
+
+    let _ = save_token(paths, "https://example.awsapps.com/start", "tok-123", 4070908800000i64)?
+    let cache = AccountCacheRecord {
+        accounts: [CachedAccount {
+            account_id: "123456789012"
+            name: "Example"
+            roles: ["Admin"]
+            roles_loaded: true
+        }]
+        last_updated: 1700000000000i64
+        has_role_scope: false
+        role_scope: ""
+    }
+    save_account_cache(paths, "Lantmännen", cache)?
+
+    let s2 = SessionRecord {
+        name: "Renamed / 東京"
+        start_url: "https://example.awsapps.com/start"
+        sso_region: "eu-north-1"
+        default_region: "eu-north-1"
+        has_is_china: false
+        is_china: false
+        authenticated: false
+    }
+    save_session(paths, s2, false, true, "Lantmännen")?
+    assert get_session(paths, "Lantmännen")?.is_none()
+    assert get_session(paths, "Renamed / 東京")?.is_some()
+    assert get_account_cache(paths, "Renamed / 東京").is_some()
+
+    // 2. Access set + desktopStartup snapshot
+    let empty_profs: Vec<AccessProfileRecord> = []
+    let _ = save_access_set(paths, "operations", move empty_profs, false, "")?
+    let snap = build_snapshot_json(paths, false, "", true, true)?
+    assert snap.contains("Renamed / 東京")
+    assert snap.contains("\"operations\"")
+    assert snap.contains("\"Example\"")
+
+    // 3. Commit single credential to ~/.aws/credentials and clear it
+    let pname = commit_single_credential(paths, CommitCredInput {
+        session_name: "Renamed / 東京"
+        account_id: "123456789012"
+        account_name: "Example"
+        role_name: "Admin"
+        aws_region: "eu-north-1"
+        profile_name: "dev-admin"
+        access_key_id: "ASIAEXAMPLE00000001"
+        secret_access_key: "secret-key-0001"
+        session_token: "session-token-0001"
+        expiration_ms: 4070908800000i64
+        remember_account: true
+    })?
+    assert pname == "dev-admin"
+    let aws_raw = std.sys.Fs.read_text("${root}/.aws/credentials")?
+    assert aws_raw.contains("[dev-admin]") && aws_raw.contains("ASIAEXAMPLE00000001")
+    clear_credential(paths, "123456789012", "Admin", "dev-admin")?
+    let aws_after = std.sys.Fs.read_text("${root}/.aws/credentials")?
+    assert !aws_after.contains("[dev-admin]")
+
+    // 4. Appearance + theme catalog + custom theme
+    let tdir = prepare_theme_directory(paths.config_dir)?
+    assert is_regular_file("${tdir}/theme.json.example")
+    let names = theme_catalog_names(paths.config_dir)?
+    assert names.len() >= 36 && names[0] == "system"
+    let app_json = configure_appearance_json(paths.config_dir, paths.data_dir, true, b"{\"theme\":\"tokyonight\",\"mode\":\"dark\",\"sidebarWidth\":300}")?
+    assert app_json.contains("\"theme\":\"tokyonight\"") && app_json.contains("\"palettes\":")
+    }
+}
+
+test "RFC3339 format roundtrips cleanly with parse_rfc3339_ms" {
+    let iso = format_rfc3339_ms(1700000000123i64)
+    assert iso == "2023-11-14T22:13:20.123Z"
+    assert sesh_sso.parse_rfc3339_ms(iso) is .Some(v) && v == 1700000000123i64
+}
