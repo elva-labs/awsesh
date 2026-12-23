@@ -121,6 +121,9 @@ priv const PE_MACHINE_X64: u16 = 0x8664
 priv const PE32_PLUS_MAGIC: u16 = 0x20b
 priv const PE_SUBSYSTEM_GUI: u16 = 2
 
+/// Baked `.rodata` UTF-16LE needle for `AWSESHReleaseVersion` (0 heap allocs, 0 stack copy).
+priv const PE_VERSION_KEY_UTF16LE: [u8; 40] = b"A\x00W\x00S\x00E\x00S\x00H\x00R\x00e\x00l\x00e\x00a\x00s\x00e\x00V\x00e\x00r\x00s\x00i\x00o\x00n\x00"
+
 @cold
 priv fn problem(kind: Fault, message: str) -> Problem {
     Problem { kind, message: message.clone() }
@@ -153,59 +156,75 @@ priv fn read_u32_le(data: [u8], at: u64) -> Option<u32> {
 
 @inline(always)
 priv fn read_u64_le(data: [u8], at: u64) -> Option<u64> {
-    let .Some(lo) = read_u32_le(data, at) else { return .None }
-    let .Some(hi) = read_u32_le(data, at + 4) else { return .None }
+    if at + 8 > data.len() {
+        return .None
+    }
+    let lo = data[at].to_u32()
+        | (data[at + 1].to_u32() << 8)
+        | (data[at + 2].to_u32() << 16)
+        | (data[at + 3].to_u32() << 24)
+    let hi = data[at + 4].to_u32()
+        | (data[at + 5].to_u32() << 8)
+        | (data[at + 6].to_u32() << 16)
+        | (data[at + 7].to_u32() << 24)
     .Some(lo.to_u64() | (hi.to_u64() << 32))
 }
 
 @inline
-priv fn read_cstr(data: [u8], start: u64, limit: u64) -> Option<str> {
+priv fn read_cstr_bytes(data: [u8], start: u64, limit: u64) -> Option<[u8]> from { data } {
     if start >= limit || limit > data.len() {
         return .None
     }
     let end = std.bytes.find_byte(data, start, limit, 0)
-    let slice = data[start..end]
-    let text = try { std.text.from_utf8_slice(slice)? } catch { std.Malformed { .. } => return .None }
-    .Some(text)
+    .Some(data[start..end])
+}
+
+@inline
+priv fn basename_bytes(bytes: [u8]) -> [u8] from { bytes } {
+    let last: u64 = 0
+    let i: u64 = 0
+    let n = bytes.len()
+    while i < n {
+        let b = bytes[i]
+        if b == '/' || b == '\\' {
+            last = i + 1
+        }
+        i += 1
+    }
+    bytes[last..n]
 }
 
 priv fn path_basename(path: str) -> str {
-    let bytes = std.bytes.of_str(path)
-    let last: u64 = 0
-    let found = false
-    for i in 0..bytes.len() {
-        if bytes[i] == '/' || bytes[i] == '\\' {
-            last = i + 1
-            found = true
-        }
-    }
-    if !found {
+    let bytes: [u8] = path
+    let tail = basename_bytes(bytes)
+    if tail.len() == bytes.len() {
         return path.clone()
     }
-    let tail = bytes.view_of()[last..bytes.len()]
     try { std.text.from_utf8_slice(tail)? } catch { std.Malformed { .. } => path.clone() }
 }
 
 @inline
-priv fn slice_contains_str(xs: [str], target: str) -> bool {
+priv fn slice_contains_bytes(xs: [str], target: [u8]) -> bool {
     for item in xs {
-        if item == target {
+        let item_bytes: [u8] = item
+        if std.bytes.eq(item_bytes, target) {
             return true
         }
     }
     false
 }
 
-@inline(always)
-priv fn is_system_library(name: str) -> bool {
-    name == "libc.so.6"
-        || name == "libdl.so.2"
-        || name == "libgcc_s.so.1"
-        || name == "libm.so.6"
-        || name == "libpthread.so.0"
-        || name == "libresolv.so.2"
-        || name == "librt.so.1"
-        || name == "libutil.so.1"
+@inline
+priv fn is_system_library_bytes(name: [u8]) -> bool {
+    match name.len() {
+        9 => std.bytes.eq(name, b"libc.so.6") || std.bytes.eq(name, b"libm.so.6")
+        10 => std.bytes.eq(name, b"libdl.so.2") || std.bytes.eq(name, b"librt.so.1")
+        12 => std.bytes.eq(name, b"libutil.so.1")
+        13 => std.bytes.eq(name, b"libgcc_s.so.1")
+        14 => std.bytes.eq(name, b"libresolv.so.2")
+        15 => std.bytes.eq(name, b"libpthread.so.0")
+        _ => false
+    }
 }
 
 @inline(always)
@@ -216,10 +235,10 @@ priv fn expected_machine(arch: Arch) -> u16 {
     }
 }
 
-priv fn expected_loader(arch: Arch) -> str {
+priv fn expected_loader_bytes(arch: Arch) -> [u8] {
     match arch {
-        .X64 => "ld-linux-x86-64.so.2"
-        .Arm64 => "ld-linux-aarch64.so.1"
+        .X64 => b"ld-linux-x86-64.so.2"
+        .Arm64 => b"ld-linux-aarch64.so.1"
     }
 }
 
@@ -230,33 +249,64 @@ priv fn arch_name(arch: Arch) -> str {
     }
 }
 
-/// Checks whether a GLIBC symbol version string (e.g. "2.17") is <= 2.17.
-pub fn is_allowed_glibc_version(version: str) -> bool {
-    let parts = version.split(".")
-    if parts.len() < 2 {
+/// Zero-allocation GLIBC symbol version check (`version <= 2.17`) directly over raw bytes.
+@inline
+pub fn is_allowed_glibc_version_bytes(raw: [u8]) -> bool {
+    let n = raw.len()
+    if n < 3 {
         return false
     }
-    let nums: Vec<u64> = []
-    for part in parts {
-        if part.is_empty() {
+    let pos: u64 = 0
+    let part_idx: u64 = 0
+    let major: u64 = 0
+    let minor: u64 = 0
+    let extra_nonzero = false
+    loop {
+        let start = pos
+        let val: u64 = 0
+        while pos < n && raw[pos] != '.' {
+            let b = raw[pos]
+            if b < '0' || b > '9' {
+                return false
+            }
+            if val > 1844674407370955161u64 {
+                return false
+            }
+            val = val * 10 + (b - '0').to_u64()
+            pos += 1
+        }
+        if pos == start {
             return false
         }
-        let parsed = try { std.num.parse_u64(part)? } catch {
-            std.Malformed { .. } => return false
-            std.Overflow { .. } => return false
+        if part_idx == 0 {
+            major = val
+        } else if part_idx == 1 {
+            minor = val
+        } else if val > 0 {
+            extra_nonzero = true
         }
-        nums.push(parsed)
+        part_idx += 1
+        if pos >= n {
+            break
+        }
+        pos += 1
+        if pos == n {
+            return false
+        }
     }
-    let major = nums[0]
-    let minor = nums[1]
+    if part_idx < 2 {
+        return false
+    }
     if major < 2 { return true }
     if major > 2 { return false }
     if minor < 17 { return true }
     if minor > 17 { return false }
-    for i in 2..nums.len() {
-        if nums[i] > 0 { return false }
-    }
-    true
+    !extra_nonzero
+}
+
+/// Checks whether a GLIBC symbol version string (e.g. "2.17") is <= 2.17 (0 heap allocations).
+priv fn is_allowed_glibc_version(version: str) -> bool {
+    is_allowed_glibc_version_bytes(version)
 }
 
 priv fn check_elf64_header(data: [u8], arch: Arch) -> (u64, u16, u16, u64, u16, u16) fails { Problem } {
@@ -291,7 +341,7 @@ priv fn check_elf64_header(data: [u8], arch: Arch) -> (u64, u16, u16, u64, u16, 
 /// and GLIBC <= 2.17 symbol versions directly from raw bytes (zero readelf calls).
 pub fn verify_elf_abi(data: [u8], arch: Arch, sibling_names: [str]) -> Vec<str> fails { Problem } {
     let (e_phoff, e_phentsize, e_phnum, e_shoff, e_shentsize, e_shnum) = check_elf64_header(data, arch)?
-    let loader = expected_loader(arch)
+    let loader_bytes = expected_loader_bytes(arch)
 
     if e_phnum > 0 && e_phentsize >= 56 {
         let ph_size = e_phentsize.to_u64()
@@ -309,10 +359,11 @@ pub fn verify_elf_abi(data: [u8], arch: Arch, sibling_names: [str]) -> Vec<str> 
                 let .Some(p_filesz) = read_u64_le(data, off + 32) else {
                     fail problem(.ElfFormat, "truncated PT_INTERP size")
                 }
-                let .Some(interp) = read_cstr(data, p_offset, p_offset + p_filesz) else {
+                let .Some(interp_raw) = read_cstr_bytes(data, p_offset, p_offset + p_filesz) else {
                     fail problem(.ElfFormat, "invalid PT_INTERP string")
                 }
-                if path_basename(interp) != loader {
+                if !std.bytes.eq(basename_bytes(interp_raw), loader_bytes) {
+                    let interp = try { std.text.from_utf8_slice(interp_raw)? } catch { std.Malformed { .. } => "<non-utf8>" }
                     fail problem(.ElfAbi, "unexpected program interpreter: $interp")
                 }
             }
@@ -355,15 +406,20 @@ pub fn verify_elf_abi(data: [u8], arch: Arch, sibling_names: [str]) -> Vec<str> 
                 let .Some(d_val) = read_u64_le(data, pos + 8) else { break }
                 if d_tag == DT_NULL { break }
                 if d_tag == DT_NEEDED {
-                    let .Some(lib) = read_cstr(data, str_off + d_val, str_end) else {
+                    let .Some(lib_raw) = read_cstr_bytes(data, str_off + d_val, str_end) else {
                         fail problem(.ElfFormat, "invalid DT_NEEDED string offset")
                     }
-                    let allowed = is_system_library(lib) || lib == loader || slice_contains_str(sibling_names, lib)
+                    let allowed = is_system_library_bytes(lib_raw)
+                        || std.bytes.eq(lib_raw, loader_bytes)
+                        || slice_contains_bytes(sibling_names, lib_raw)
+                    let lib = try { std.text.from_utf8_slice(lib_raw)? } catch {
+                        std.Malformed { .. } => fail problem(.ElfFormat, "invalid UTF-8 DT_NEEDED name")
+                    }
                     if !allowed {
                         fail problem(.ElfAbi, "unverified dynamic dependency: $lib")
                     }
                     if !needed.contains(lib) {
-                        needed.push(lib)
+                        needed.push(move lib)
                     }
                 }
                 pos += 16
@@ -393,12 +449,13 @@ pub fn verify_elf_abi(data: [u8], arch: Arch, sibling_names: [str]) -> Vec<str> 
                     }
                     let .Some(vna_name) = read_u32_le(data, aux_off + 8) else { break }
                     let .Some(vna_next) = read_u32_le(data, aux_off + 12) else { break }
-                    let .Some(sym_ver) = read_cstr(data, str_off + vna_name.to_u64(), str_end) else {
+                    let .Some(sym_raw) = read_cstr_bytes(data, str_off + vna_name.to_u64(), str_end) else {
                         fail problem(.ElfFormat, "invalid vernaux version name")
                     }
-                    if sym_ver.starts_with("GLIBC_") {
-                        let ver = sym_ver[6..sym_ver.len()]
-                        if !is_allowed_glibc_version(ver) {
+                    if sym_raw.len() >= 6 && std.bytes.eq(sym_raw[0..6], b"GLIBC_") {
+                        let ver_raw = sym_raw[6..sym_raw.len()]
+                        if !is_allowed_glibc_version_bytes(ver_raw) {
+                            let ver = try { std.text.from_utf8_slice(ver_raw)? } catch { std.Malformed { .. } => "<non-utf8>" }
                             fail problem(.ElfAbi, "requires GLIBC_$ver; maximum is GLIBC_2.17")
                         }
                     }
@@ -423,6 +480,7 @@ priv fn align_up(v: u64, align: u64) -> u64 {
 }
 
 /// Verifies that no ELF GNU property note declares an x86-64 ISA level above baseline (v2/v3/v4).
+/// Makes zero heap allocations on valid images.
 pub fn verify_elf_cpu_notes(data: [u8], arch: Arch) fails { Problem } {
     let (_, _, _, e_shoff, e_shentsize, e_shnum) = check_elf64_header(data, arch)?
     if arch is .Arm64 || e_shnum == 0 || e_shentsize < 64 {
@@ -480,6 +538,7 @@ pub fn verify_elf_cpu_notes(data: [u8], arch: Arch) fails { Problem } {
 }
 
 /// Validates a bundled x86_64 Linux WSL SDK helper executable (mirrors verify-windows.ts).
+/// Makes zero heap allocations on valid images.
 pub fn verify_linux_helper(data: [u8]) fails { Problem } {
     if data.len() < 64
         || data[0] != 0x7f
@@ -523,8 +582,9 @@ pub fn verify_linux_helper(data: [u8]) fails { Problem } {
     }
 }
 
-/// Validates a PE32+ x86_64 GUI executable and extracts its UTF-16LE AWSESHReleaseVersion via SIMD search.
-pub fn verify_pe_release_version(data: [u8]) -> str fails { Problem } {
+/// Validates PE32+ x86_64 GUI headers and returns the byte offset of the UTF-16LE version value (0 heap allocs).
+@inline
+priv fn locate_pe_release_version(data: [u8]) -> u64 fails { Problem } {
     if data.len() < 0x40 || data[0] != 'M' || data[1] != 'Z' {
         fail problem(.PeFormat, "Not a PE image")
     }
@@ -547,43 +607,79 @@ pub fn verify_pe_release_version(data: [u8]) -> str fails { Problem } {
     if subsystem != PE_SUBSYSTEM_GUI {
         fail problem(.PeFormat, "PE image subsystem is not Windows GUI (2)")
     }
-    let key = encode_utf16le_ascii("AWSESHReleaseVersion")
-    let at = std.bytes.find(data, 0, data.len(), key.view_of())
+    let at = std.bytes.find(data, 0, data.len(), PE_VERSION_KEY_UTF16LE)
     if at >= data.len() {
         fail problem(.PeFormat, "Missing AWSESHReleaseVersion VERSIONINFO field")
     }
-    let cursor = at + key.len()
+    let cursor = at + PE_VERSION_KEY_UTF16LE.len()
     while cursor < data.len() && data[cursor] == 0 {
         cursor += 1
     }
-    let out = std.bytes.Bytes.new()
+    cursor
+}
+
+/// Zero-allocation PE32+ GUI validator writing the ASCII `AWSESHReleaseVersion` directly into `out`.
+pub fn verify_pe_release_version_into(data: [u8], mut out: [u8]) -> u64 fails { Problem } {
+    let cursor = locate_pe_release_version(data)?
+    let written: u64 = 0
     while cursor + 1 < data.len() {
         let lo = data[cursor]
         let hi = data[cursor + 1]
         if lo == 0 && hi == 0 {
-            let text = try { out.to_str()? } catch { std.Malformed { .. } => fail problem(.PeFormat, "Non-UTF8 release version") }
-            if text.is_empty() {
+            if written == 0 {
                 fail problem(.PeFormat, "Empty AWSESHReleaseVersion field")
             }
-            return text
+            return written
         }
-        if hi != 0 {
+        if hi != 0 || lo >= 0x80 {
             fail problem(.PeFormat, "Non-ASCII character in AWSESHReleaseVersion")
         }
-        out.push_byte(lo)
+        if written >= out.len() {
+            fail problem(.PeFormat, "Output buffer too small for AWSESHReleaseVersion")
+        }
+        out[written] = lo
+        written += 1
         cursor += 2
     }
     fail problem(.PeFormat, "Unterminated AWSESHReleaseVersion field")
 }
 
-priv fn encode_utf16le_ascii(s: str) -> std.bytes.Bytes {
-    let raw = std.bytes.of_str(s)
-    let out = std.bytes.Bytes.with_capacity(raw.len() * 2)
-    for b in raw {
-        out.push_byte(b)
-        out.push_byte(0)
+/// Validates a PE32+ x86_64 GUI executable and extracts its UTF-16LE `AWSESHReleaseVersion` via SIMD search.
+/// Makes zero heap allocations for standard semver strings (<= 23 bytes inline SSO).
+pub fn verify_pe_release_version(data: [u8]) -> str fails { Problem } {
+    let buf: [u8; 64] = [0u8; 64]
+    let n = verify_pe_release_version_into(data, mut buf)?
+    try { std.text.from_utf8_slice(buf[0..n])? } catch {
+        std.Malformed { .. } => fail problem(.PeFormat, "Non-UTF8 release version")
     }
-    out
+}
+
+@inline
+priv fn is_safe_zip_member_bytes(raw: [u8]) -> bool {
+    let n = raw.len()
+    if n == 0 || raw[0] == '/' {
+        return false
+    }
+    let limit = if raw[n - 1] == '/' { n - 1 } else { n }
+    if limit == 0 {
+        return false
+    }
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    while i <= limit {
+        if i < limit && raw[i] == '\\' {
+            return false
+        }
+        if i == limit || raw[i] == '/' {
+            let seg_len = i - seg_start
+            if seg_len == 0 { return false }
+            if seg_len == 1 && raw[seg_start] == '.' { return false }
+            if seg_len == 2 && raw[seg_start] == '.' && raw[seg_start + 1] == '.' { return false }
+            seg_start = i + 1
+        }
+        i += 1
+    }
+    true
 }
 
 /// Reads and validates ZIP central directory member names (exact Windows release layout, no traversal).
@@ -595,7 +691,7 @@ pub fn verify_windows_zip_names(data: [u8]) -> Vec<str> fails { Problem } {
     let pos = data.len() - 22
     let eocd: Option<u64> = .None
     loop {
-        if read_u32_le(data, pos) is .Some(sig) && sig == 0x06054b50 {
+        if data[pos] == 0x50 && data[pos + 1] == 0x4b && data[pos + 2] == 0x05 && data[pos + 3] == 0x06 {
             eocd = .Some(pos)
             break
         }
@@ -608,8 +704,7 @@ pub fn verify_windows_zip_names(data: [u8]) -> Vec<str> fails { Problem } {
     let .Some(count) = read_u16_le(data, eocd_off + 10) else { fail problem(.ZipFormat, "Truncated EOCD") }
     let .Some(cd_off_u32) = read_u32_le(data, eocd_off + 16) else { fail problem(.ZipFormat, "Truncated EOCD") }
     let offset = cd_off_u32.to_u64()
-    let names: Vec<str> = []
-    let seen: Set<str> = Set.new()
+    let names: Vec<str> = Vec.with_capacity(count.to_u64())
     for _ in 0..count.to_u64() {
         let .Some(sig) = read_u32_le(data, offset) else {
             fail problem(.ZipFormat, "Invalid ZIP central directory record")
@@ -625,25 +720,20 @@ pub fn verify_windows_zip_names(data: [u8]) -> Vec<str> fails { Problem } {
         if name_end > data.len() {
             fail problem(.ZipFormat, "ZIP member name exceeds archive size")
         }
-        let name = try { std.text.from_utf8_slice(data[name_start..name_end])? } catch {
+        let raw_name = data[name_start..name_end]
+        let name = try { std.text.from_utf8_slice(raw_name)? } catch {
             std.Malformed { .. } => fail problem(.ZipFormat, "Non-UTF8 ZIP member name")
         }
-        if name.contains("\\") {
-            fail problem(.ZipFormat, "Backslash path in package: $name")
-        }
-        if name.starts_with("/") {
+        if !is_safe_zip_member_bytes(raw_name) {
+            if std.bytes.find_byte(raw_name, 0, raw_name.len(), '\\') < raw_name.len() {
+                fail problem(.ZipFormat, "Backslash path in package: $name")
+            }
             fail problem(.ZipFormat, "Unsafe package path: $name")
         }
-        let trimmed = if name.ends_with("/") { name[0..name.len() - 1].clone() } else { name.clone() }
-        for part in trimmed.split("/") {
-            if part.is_empty() || part == "." || part == ".." {
-                fail problem(.ZipFormat, "Unsafe package path: $name")
-            }
-        }
-        if !seen.insert(name.clone()) {
+        if names.contains(name) {
             fail problem(.ZipFormat, "Duplicate package path: $name")
         }
-        names.push(name)
+        names.push(move name)
         offset = name_end + extra_len.to_u64() + comment_len.to_u64()
     }
     names.sort()
@@ -655,12 +745,57 @@ pub fn verify_windows_zip_names(data: [u8]) -> Vec<str> fails { Problem } {
     names
 }
 
-priv fn valid_nonneg_part(part: str) -> bool {
-    if part.is_empty() { return false }
-    if part.len() > 1 && part.byte(0) == '0' { return false }
-    for i in 0..part.len() {
-        let b = part.byte(i)
+@inline
+priv fn valid_nonneg_bytes(part: [u8]) -> bool {
+    let n = part.len()
+    if n == 0 { return false }
+    if n > 1 && part[0] == '0' { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = part[i]
         if b < '0' || b > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+/// Zero-allocation validator for Sesh release versions (`X.Y.Z` or `X.Y.Z-beta.N`) and 64-char lowercase SHA-256 hex.
+@inline
+pub fn is_valid_scoop_inputs(version: [u8], sha256: [u8]) -> bool {
+    if sha256.len() != 64 {
+        return false
+    }
+    let si: u64 = 0
+    while si < 64 {
+        let c = sha256[si]
+        if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+            return false
+        }
+        si += 1
+    }
+    let vn = version.len()
+    let dash = std.bytes.find_byte(version, 0, vn, '-')
+    let core = version[0..dash]
+    let d1 = std.bytes.find_byte(core, 0, core.len(), '.')
+    if d1 >= core.len() || !valid_nonneg_bytes(core[0..d1]) {
+        return false
+    }
+    let d2 = std.bytes.find_byte(core, d1 + 1, core.len(), '.')
+    if d2 >= core.len() || !valid_nonneg_bytes(core[d1 + 1..d2]) {
+        return false
+    }
+    let d3 = std.bytes.find_byte(core, d2 + 1, core.len(), '.')
+    if d3 < core.len() || !valid_nonneg_bytes(core[d2 + 1..core.len()]) {
+        return false
+    }
+    if dash < vn {
+        let pre = version[dash + 1..vn]
+        if pre.len() < 6 || !std.bytes.eq(pre[0..5], b"beta.") {
+            return false
+        }
+        if !valid_nonneg_bytes(pre[5..pre.len()]) {
+            return false
+        }
     }
     true
 }
@@ -668,28 +803,21 @@ priv fn valid_nonneg_part(part: str) -> bool {
 /// Validates a Sesh release version (X.Y.Z or X.Y.Z-beta.N) and 64-char lowercase SHA-256 hex,
 /// then generates the Scoop manifest (native remake of packages/desktop/script/scoop.ts).
 pub fn build_scoop_manifest(version: str, sha256: str) -> ScoopManifest fails { Problem } {
-    let base_and_pre = version.split("-")
-    if base_and_pre.len() > 2 {
-        fail problem(.InvalidInput, "Invalid version")
-    }
-    let core = base_and_pre[0].split(".")
-    if core.len() != 3 || !valid_nonneg_part(core[0]) || !valid_nonneg_part(core[1]) || !valid_nonneg_part(core[2]) {
-        fail problem(.InvalidInput, "Invalid version")
-    }
-    if base_and_pre.len() == 2 {
-        let pre = base_and_pre[1].split(".")
-        if pre.len() != 2 || pre[0] != "beta" || !valid_nonneg_part(pre[1]) {
-            fail problem(.InvalidInput, "Invalid version")
-        }
-    }
-    if sha256.len() != 64 {
-        fail problem(.InvalidInput, "Invalid sha256")
-    }
-    for i in 0..64 {
-        let c = sha256.byte(i)
-        if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+    let ver_bytes: [u8] = version
+    let sha_bytes: [u8] = sha256
+    if !is_valid_scoop_inputs(ver_bytes, sha_bytes) {
+        if sha_bytes.len() != 64 {
             fail problem(.InvalidInput, "Invalid sha256")
         }
+        let i: u64 = 0
+        while i < 64 {
+            let c = sha_bytes[i]
+            if (c < '0' || c > '9') && (c < 'a' || c > 'f') {
+                fail problem(.InvalidInput, "Invalid sha256")
+            }
+            i += 1
+        }
+        fail problem(.InvalidInput, "Invalid version")
     }
     let repo = "elva-labs/awsesh"
     let asset = "awsesh-desktop-win32-x64.zip"
@@ -723,10 +851,22 @@ priv fn parse_arch(raw: str) -> Option<Arch> {
     .None
 }
 
-priv fn read_file_bytes(path: str) -> Vec<u8> needs { std.sys.Fs } fails { Problem } {
-    try { std.sys.Fs.read(path)? } catch {
+/// Maps a file read-only via zero-copy OS `mmap` (or virtual `MemFs` backing in tests).
+priv fn open_read_map(path: str) -> std.ReadMap needs { std.sys.Fs } fails { Problem } {
+    let os_path = std.path.OsPath.from_str(path)
+    try { std.sys.Fs.mmap_ro_os(os_path)? } catch {
         std.sys.IoError { .. } => fail problem_for(.Io, path, "unable to read file")
     }
+}
+
+priv fn close_read_map(move m: std.ReadMap) {
+    let closed = try {
+        std.ReadMap.close(move m)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    let _ = closed
 }
 
 priv fn write_line(line: str) needs { std.sys.Stdio } {
@@ -734,7 +874,7 @@ priv fn write_line(line: str) needs { std.sys.Stdio } {
     out.push_str(line)
     out.push_byte('\n')
     let wrote = try {
-        std.sys.Stdio.write_out(out.view_of())?
+        std.sys.Stdio.write_out(out)?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -756,7 +896,7 @@ priv fn emit_problem(err: Problem, json_out: bool) -> u8 needs { std.sys.Stdio }
     code
 }
 
-/// Runs the CLI command against injected Fs/Stdio services (directly testable with MemFs).
+/// Runs the CLI command against injected Fs/Stdio services (zero-copy mmap on OS, directly testable with MemFs).
 pub fn run_cli(raw_args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     let json_out = false
     let args: Vec<str> = []
@@ -787,11 +927,12 @@ pub fn run_cli(raw_args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         }
         for i in 2..args.len() {
             let file = args[i]
-            let data = try { read_file_bytes(file)? } catch {
+            let mapped = try { open_read_map(file)? } catch {
                 err => return emit_problem(err, json_out)
             }
+            defer close_read_map(move mapped)
             if cmd == "abi" {
-                let libs = try { verify_elf_abi(data.view_of(), arch, siblings.view_of())? } catch {
+                let libs = try { verify_elf_abi(mapped.view_of(), arch, siblings.view_of())? } catch {
                     Problem { kind, message, .. } => return emit_problem(problem_for(kind, file, message), json_out)
                 }
                 if json_out {
@@ -807,7 +948,7 @@ pub fn run_cli(raw_args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
                     write_line("$file: ${arch_name(arch)}, GLIBC <= 2.17; dependencies: $dep_text")
                 }
             } else {
-                try { verify_elf_cpu_notes(data.view_of(), arch)? } catch {
+                try { verify_elf_cpu_notes(mapped.view_of(), arch)? } catch {
                     Problem { kind, message, .. } => return emit_problem(problem_for(kind, file, message), json_out)
                 }
                 if json_out {
@@ -825,8 +966,9 @@ pub fn run_cli(raw_args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     if cmd == "linux-helper" {
         let file = args[1]
-        let data = try { read_file_bytes(file)? } catch { err => return emit_problem(err, json_out) }
-        try { verify_linux_helper(data.view_of())? } catch {
+        let mapped = try { open_read_map(file)? } catch { err => return emit_problem(err, json_out) }
+        defer close_read_map(move mapped)
+        try { verify_linux_helper(mapped.view_of())? } catch {
             Problem { kind, message, .. } => return emit_problem(problem_for(kind, file, message), json_out)
         }
         if json_out {
@@ -838,8 +980,9 @@ pub fn run_cli(raw_args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     if cmd == "pe-version" {
         let file = args[1]
-        let data = try { read_file_bytes(file)? } catch { err => return emit_problem(err, json_out) }
-        let ver = try { verify_pe_release_version(data.view_of())? } catch {
+        let mapped = try { open_read_map(file)? } catch { err => return emit_problem(err, json_out) }
+        defer close_read_map(move mapped)
+        let ver = try { verify_pe_release_version(mapped.view_of())? } catch {
             Problem { kind, message, .. } => return emit_problem(problem_for(kind, file, message), json_out)
         }
         if args.len() >= 3 && ver != args[2] {
@@ -854,8 +997,9 @@ pub fn run_cli(raw_args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
     }
     if cmd == "zip-names" {
         let file = args[1]
-        let data = try { read_file_bytes(file)? } catch { err => return emit_problem(err, json_out) }
-        let names = try { verify_windows_zip_names(data.view_of())? } catch {
+        let mapped = try { open_read_map(file)? } catch { err => return emit_problem(err, json_out) }
+        defer close_read_map(move mapped)
+        let names = try { verify_windows_zip_names(mapped.view_of())? } catch {
             Problem { kind, message, .. } => return emit_problem(problem_for(kind, file, message), json_out)
         }
         if json_out {

@@ -1,13 +1,15 @@
 namespace sesh_verify
 
+priv fn push_utf16le_ascii(mut buf: std.bytes.Bytes, s: str) {
+    let raw: [u8] = s
+    for i in 0..raw.len() {
+        buf.push_byte(raw[i])
+        buf.push_byte(0)
+    }
+}
+
 priv fn make_elf64_x64_image(include_v3_note: bool, glibc_ver: str, needed_lib: str) -> Vec<u8> {
     let buf = std.bytes.Bytes.new()
-    // ELF64 header (64 bytes): 1 phdr at 64, 4 shdrs at 120:
-    //   shdr 0: SHT_NULL
-    //   shdr 1: .dynstr (offset 376)
-    //   shdr 2: .dynamic (offset 440, 32 bytes)
-    //   shdr 3: .gnu.version_r (offset 472, 32 bytes)
-    //   shdr 4: .note.gnu.property (offset 504, 32 bytes)
     let phoff: u64 = 64
     let shoff: u64 = 120
     let dynstr_off: u64 = 440
@@ -15,7 +17,6 @@ priv fn make_elf64_x64_image(include_v3_note: bool, glibc_ver: str, needed_lib: 
     let verneed_off: u64 = 552
     let note_off: u64 = 584
 
-    // e_ident (16B)
     buf.push_byte(0x7f)
     buf.push_byte('E')
     buf.push_byte('L')
@@ -38,30 +39,24 @@ priv fn make_elf64_x64_image(include_v3_note: bool, glibc_ver: str, needed_lib: 
     buf.push_u16_le(5)       // e_shnum
     buf.push_u16_le(0)       // e_shstrndx
 
-    // Program header 0 (offset 64, 56 bytes): PT_LOAD PF_X covering header
-    buf.push_u32_le(1)       // PT_LOAD
-    buf.push_u32_le(5)       // PF_R | PF_X
-    buf.push_u64_le(0)       // p_offset
-    buf.push_u64_le(0)       // p_vaddr
-    buf.push_u64_le(0)       // p_paddr
-    buf.push_u64_le(64)      // p_filesz
-    buf.push_u64_le(64)      // p_memsz
-    buf.push_u64_le(0x1000)  // p_align
+    // Program header 0: PT_LOAD PF_X
+    buf.push_u32_le(1)
+    buf.push_u32_le(5)
+    buf.push_u64_le(0)
+    buf.push_u64_le(0)
+    buf.push_u64_le(0)
+    buf.push_u64_le(64)
+    buf.push_u64_le(64)
+    buf.push_u64_le(0x1000)
 
-    // Section headers at offset 120 (5 * 64 = 320 bytes -> ends at 440)
-    // shdr 0: NULL
+    // Section headers at offset 120
     for _ in 0..64 { buf.push_byte(0) }
-
-    // shdr 1: .dynstr (SHT_STRTAB = 3) at 440, size 80
     push_shdr(mut buf, 3, dynstr_off, 80, 0, 1)
-    // shdr 2: .dynamic (SHT_DYNAMIC = 6) at 520, size 32, link 1
     push_shdr(mut buf, 6, dynamic_off, 32, 1, 8)
-    // shdr 3: .gnu.version_r (SHT_GNU_VERNEED = 0x6ffffffe) at 552, size 32, link 1
     push_shdr(mut buf, 0x6ffffffe, verneed_off, 32, 1, 8)
-    // shdr 4: .note.gnu.property (SHT_NOTE = 7) at 584, size 32, align 8
     push_shdr(mut buf, 7, note_off, 32, 0, 8)
 
-    // .dynstr at 440 (80 bytes): "\0" + needed_lib + "\0" + glibc_ver + "\0"
+    // .dynstr
     buf.push_byte(0)
     let lib_str_off: u64 = 1
     buf.push_str(needed_lib)
@@ -73,103 +68,123 @@ priv fn make_elf64_x64_image(include_v3_note: bool, glibc_ver: str, needed_lib: 
         buf.push_byte(0)
     }
 
-    // .dynamic at 520 (32 bytes): DT_NEEDED + DT_NULL
+    // .dynamic
     buf.push_u64_le(1)
     buf.push_u64_le(lib_str_off)
     buf.push_u64_le(0)
     buf.push_u64_le(0)
 
-    // .gnu.version_r at 552 (32 bytes): 1 Verneed (16B) + 1 Vernaux (16B)
-    buf.push_u16_le(1) // vn_version
-    buf.push_u16_le(1) // vn_cnt
-    buf.push_u32_le(lib_str_off.to_u32()) // vn_file
-    buf.push_u32_le(16) // vn_aux
-    buf.push_u32_le(0) // vn_next
-    buf.push_u32_le(0) // vna_hash
-    buf.push_u16_le(0) // vna_flags
-    buf.push_u16_le(2) // vna_other
-    buf.push_u32_le(ver_str_off.to_u32()) // vna_name
-    buf.push_u32_le(0) // vna_next
+    // .gnu.version_r
+    buf.push_u16_le(1)
+    buf.push_u16_le(1)
+    buf.push_u32_le(lib_str_off.to_u32())
+    buf.push_u32_le(16)
+    buf.push_u32_le(0)
+    buf.push_u32_le(0)
+    buf.push_u16_le(0)
+    buf.push_u16_le(2)
+    buf.push_u32_le(ver_str_off.to_u32())
+    buf.push_u32_le(0)
 
-    // .note.gnu.property at 584 (32 bytes)
-    buf.push_u32_le(4) // namesz = 4 ("GNU\0")
-    buf.push_u32_le(16) // descsz = 16
-    buf.push_u32_le(5) // NT_GNU_PROPERTY_TYPE_0
+    // .note.gnu.property
+    buf.push_u32_le(4)
+    buf.push_u32_le(16)
+    buf.push_u32_le(5)
     buf.push_str("GNU")
     buf.push_byte(0)
-    // Property: GNU_PROPERTY_X86_ISA_1_NEEDED (0xc0008002), datasz 4
     buf.push_u32_le(0xc0008002)
     buf.push_u32_le(4)
     let isa_bits: u32 = if include_v3_note { 0x05 } else { 0x01 }
     buf.push_u32_le(isa_bits)
-    buf.push_u32_le(0) // pad to 8B
+    buf.push_u32_le(0)
 
     std.bytes.Bytes.into_vec(move buf)
 }
 
+priv fn make_pe_image(version: str) -> Vec<u8> {
+    let buf = std.bytes.Bytes.new()
+    buf.push_byte('M')
+    buf.push_byte('Z')
+    while buf.len() < 0x3c { buf.push_byte(0) }
+    buf.push_u32_le(0x80)
+    while buf.len() < 0x80 { buf.push_byte(0) }
+    buf.push_u32_le(0x00004550)
+    buf.push_u16_le(0x8664)
+    for _ in 0..18 { buf.push_byte(0) }
+    buf.push_u16_le(0x20b)
+    while buf.len() < 0x98 + 0x44 { buf.push_byte(0) }
+    buf.push_u16_le(2)
+    while buf.len() < 0x200 { buf.push_byte(0) }
+    push_utf16le_ascii(mut buf, "AWSESHReleaseVersion")
+    buf.push_u32_le(0)
+    push_utf16le_ascii(mut buf, version)
+    buf.push_u16_le(0)
+    std.bytes.Bytes.into_vec(move buf)
+}
+
 priv fn push_shdr(mut buf: std.bytes.Bytes, sh_type: u32, sh_offset: u64, sh_size: u64, sh_link: u32, sh_align: u64) {
-    buf.push_u32_le(0)         // sh_name
-    buf.push_u32_le(sh_type)   // sh_type
-    buf.push_u64_le(0)         // sh_flags
-    buf.push_u64_le(0)         // sh_addr
-    buf.push_u64_le(sh_offset) // sh_offset
-    buf.push_u64_le(sh_size)   // sh_size
-    buf.push_u32_le(sh_link)   // sh_link
-    buf.push_u32_le(0)         // sh_info
-    buf.push_u64_le(sh_align)  // sh_addralign
-    buf.push_u64_le(0)         // sh_entsize
+    buf.push_u32_le(0)
+    buf.push_u32_le(sh_type)
+    buf.push_u64_le(0)
+    buf.push_u64_le(0)
+    buf.push_u64_le(sh_offset)
+    buf.push_u64_le(sh_size)
+    buf.push_u32_le(sh_link)
+    buf.push_u32_le(0)
+    buf.push_u64_le(sh_align)
+    buf.push_u64_le(0)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn verify_hot_paths_zero_alloc(elf: [u8], pe: [u8]) -> u64 fails { Problem } {
+    verify_elf_cpu_notes(elf, .X64)?
+    verify_linux_helper(elf)?
+    let ver = verify_pe_release_version(pe)?
+    let ok_glibc = is_allowed_glibc_version_bytes(b"2.17") && !is_allowed_glibc_version_bytes(b"2.28")
+    let ok_scoop = is_valid_scoop_inputs(
+        b"1.7.0-beta.4",
+        b"0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+    )
+    if ok_glibc && ok_scoop { ver.len() } else { 0 }
 }
 
 test "ELF64 ABI check accepts GLIBC_2.17 and system libs" {
     let elf = make_elf64_x64_image(false, "GLIBC_2.17", "libc.so.6")
-    let libs = verify_elf_abi(elf.view_of(), .X64, [])?
+    let libs = verify_elf_abi(elf, .X64, [])?
     assert libs == ["libc.so.6"]
-    verify_elf_cpu_notes(elf.view_of(), .X64)?
-    verify_linux_helper(elf.view_of())?
+    verify_elf_cpu_notes(elf, .X64)?
+    verify_linux_helper(elf)?
 }
 
 test "ELF64 ABI check rejects GLIBC_2.28 and unknown shared library" {
     let bad_glibc = make_elf64_x64_image(false, "GLIBC_2.28", "libc.so.6")
-    let r1 = try verify_elf_abi(bad_glibc.view_of(), .X64, [])
+    let r1 = try verify_elf_abi(bad_glibc, .X64, [])
     assert r1.is_err()
 
     let bad_lib = make_elf64_x64_image(false, "GLIBC_2.17", "libssl.so.3")
-    let r2 = try verify_elf_abi(bad_lib.view_of(), .X64, [])
+    let r2 = try verify_elf_abi(bad_lib, .X64, [])
     assert r2.is_err()
 }
 
 test "ELF64 CPU notes reject x86-64-v3 ISA requirement" {
     let v3_elf = make_elf64_x64_image(true, "GLIBC_2.17", "libc.so.6")
-    let r = try verify_elf_cpu_notes(v3_elf.view_of(), .X64)
+    let r = try verify_elf_cpu_notes(v3_elf, .X64)
     assert r.is_err()
 }
 
 test "PE32+ release version extraction finds UTF-16LE AWSESHReleaseVersion" {
-    let buf = std.bytes.Bytes.new()
-    buf.push_byte('M')
-    buf.push_byte('Z')
-    while buf.len() < 0x3c { buf.push_byte(0) }
-    buf.push_u32_le(0x80) // PE header at 0x80
-    while buf.len() < 0x80 { buf.push_byte(0) }
-    buf.push_u32_le(0x00004550) // PE\0\0
-    buf.push_u16_le(0x8664)     // x86_64
-    for _ in 0..18 { buf.push_byte(0) }
-    // Optional header at 0x80 + 24 = 0x98
-    buf.push_u16_le(0x20b) // PE32+
-    while buf.len() < 0x98 + 0x44 { buf.push_byte(0) }
-    buf.push_u16_le(2) // Windows GUI subsystem
-    while buf.len() < 0x200 { buf.push_byte(0) }
-    // Embed UTF-16LE key + padding NULs + UTF-16LE version
-    let key = encode_utf16le_ascii("AWSESHReleaseVersion")
-    buf.push_bytes(key.view_of())
-    buf.push_u32_le(0)
-    let val = encode_utf16le_ascii("1.7.0-beta.4")
-    buf.push_bytes(val.view_of())
-    buf.push_u16_le(0)
-
-    let pe = std.bytes.Bytes.into_vec(move buf)
-    let found = verify_pe_release_version(pe.view_of())?
+    let pe = make_pe_image("1.7.0-beta.4")
+    let found = verify_pe_release_version(pe)?
     assert found == "1.7.0-beta.4"
+    let out_buf: [u8; 32] = [0u8; 32]
+    let n = verify_pe_release_version_into(pe, mut out_buf)?
+    assert n == 12 && std.bytes.eq(out_buf[0..n], b"1.7.0-beta.4")
+}
+
+test "ELF notes, linux helper, PE version, GLIBC, and Scoop validators make zero heap allocations" {
+    let elf = make_elf64_x64_image(false, "GLIBC_2.17", "libc.so.6")
+    let pe = make_pe_image("1.7.0-beta.4")
+    assert verify_hot_paths_zero_alloc(elf, pe)? == 12
 }
 
 test "MemFs CLI run verifies ELF image without touching disk" {
@@ -203,4 +218,15 @@ test "Scoop manifest builder validates version and sha256 and encodes 64bit key"
     assert bad_ver is .Err(Problem { kind: .InvalidInput, .. })
     let bad_sha = try build_scoop_manifest("1.7.0", "not-a-sha")
     assert bad_sha is .Err(Problem { kind: .InvalidInput, .. })
+}
+
+pub fn bench_verify_pe_version(mut b: std.perf.Bencher) -> u64 {
+    let pe = make_pe_image("1.7.0-beta.4")
+    let out_buf: [u8; 32] = [0u8; 32]
+    let acc: u64 = 0
+    while b.step() {
+        let n: u64 = try { verify_pe_release_version_into(pe, mut out_buf)? } catch { Problem { .. } => 0 }
+        acc += n
+    }
+    acc
 }

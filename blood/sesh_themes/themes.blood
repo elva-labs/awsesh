@@ -22,10 +22,18 @@ pub struct Problem {
     @std.Json(omit_empty: true) pub target: str = ""
 }
 
-/// Resolved light and dark palettes for a single theme in fixed TOKEN_NAMES order (52 slots).
-pub struct ResolvedPalettes {
-    pub light: Vec<str>
-    pub dark: Vec<str>
+/// Compact `Copy` representation of any normalized theme color (`#rrggbb` = 7B or `#rrggbbaa` = 9B).
+@derive(Copy, Eq)
+pub struct HexColor {
+    pub bytes: [u8; 9]
+    pub len: u8
+}
+
+/// Zero-allocation resolved palettes for a single theme in fixed TOKEN_NAMES order (52 slots each).
+/// Intentionally non-Copy (1056B) so callers borrow or move without implicit copies.
+pub struct ResolvedHexPalettes {
+    pub light: [HexColor; 52]
+    pub dark: [HexColor; 52]
     pub has_selected_list_item_text: bool
     pub subtle_opacity: f64
 }
@@ -53,6 +61,120 @@ priv const IDX_BACKGROUND: u64 = 10
 priv const IDX_BACKGROUND_ELEMENT: u64 = 12
 priv const IDX_BACKGROUND_MENU: u64 = 13
 
+priv const NODE_CAP: u64 = 384
+priv const DEF_TABLE_MASK: u64 = 127
+priv const DEF_TABLE_MAX_LOAD: u64 = 80
+priv const EXTRA_TABLE_MASK: u64 = 31
+priv const EXTRA_TABLE_MAX_LOAD: u64 = 20
+priv const STR_POOL_CAP: u64 = 4096
+priv const MAX_REF_DEPTH: u64 = 128
+
+priv const HEX_TRANSPARENT: HexColor = HexColor {
+    bytes: ['#', '0', '0', '0', '0', '0', '0', '0', '0']
+    len: 9
+}
+
+priv const HEX_BLACK: HexColor = HexColor {
+    bytes: ['#', '0', '0', '0', '0', '0', '0', 0, 0]
+    len: 7
+}
+
+@derive(Copy)
+priv enum ColorVal {
+    Empty
+    Resolved(HexColor)
+    Ref { hash: u64, off: u16, len: u16 }
+    Mode { light_idx: u16, dark_idx: u16 }
+    Invalid
+    BadAnsi
+}
+
+@derive(Copy)
+priv struct DefSlot {
+    hash: u64
+    key_off: u16
+    key_len: u16
+    node_idx: u16
+}
+
+priv const EMPTY_DEF_SLOT: DefSlot = DefSlot { hash: 0, key_off: 0, key_len: 0, node_idx: 0 }
+
+/// Reusable scratch workspace (zero-alloc ColorPool + unescape buffer) for streaming theme parsing.
+pub struct ThemeScratch {
+    pool: ColorPool
+    key_buf: std.bytes.Bytes
+    val_buf: std.bytes.Bytes
+}
+
+pub fn ThemeScratch.new() -> ThemeScratch {
+    ThemeScratch {
+        pool: ColorPool.new()
+        key_buf: std.bytes.Bytes.with_capacity(64)
+        val_buf: std.bytes.Bytes.with_capacity(64)
+    }
+}
+
+priv struct ColorPool {
+    nodes: [ColorVal; 384]
+    node_len: u64
+    token_slots: [u16; 52]
+    defs: [DefSlot; 128]
+    def_used: [u8; 80]
+    def_count: u64
+    extra_tokens: [DefSlot; 32]
+    extra_used: [u8; 20]
+    extra_count: u64
+    str_buf: [u8; 4096]
+    str_len: u64
+    overflow: bool
+}
+
+priv fn ColorPool.new() -> ColorPool {
+    ColorPool {
+        nodes: [.Empty; 384]
+        node_len: 1
+        token_slots: [0u16; 52]
+        defs: [EMPTY_DEF_SLOT; 128]
+        def_used: [0u8; 80]
+        def_count: 0
+        extra_tokens: [EMPTY_DEF_SLOT; 32]
+        extra_used: [0u8; 20]
+        extra_count: 0
+        str_buf: [0u8; 4096]
+        str_len: 0
+        overflow: false
+    }
+}
+
+/// Resets `p` in O(def_count) by clearing only touched hash slots (zero bulk memset).
+@inline
+priv fn ColorPool.reset(mut p: ColorPool) {
+    let i: u64 = 0
+    while i < 52 {
+        p.token_slots[i] = 0u16
+        i += 1
+    }
+    let d: u64 = 0
+    while d < p.def_count {
+        let slot_idx = p.def_used[d].to_u64()
+        p.defs[slot_idx].hash = 0u64
+        d += 1
+    }
+    if p.extra_count > 0 {
+        let e: u64 = 0
+        while e < p.extra_count {
+            let slot_idx = p.extra_used[e].to_u64()
+            p.extra_tokens[slot_idx].hash = 0u64
+            e += 1
+        }
+    }
+    p.node_len = 1
+    p.def_count = 0
+    p.extra_count = 0
+    p.str_len = 0
+    p.overflow = false
+}
+
 @cold
 priv fn problem(kind: Fault, message: str) -> Problem {
     Problem { kind, message: message.clone() }
@@ -61,6 +183,13 @@ priv fn problem(kind: Fault, message: str) -> Problem {
 @cold
 priv fn problem_for(kind: Fault, target: str, message: str) -> Problem {
     Problem { kind, message: message.clone(), target: target.clone() }
+}
+
+/// Converts a compact `HexColor` to an inline SSO `str` (7B or 9B, 0 heap allocations).
+@inline
+priv fn hex_color_to_str(c: HexColor) -> str {
+    let n = c.len.to_u64()
+    try { std.text.from_utf8_slice(c.bytes[0..n])? } catch { std.Malformed { .. } => "#000000" }
 }
 
 /// Canonical 52 color token names matching crates/sesh-appearance/src/catalog.rs.
@@ -122,9 +251,138 @@ pub fn token_name(index: u64) -> str {
     }
 }
 
+/// O(1) length-dispatched lookup mapping canonical token UTF-8 bytes to slot 0..51.
+@inline
+priv fn token_slot_from_bytes(k: [u8]) -> Option<u64> {
+    match k.len() {
+        4 => {
+            if k[0] == 'i' && std.bytes.eq(k, b"info") { return .Some(6) }
+            if k[0] == 't' && std.bytes.eq(k, b"text") { return .Some(7) }
+        }
+        5 => {
+            if std.bytes.eq(k, b"error") { return .Some(3) }
+        }
+        6 => {
+            if k[0] == 'a' && std.bytes.eq(k, b"accent") { return .Some(2) }
+            if k[0] == 'b' && std.bytes.eq(k, b"border") { return .Some(14) }
+        }
+        7 => {
+            let c0 = k[0]
+            if c0 == 'p' && std.bytes.eq(k, b"primary") { return .Some(0) }
+            if c0 == 'w' && std.bytes.eq(k, b"warning") { return .Some(4) }
+            if c0 == 's' && std.bytes.eq(k, b"success") { return .Some(5) }
+        }
+        9 => {
+            let c0 = k[0]
+            if c0 == 's' && std.bytes.eq(k, b"secondary") { return .Some(1) }
+            if c0 == 't' && std.bytes.eq(k, b"textMuted") { return .Some(8) }
+            if c0 == 'd' && std.bytes.eq(k, b"diffAdded") { return .Some(17) }
+        }
+        10 => {
+            let c0 = k[0]
+            if c0 == 'b' && std.bytes.eq(k, b"background") { return .Some(10) }
+            if c0 == 's' && std.bytes.eq(k, b"syntaxType") { return .Some(49) }
+        }
+        11 => {
+            let c4 = k[4]
+            if c4 == 'R' && std.bytes.eq(k, b"diffRemoved") { return .Some(18) }
+            if c4 == 'C' && std.bytes.eq(k, b"diffContext") { return .Some(19) }
+            if c4 == 'A' && std.bytes.eq(k, b"diffAddedBg") { return .Some(23) }
+        }
+        12 => {
+            let c0 = k[0]
+            if c0 == 'b' {
+                if k[6] == 'A' && std.bytes.eq(k, b"borderActive") { return .Some(15) }
+                if k[6] == 'S' && std.bytes.eq(k, b"borderSubtle") { return .Some(16) }
+            } else if c0 == 'm' {
+                let c8 = k[8]
+                if c8 == 'T' && std.bytes.eq(k, b"markdownText") { return .Some(29) }
+                if c8 == 'L' && std.bytes.eq(k, b"markdownLink") { return .Some(31) }
+                if c8 == 'C' && std.bytes.eq(k, b"markdownCode") { return .Some(33) }
+                if c8 == 'E' && std.bytes.eq(k, b"markdownEmph") { return .Some(35) }
+            } else if c0 == 's' {
+                if k[6] == 'S' && std.bytes.eq(k, b"syntaxString") { return .Some(47) }
+                if k[6] == 'N' && std.bytes.eq(k, b"syntaxNumber") { return .Some(48) }
+            }
+        }
+        13 => {
+            let c0 = k[0]
+            if c0 == 'd' {
+                if k[4] == 'R' && std.bytes.eq(k, b"diffRemovedBg") { return .Some(24) }
+                if k[4] == 'C' && std.bytes.eq(k, b"diffContextBg") { return .Some(25) }
+            } else if c0 == 'm' {
+                if std.bytes.eq(k, b"markdownImage") { return .Some(40) }
+            } else if c0 == 's' {
+                if k[6] == 'C' && std.bytes.eq(k, b"syntaxComment") { return .Some(43) }
+                if k[6] == 'K' && std.bytes.eq(k, b"syntaxKeyword") { return .Some(44) }
+            }
+        }
+        14 => {
+            let c0 = k[0]
+            if c0 == 'b' && std.bytes.eq(k, b"backgroundMenu") { return .Some(13) }
+            if c0 == 'd' {
+                if k[4] == 'H' && std.bytes.eq(k, b"diffHunkHeader") { return .Some(20) }
+                if k[4] == 'L' && std.bytes.eq(k, b"diffLineNumber") { return .Some(26) }
+            } else if c0 == 'm' && std.bytes.eq(k, b"markdownStrong") {
+                return .Some(36)
+            } else if c0 == 's' {
+                let c6 = k[6]
+                if c6 == 'F' && std.bytes.eq(k, b"syntaxFunction") { return .Some(45) }
+                if c6 == 'V' && std.bytes.eq(k, b"syntaxVariable") { return .Some(46) }
+                if c6 == 'O' && std.bytes.eq(k, b"syntaxOperator") { return .Some(50) }
+            }
+        }
+        15 => {
+            let c0 = k[0]
+            if c0 == 'b' && std.bytes.eq(k, b"backgroundPanel") { return .Some(11) }
+            if c0 == 'm' && std.bytes.eq(k, b"markdownHeading") { return .Some(30) }
+        }
+        16 => {
+            if k[8] == 'L' {
+                if k[10] == 'n' && std.bytes.eq(k, b"markdownLinkText") { return .Some(32) }
+                if k[10] == 's' && std.bytes.eq(k, b"markdownListItem") { return .Some(38) }
+            }
+        }
+        17 => {
+            let c0 = k[0]
+            if c0 == 'b' && std.bytes.eq(k, b"backgroundElement") { return .Some(12) }
+            if c0 == 'm' {
+                if k[8] == 'I' && std.bytes.eq(k, b"markdownImageText") { return .Some(41) }
+                if k[8] == 'C' && std.bytes.eq(k, b"markdownCodeBlock") { return .Some(42) }
+            } else if c0 == 's' && std.bytes.eq(k, b"syntaxPunctuation") {
+                return .Some(51)
+            }
+        }
+        18 => {
+            let c0 = k[0]
+            if c0 == 'd' && std.bytes.eq(k, b"diffHighlightAdded") { return .Some(21) }
+            if c0 == 'm' && std.bytes.eq(k, b"markdownBlockQuote") { return .Some(34) }
+        }
+        20 => {
+            let c0 = k[0]
+            if c0 == 's' && std.bytes.eq(k, b"selectedListItemText") { return .Some(9) }
+            if c0 == 'd' && std.bytes.eq(k, b"diffHighlightRemoved") { return .Some(22) }
+        }
+        21 => {
+            if std.bytes.eq(k, b"diffAddedLineNumberBg") { return .Some(27) }
+        }
+        22 => {
+            if std.bytes.eq(k, b"markdownHorizontalRule") { return .Some(37) }
+        }
+        23 => {
+            let c0 = k[0]
+            if c0 == 'd' && std.bytes.eq(k, b"diffRemovedLineNumberBg") { return .Some(28) }
+            if c0 == 'm' && std.bytes.eq(k, b"markdownListEnumeration") { return .Some(39) }
+        }
+        _ => {}
+    }
+    .None
+}
+
 @inline(always)
+@overflow(wrap)
 priv fn is_ascii_hex(b: u8) -> bool {
-    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+    (b - '0') <= 9u8 || ((b | 32u8) - 'a') <= 5u8
 }
 
 @inline(always)
@@ -133,94 +391,548 @@ priv fn hex_digit(n: u8) -> u8 {
 }
 
 @inline(always)
-priv fn push_hex_byte(mut out: std.bytes.Bytes, b: u8) {
-    out.push_byte(hex_digit(b >> 4))
-    out.push_byte(hex_digit(b & 0x0f))
+@overflow(wrap)
+priv fn fnv1a_nonzero(bs: [u8]) -> u64 {
+    let h: u64 = 14695981039346656037u64
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        h = (h ^ bs[i].to_u64()) * 1099511628211u64
+        i += 1
+    }
+    h | 1u64
 }
 
-/// Converts an ANSI 256-color index (0..=255) to its normalized lowercase #rrggbb hex string.
+/// Converts an ANSI 256-color index (0..=255) into a compact `HexColor` (0 heap allocations).
 @inline
-pub fn ansi_color(code: u8) -> str {
+pub fn ansi_hex_color(code: u8) -> HexColor {
+    let buf: [u8; 9] = ['#', '0', '0', '0', '0', '0', '0', 0, 0]
+    let r: u8 = 0
+    let g: u8 = 0
+    let b: u8 = 0
     if code < 16 {
-        return match code {
-            0 => "#000000"
-            1 => "#800000"
-            2 => "#008000"
-            3 => "#808000"
-            4 => "#000080"
-            5 => "#800080"
-            6 => "#008080"
-            7 => "#c0c0c0"
-            8 => "#808080"
-            9 => "#ff0000"
-            10 => "#00ff00"
-            11 => "#ffff00"
-            12 => "#0000ff"
-            13 => "#ff00ff"
-            14 => "#00ffff"
-            _ => "#ffffff"
+        match code {
+            0 => {}
+            1 => { r = 0x80 }
+            2 => { g = 0x80 }
+            3 => { r = 0x80; g = 0x80 }
+            4 => { b = 0x80 }
+            5 => { r = 0x80; b = 0x80 }
+            6 => { g = 0x80; b = 0x80 }
+            7 => { r = 0xc0; g = 0xc0; b = 0xc0 }
+            8 => { r = 0x80; g = 0x80; b = 0x80 }
+            9 => { r = 0xff }
+            10 => { g = 0xff }
+            11 => { r = 0xff; g = 0xff }
+            12 => { b = 0xff }
+            13 => { r = 0xff; b = 0xff }
+            14 => { g = 0xff; b = 0xff }
+            _ => { r = 0xff; g = 0xff; b = 0xff }
         }
-    }
-    let out = std.bytes.Bytes.with_capacity(7)
-    out.push_byte('#')
-    if code <= 231 {
+    } else if code <= 231 {
         let index = code - 16
         let r_idx = index / 36
         let g_idx = (index / 6) % 6
         let b_idx = index % 6
-        let r: u8 = if r_idx == 0 { 0 } else { r_idx * 40 + 55 }
-        let g: u8 = if g_idx == 0 { 0 } else { g_idx * 40 + 55 }
-        let b: u8 = if b_idx == 0 { 0 } else { b_idx * 40 + 55 }
-        push_hex_byte(mut out, r)
-        push_hex_byte(mut out, g)
-        push_hex_byte(mut out, b)
+        r = if r_idx == 0 { 0 } else { r_idx * 40 + 55 }
+        g = if g_idx == 0 { 0 } else { g_idx * 40 + 55 }
+        b = if b_idx == 0 { 0 } else { b_idx * 40 + 55 }
     } else {
         let gray: u8 = (code - 232) * 10 + 8
-        push_hex_byte(mut out, gray)
-        push_hex_byte(mut out, gray)
-        push_hex_byte(mut out, gray)
+        r = gray
+        g = gray
+        b = gray
     }
-    try { out.to_str()? } catch { std.Malformed { .. } => "#000000" }
+    buf[1] = hex_digit(r >> 4)
+    buf[2] = hex_digit(r & 0x0f)
+    buf[3] = hex_digit(g >> 4)
+    buf[4] = hex_digit(g & 0x0f)
+    buf[5] = hex_digit(b >> 4)
+    buf[6] = hex_digit(b & 0x0f)
+    HexColor { bytes: buf, len: 7 }
 }
 
-/// Normalizes raw hex bytes (#rgb, #rgba, #rrggbb, #rrggbbaa) without intermediate clones.
+/// Converts an ANSI 256-color index (0..=255) to its normalized lowercase `#rrggbb` hex string (0 heap allocs).
 @inline
-pub fn normalize_hex_bytes(bytes: [u8]) -> Option<str> {
+priv fn ansi_color(code: u8) -> str {
+    hex_color_to_str(ansi_hex_color(code))
+}
+
+/// Normalizes raw hex bytes (`#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`) into a `Copy` `HexColor` (0 heap allocs).
+@inline
+pub fn normalize_hex_color(bytes: [u8]) -> Option<HexColor> {
     let n = bytes.len()
     if n < 4 || bytes[0] != '#' {
         return .None
     }
     let hex_len = n - 1
-    if hex_len != 3 && hex_len != 4 && hex_len != 6 && hex_len != 8 {
-        return .None
-    }
-    for i in 1..n {
-        if !is_ascii_hex(bytes[i]) {
+    if hex_len == 6 {
+        if !is_ascii_hex(bytes[1]) || !is_ascii_hex(bytes[2]) || !is_ascii_hex(bytes[3])
+            || !is_ascii_hex(bytes[4]) || !is_ascii_hex(bytes[5]) || !is_ascii_hex(bytes[6])
+        {
             return .None
         }
+        return .Some(HexColor {
+            bytes: ['#', bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], 0, 0]
+            len: 7
+        })
     }
-    if hex_len <= 4 {
-        let out = std.bytes.Bytes.with_capacity(1 + hex_len * 2)
-        out.push_byte('#')
-        for i in 1..n {
-            out.push_byte(bytes[i])
-            out.push_byte(bytes[i])
+    if hex_len == 8 {
+        if !is_ascii_hex(bytes[1]) || !is_ascii_hex(bytes[2]) || !is_ascii_hex(bytes[3])
+            || !is_ascii_hex(bytes[4]) || !is_ascii_hex(bytes[5]) || !is_ascii_hex(bytes[6])
+            || !is_ascii_hex(bytes[7]) || !is_ascii_hex(bytes[8])
+        {
+            return .None
         }
-        let text = try { out.to_str()? } catch { std.Malformed { .. } => return .None }
-        return .Some(text)
+        return .Some(HexColor {
+            bytes: ['#', bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7], bytes[8]]
+            len: 9
+        })
     }
-    let text = try { std.text.from_utf8_slice(bytes)? } catch { std.Malformed { .. } => return .None }
-    .Some(text)
+    if hex_len == 3 {
+        if !is_ascii_hex(bytes[1]) || !is_ascii_hex(bytes[2]) || !is_ascii_hex(bytes[3]) {
+            return .None
+        }
+        return .Some(HexColor {
+            bytes: ['#', bytes[1], bytes[1], bytes[2], bytes[2], bytes[3], bytes[3], 0, 0]
+            len: 7
+        })
+    }
+    if hex_len == 4 {
+        if !is_ascii_hex(bytes[1]) || !is_ascii_hex(bytes[2]) || !is_ascii_hex(bytes[3]) || !is_ascii_hex(bytes[4]) {
+            return .None
+        }
+        return .Some(HexColor {
+            bytes: ['#', bytes[1], bytes[1], bytes[2], bytes[2], bytes[3], bytes[3], bytes[4], bytes[4]]
+            len: 9
+        })
+    }
+    .None
+}
+
+/// Normalizes raw hex bytes into an inline SSO `str` (0 heap allocations).
+@inline
+priv fn normalize_hex_bytes(bytes: [u8]) -> Option<str> {
+    match normalize_hex_color(bytes) {
+        .Some(c) => .Some(hex_color_to_str(c))
+        .None => .None
+    }
 }
 
 @inline
-priv fn resolve_doc_color(
+@overflow(wrap)
+priv fn pool_push_and_hash(mut p: ColorPool, raw: [u8]) -> (u16, u16, u64) {
+    let n = raw.len()
+    if p.str_len + n > STR_POOL_CAP {
+        p.overflow = true
+        return (0u16, 0u16, 1u64)
+    }
+    let off = p.str_len
+    let h: u64 = 14695981039346656037u64
+    let i: u64 = 0
+    while i < n {
+        let b = raw[i]
+        p.str_buf[off + i] = b
+        h = (h ^ b.to_u64()) * 1099511628211u64
+        i += 1
+    }
+    p.str_len = off + n
+    (off.to_u16(), n.to_u16(), h | 1u64)
+}
+
+@inline
+priv fn pool_push_node(mut p: ColorPool, val: ColorVal) -> u16 {
+    if p.node_len >= NODE_CAP {
+        p.overflow = true
+        return 0u16
+    }
+    let idx = p.node_len
+    p.nodes[idx] = val
+    p.node_len = idx + 1
+    idx.to_u16()
+}
+
+@inline
+priv fn pool_bytes_eq(buf: [u8], off: u16, len: u16, target: [u8]) -> bool {
+    let n = len.to_u64()
+    if n != target.len() {
+        return false
+    }
+    let start = off.to_u64()
+    std.bytes.eq(buf[start..start + n], target)
+}
+
+@inline
+priv fn pool_insert_def_saved(mut p: ColorPool, koff: u16, klen: u16, h: u64, node_idx: u16) {
+    let start = koff.to_u64()
+    let key = p.str_buf[start..start + klen.to_u64()]
+    let idx = h & DEF_TABLE_MASK
+    loop {
+        let slot = p.defs[idx]
+        if slot.hash == 0u64 {
+            if p.def_count >= DEF_TABLE_MAX_LOAD {
+                p.overflow = true
+                return
+            }
+            p.defs[idx] = DefSlot { hash: h, key_off: koff, key_len: klen, node_idx }
+            p.def_used[p.def_count] = idx.to_u8()
+            p.def_count += 1
+            return
+        }
+        if slot.hash == h && pool_bytes_eq(p.str_buf, slot.key_off, slot.key_len, key) {
+            p.defs[idx] = DefSlot { hash: h, key_off: slot.key_off, key_len: slot.key_len, node_idx }
+            return
+        }
+        idx = (idx + 1u64) & DEF_TABLE_MASK
+    }
+}
+
+@inline
+priv fn pool_insert_extra_saved(mut p: ColorPool, koff: u16, klen: u16, h: u64, node_idx: u16) {
+    let start = koff.to_u64()
+    let key = p.str_buf[start..start + klen.to_u64()]
+    let idx = h & EXTRA_TABLE_MASK
+    loop {
+        let slot = p.extra_tokens[idx]
+        if slot.hash == 0u64 {
+            if p.extra_count >= EXTRA_TABLE_MAX_LOAD {
+                p.overflow = true
+                return
+            }
+            p.extra_tokens[idx] = DefSlot { hash: h, key_off: koff, key_len: klen, node_idx }
+            p.extra_used[p.extra_count] = idx.to_u8()
+            p.extra_count += 1
+            return
+        }
+        if slot.hash == h && pool_bytes_eq(p.str_buf, slot.key_off, slot.key_len, key) {
+            p.extra_tokens[idx] = DefSlot { hash: h, key_off: slot.key_off, key_len: slot.key_len, node_idx }
+            return
+        }
+        idx = (idx + 1u64) & EXTRA_TABLE_MASK
+    }
+}
+
+@inline
+priv fn pool_lookup_table(table: [DefSlot], mask: u64, buf: [u8], hash: u64, key: [u8]) -> u16 {
+    let idx = hash & mask
+    loop {
+        let slot = table[idx]
+        if slot.hash == 0u64 { return 0u16 }
+        if slot.hash == hash && pool_bytes_eq(buf, slot.key_off, slot.key_len, key) {
+            return slot.node_idx
+        }
+        idx = (idx + 1u64) & mask
+    }
+}
+
+@inline
+priv fn pool_lookup_ref(p: ColorPool, hash: u64, off: u16, len: u16) -> u16 {
+    let start = off.to_u64()
+    let key = p.str_buf[start..start + len.to_u64()]
+    let next = pool_lookup_table(p.defs, DEF_TABLE_MASK, p.str_buf, hash, key)
+    if next != 0u16 { return next }
+    if token_slot_from_bytes(key) is .Some(slot_idx) {
+        return p.token_slots[slot_idx]
+    }
+    if p.extra_count > 0 {
+        return pool_lookup_table(p.extra_tokens, EXTRA_TABLE_MASK, p.str_buf, hash, key)
+    }
+    0u16
+}
+
+/// Streams a JSON color value directly from `std.json.Pull` into `ColorPool`, validating RFC 8259 and normalizing hex/ANSI once.
+priv fn ingest_pull_node(
+    mut pull: std.json.Pull,
+    mut p: ColorPool,
+    mut key_buf: std.bytes.Bytes,
+    mut val_buf: std.bytes.Bytes,
+    depth: u64,
+    in_theme: bool,
+) -> u16 fails { std.json.Bad } {
+    if depth > 16 || p.overflow {
+        pull.skip_value()?
+        return pool_push_node(mut p, .Invalid)
+    }
+    match pull.peek_kind()? {
+        .Number => {
+            let n = pull.read_f64()?
+            if n >= 0.0 && n <= 255.0 {
+                let whole = n.to_u64()
+                if whole.to_f64() == n {
+                    return pool_push_node(mut p, .Resolved(ansi_hex_color(whole.to_u8())))
+                }
+            }
+            pool_push_node(mut p, .BadAnsi)
+        }
+        .Str => {
+            let raw = pull.read_str_bytes(mut val_buf)?
+            let rlen = raw.len()
+            if rlen >= 4 && raw[0] == '#' {
+                if normalize_hex_color(raw) is .Some(hc) {
+                    return pool_push_node(mut p, .Resolved(hc))
+                }
+            }
+            if (rlen == 11 && std.bytes.eq(raw, b"transparent")) || (rlen == 4 && std.bytes.eq(raw, b"none")) {
+                return pool_push_node(mut p, .Resolved(HEX_TRANSPARENT))
+            }
+            if in_theme && p.def_count > 0 {
+                let h = fnv1a_nonzero(raw)
+                let hit = pool_lookup_table(p.defs, DEF_TABLE_MASK, p.str_buf, h, raw)
+                if hit != 0u16 {
+                    return hit
+                }
+            }
+            let (off, len, h) = pool_push_and_hash(mut p, raw)
+            pool_push_node(mut p, .Ref { hash: h, off, len })
+        }
+        .Object => {
+            pull.enter_object()?
+            let light_idx: u16 = 0
+            let dark_idx: u16 = 0
+            while pull.next_field_key_bytes(mut key_buf)? is .Some(k) {
+                if k.len() == 5 && std.bytes.eq(k, b"light") {
+                    light_idx = ingest_pull_node(mut pull, mut p, mut key_buf, mut val_buf, depth + 1, in_theme)?
+                } else if k.len() == 4 && std.bytes.eq(k, b"dark") {
+                    dark_idx = ingest_pull_node(mut pull, mut p, mut key_buf, mut val_buf, depth + 1, in_theme)?
+                } else {
+                    pull.skip_value()?
+                }
+            }
+            pool_push_node(mut p, .Mode { light_idx, dark_idx })
+        }
+        _ => {
+            pull.skip_value()?
+            pool_push_node(mut p, .Invalid)
+        }
+    }
+}
+
+@cold
+priv fn fail_circular_pool(buf: [u8], offs: [u16], lens: [u16], depth: u64, dup_off: u16, dup_len: u16) -> Problem {
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_str("Circular theme reference: ")
+    for i in 0..depth {
+        let s = offs[i].to_u64()
+        let e = s + lens[i].to_u64()
+        out.push_bytes(buf[s..e])
+        out.push_str(" -> ")
+    }
+    let ds = dup_off.to_u64()
+    out.push_bytes(buf[ds..ds + dup_len.to_u64()])
+    let msg = try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => "Circular theme reference"
+    }
+    Problem { kind: .CircularReference, message: msg }
+}
+
+@cold
+priv fn fail_missing_ref(raw: [u8]) -> Problem {
+    let color = try { std.text.from_utf8_slice(raw)? } catch {
+        std.Malformed { .. } => "<invalid utf8>"
+    }
+    Problem { kind: .MissingReference, message: "Color reference \"$color\" not found in defs or theme" }
+}
+
+/// Cold cycle-checked chase for reference chains >= 2 hops deep (avoids 1.5 KiB stack memset on common 0-1 hop tokens).
+@cold
+priv fn resolve_pool_deep(
+    p: ColorPool,
+    start_idx: u16,
+    first_hash: u64,
+    first_off: u16,
+    first_len: u16,
+    is_dark: bool,
+) -> HexColor fails { Problem } {
+    let seen_hashes: [u64; 128] = [0u64; 128]
+    let seen_offs: [u16; 128] = [0u16; 128]
+    let seen_lens: [u16; 128] = [0u16; 128]
+    seen_hashes[0] = first_hash
+    seen_offs[0] = first_off
+    seen_lens[0] = first_len
+    let depth: u64 = 1
+    let cur = start_idx
+    loop {
+        if cur == 0u16 {
+            fail problem(.InvalidColor, "Theme colors must be hex, ANSI, references or light/dark variants")
+        }
+        match p.nodes[cur.to_u64()] {
+            .Resolved(hc) => return hc
+            .Mode { light_idx, dark_idx } => {
+                cur = if is_dark { dark_idx } else { light_idx }
+                continue
+            }
+            .Ref { hash, off, len } => {
+                let start = off.to_u64()
+                let key = p.str_buf[start..start + len.to_u64()]
+                let si: u64 = 0
+                while si < depth {
+                    if seen_hashes[si] == hash && pool_bytes_eq(p.str_buf, seen_offs[si], seen_lens[si], key) {
+                        fail fail_circular_pool(p.str_buf, seen_offs, seen_lens, depth, off, len)
+                    }
+                    si += 1
+                }
+                if depth >= MAX_REF_DEPTH {
+                    fail problem(.DepthExceeded, "Theme references are too deeply nested")
+                }
+                let next = pool_lookup_ref(p, hash, off, len)
+                if next == 0u16 {
+                    fail fail_missing_ref(key)
+                }
+                seen_hashes[depth] = hash
+                seen_offs[depth] = off
+                seen_lens[depth] = len
+                depth += 1
+                cur = next
+                continue
+            }
+            .BadAnsi => fail problem(.InvalidColor, "ANSI colors must be integers from 0 to 255")
+            _ => fail problem(.InvalidColor, "Theme colors must be hex, ANSI, references or light/dark variants")
+        }
+    }
+}
+
+/// Fast-path single-mode resolver: handles 0-hop and 1-hop resolutions without touching cycle arrays.
+@inline
+priv fn resolve_pool_one(p: ColorPool, start_idx: u16, is_dark: bool) -> HexColor fails { Problem } {
+    if start_idx == 0u16 {
+        fail problem(.InvalidColor, "Theme colors must be hex, ANSI, references or light/dark variants")
+    }
+    match p.nodes[start_idx.to_u64()] {
+        .Resolved(hc) => return hc
+        .Mode { light_idx, dark_idx } => {
+            let branch = if is_dark { dark_idx } else { light_idx }
+            if branch == 0u16 {
+                fail problem(.InvalidColor, "Theme colors must be hex, ANSI, references or light/dark variants")
+            }
+            match p.nodes[branch.to_u64()] {
+                .Resolved(hc) => return hc
+                .Ref { hash, off, len } => {
+                    let next = pool_lookup_ref(p, hash, off, len)
+                    if next == 0u16 {
+                        let s = off.to_u64()
+                        fail fail_missing_ref(p.str_buf[s..s + len.to_u64()])
+                    }
+                    match p.nodes[next.to_u64()] {
+                        .Resolved(hc) => return hc
+                        _ => return resolve_pool_deep(p, next, hash, off, len, is_dark)?
+                    }
+                }
+                .BadAnsi => fail problem(.InvalidColor, "ANSI colors must be integers from 0 to 255")
+                _ => return resolve_pool_deep(p, branch, 0u64, 0u16, 0u16, is_dark)?
+            }
+        }
+        .Ref { hash, off, len } => {
+            let next = pool_lookup_ref(p, hash, off, len)
+            if next == 0u16 {
+                let s = off.to_u64()
+                fail fail_missing_ref(p.str_buf[s..s + len.to_u64()])
+            }
+            match p.nodes[next.to_u64()] {
+                .Resolved(hc) => return hc
+                .Mode { light_idx, dark_idx } => {
+                    let branch = if is_dark { dark_idx } else { light_idx }
+                    if branch != 0u16 {
+                        if p.nodes[branch.to_u64()] is .Resolved(hc) { return hc }
+                    }
+                    return resolve_pool_deep(p, next, hash, off, len, is_dark)?
+                }
+                _ => return resolve_pool_deep(p, next, hash, off, len, is_dark)?
+            }
+        }
+        .BadAnsi => fail problem(.InvalidColor, "ANSI colors must be integers from 0 to 255")
+        _ => fail problem(.InvalidColor, "Theme colors must be hex, ANSI, references or light/dark variants")
+    }
+}
+
+/// Resolves both light and dark colors for one token slot, sharing the first ref lookup when mode-independent.
+@inline
+priv fn resolve_pool_pair(p: ColorPool, nid: u16) -> (HexColor, HexColor) fails { Problem } {
+    if nid == 0u16 {
+        fail problem(.InvalidColor, "Theme colors must be hex, ANSI, references or light/dark variants")
+    }
+    match p.nodes[nid.to_u64()] {
+        .Resolved(hc) => return (hc, hc)
+        .Mode { light_idx, dark_idx } => {
+            let lc = resolve_pool_one(p, light_idx, false)?
+            let dc = resolve_pool_one(p, dark_idx, true)?
+            return (lc, dc)
+        }
+        .Ref { hash, off, len } => {
+            let next = pool_lookup_ref(p, hash, off, len)
+            if next == 0u16 {
+                let s = off.to_u64()
+                fail fail_missing_ref(p.str_buf[s..s + len.to_u64()])
+            }
+            match p.nodes[next.to_u64()] {
+                .Resolved(hc) => return (hc, hc)
+                .Mode { light_idx, dark_idx } => {
+                    let lc = if light_idx != 0u16 && p.nodes[light_idx.to_u64()] is .Resolved(hc) {
+                        hc
+                    } else {
+                        resolve_pool_deep(p, light_idx, hash, off, len, false)?
+                    }
+                    let dc = if dark_idx != 0u16 && p.nodes[dark_idx.to_u64()] is .Resolved(hc) {
+                        hc
+                    } else {
+                        resolve_pool_deep(p, dark_idx, hash, off, len, true)?
+                    }
+                    return (lc, dc)
+                }
+                _ => {
+                    let lc = resolve_pool_deep(p, next, hash, off, len, false)?
+                    let dc = resolve_pool_deep(p, next, hash, off, len, true)?
+                    return (lc, dc)
+                }
+            }
+        }
+        .BadAnsi => fail problem(.InvalidColor, "ANSI colors must be integers from 0 to 255")
+        _ => fail problem(.InvalidColor, "Theme colors must be hex, ANSI, references or light/dark variants")
+    }
+}
+
+/// Cold fallback for giant themes exceeding the stack `ColorPool` capacity (> 512 nodes or > 8 KiB ref text).
+@cold
+priv fn resolve_doc_fallback(
+    tokens: std.json.DocNode,
+    defs: Option<std.json.DocNode>,
+    has_selected: bool,
+    opacity: f64,
+) -> ResolvedHexPalettes fails { Problem } {
+    let light: [HexColor; 52] = [HEX_BLACK; 52]
+    let dark: [HexColor; 52] = [HEX_BLACK; 52]
+    let refs: Vec<str> = Vec.with_capacity(16)
+    for i in 0..TOKEN_COUNT {
+        let name = token_name(i)
+        let primary = tokens.get(name)
+        let val: Option<std.json.DocNode> = match primary {
+            .Some(v) => .Some(v)
+            .None => if i == IDX_SELECTED_LIST_ITEM_TEXT {
+                tokens.get(token_name(IDX_BACKGROUND))
+            } else if i == IDX_BACKGROUND_MENU {
+                tokens.get(token_name(IDX_BACKGROUND_ELEMENT))
+            } else {
+                .None
+            }
+        }
+        light[i] = resolve_fallback_color(val, tokens, defs, "light", mut refs)?
+        dark[i] = resolve_fallback_color(val, tokens, defs, "dark", mut refs)?
+    }
+    ResolvedHexPalettes {
+        light
+        dark
+        has_selected_list_item_text: has_selected
+        subtle_opacity: opacity
+    }
+}
+
+@cold
+priv fn resolve_fallback_color(
     start: Option<std.json.DocNode>,
     tokens: std.json.DocNode,
     defs: Option<std.json.DocNode>,
     mode: str,
     mut refs: Vec<str>,
-) -> str fails { Problem } {
+) -> HexColor fails { Problem } {
     refs.clear()
     let current = start
     loop {
@@ -230,19 +942,15 @@ priv fn resolve_doc_color(
         match val.kind() {
             .Number => {
                 if val.as_u64() is .Some(code) && code <= 255 {
-                    return ansi_color(code.to_u8())
+                    return ansi_hex_color(code.to_u8())
                 }
                 let .Some(n) = val.as_f64() else {
                     fail problem(.InvalidColor, "ANSI colors must be integers from 0 to 255")
                 }
-                if n < 0.0 || n > 255.0 {
+                if n < 0.0 || n > 255.0 || n.to_u64().to_f64() != n {
                     fail problem(.InvalidColor, "ANSI colors must be integers from 0 to 255")
                 }
-                let whole = n.to_u64()
-                if whole.to_f64() != n {
-                    fail problem(.InvalidColor, "ANSI colors must be integers from 0 to 255")
-                }
-                return ansi_color(whole.to_u8())
+                return ansi_hex_color(n.to_u64().to_u8())
             }
             .Object => {
                 current = val.get(mode)
@@ -252,13 +960,11 @@ priv fn resolve_doc_color(
                 let .Some(raw) = val.as_str_bytes() else {
                     fail problem(.InvalidColor, "Theme colors must be hex, ANSI, references or light/dark variants")
                 }
-                if raw.len() > 0 && raw[0] == '#' {
-                    if normalize_hex_bytes(raw) is .Some(normalized) {
-                        return normalized
-                    }
+                if raw.len() >= 4 && raw[0] == '#' {
+                    if normalize_hex_color(raw) is .Some(hc) { return hc }
                 }
                 if std.bytes.eq(raw, b"transparent") || std.bytes.eq(raw, b"none") {
-                    return "#00000000"
+                    return HEX_TRANSPARENT
                 }
                 let color = try { std.text.from_utf8_slice(raw)? } catch {
                     std.Malformed { .. } => fail problem(.InvalidColor, "Invalid UTF-8 in theme color")
@@ -268,7 +974,7 @@ priv fn resolve_doc_color(
                     let chain = std.text.join(refs, " -> ")
                     fail problem(.CircularReference, "Circular theme reference: $chain")
                 }
-                if refs.len() >= 128 {
+                if refs.len() >= MAX_REF_DEPTH {
                     fail problem(.DepthExceeded, "Theme references are too deeply nested")
                 }
                 let next_in_defs: Option<std.json.DocNode> = match defs {
@@ -291,40 +997,9 @@ priv fn resolve_doc_color(
     }
 }
 
-priv fn resolve_doc_mode(
-    tokens: std.json.DocNode,
-    defs: Option<std.json.DocNode>,
-    mode: str,
-    mut refs: Vec<str>,
-) -> Vec<str> fails { Problem } {
-    let out: Vec<str> = Vec.with_capacity(TOKEN_COUNT)
-    for i in 0..TOKEN_COUNT {
-        let name = token_name(i)
-        let primary = tokens.get(name)
-        let val: Option<std.json.DocNode> = match primary {
-            .Some(v) => .Some(v)
-            .None => if i == IDX_SELECTED_LIST_ITEM_TEXT {
-                tokens.get(token_name(IDX_BACKGROUND))
-            } else if i == IDX_BACKGROUND_MENU {
-                tokens.get(token_name(IDX_BACKGROUND_ELEMENT))
-            } else {
-                .None
-            }
-        }
-        let resolved = resolve_doc_color(val, tokens, defs, mode, mut refs)?
-        out.push(move resolved)
-    }
-    out
-}
-
-/// Parses and resolves theme JSON bytes reusing a caller-owned std.json.Doc tape arena.
-pub fn resolve_theme_bytes_with(bytes: [u8], mut doc: std.json.Doc, mut refs: Vec<str>) -> ResolvedPalettes fails { Problem } {
-    let payload: [u8] = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
-        bytes[3..bytes.len()]
-    } else {
-        bytes
-    }
-    try { doc.parse_bytes_into(payload)? } catch {
+@cold
+priv fn resolve_payload_doc_fallback(payload: [u8]) -> ResolvedHexPalettes fails { Problem } {
+    let doc = try { std.json.Doc.parse_bytes(payload)? } catch {
         std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
     }
     let root = doc.root()
@@ -354,9 +1029,176 @@ pub fn resolve_theme_bytes_with(bytes: [u8], mut doc: std.json.Doc, mut refs: Ve
         .None => 0.6
     }
     let has_selected = tokens.get("selectedListItemText").is_some()
-    let light = resolve_doc_mode(tokens, defs, "light", mut refs)?
-    let dark = resolve_doc_mode(tokens, defs, "dark", mut refs)?
-    ResolvedPalettes {
+    resolve_doc_fallback(tokens, defs, has_selected, opacity)?
+}
+
+priv fn resolve_pull_into_pool(
+    payload: [u8],
+    mut pool: ColorPool,
+    mut key_buf: std.bytes.Bytes,
+    mut val_buf: std.bytes.Bytes,
+) -> ResolvedHexPalettes fails { Problem } {
+    pool.reset()
+    let pull = std.json.Pull.new(payload)
+    let root_kind = try { pull.peek_kind()? } catch {
+        std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+    }
+    if !(root_kind is .Object) {
+        try { pull.skip_value()? } catch {
+            std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+        }
+        fail problem(.InvalidSchema, "A theme must contain a theme object")
+    }
+    try { pull.enter_object()? } catch {
+        std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+    }
+
+    let saw_theme = false
+    let saw_duplicate_root = false
+    let saw_defs = false
+    let bad_theme_type = false
+    let bad_defs_type = false
+    let bad_opacity = false
+    let opacity: f64 = 0.6
+
+    loop {
+        let maybe_key = try { pull.next_field_key_bytes(mut key_buf)? } catch {
+            std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+        }
+        let .Some(rk) = maybe_key else { break }
+        if rk.len() == 5 && std.bytes.eq(rk, b"theme") {
+            if saw_theme { saw_duplicate_root = true }
+            saw_theme = true
+            let tk = try { pull.peek_kind()? } catch {
+                std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+            }
+            if !(tk is .Object) {
+                bad_theme_type = true
+                try { pull.skip_value()? } catch {
+                    std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+                }
+                continue
+            }
+            bad_theme_type = false
+            try { pull.enter_object()? } catch {
+                std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+            }
+            loop {
+                let maybe_tk = try { pull.next_field_key_bytes(mut key_buf)? } catch {
+                    std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+                }
+                let .Some(k) = maybe_tk else { break }
+                if token_slot_from_bytes(k) is .Some(slot_idx) {
+                    let nid = try { ingest_pull_node(mut pull, mut pool, mut key_buf, mut val_buf, 0, true)? } catch {
+                        std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+                    }
+                    pool.token_slots[slot_idx] = nid
+                } else if k.len() == 13 && std.bytes.eq(k, b"subtleOpacity") {
+                    let ok_kind = try { pull.peek_kind()? } catch {
+                        std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+                    }
+                    if ok_kind is .Number {
+                        let num = try { pull.read_f64()? } catch {
+                            std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+                        }
+                        if num < 0.0 || num > 1.0 {
+                            bad_opacity = true
+                        } else {
+                            opacity = num
+                            bad_opacity = false
+                        }
+                    } else {
+                        bad_opacity = true
+                        try { pull.skip_value()? } catch {
+                            std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+                        }
+                    }
+                } else {
+                    let (koff, klen, kh) = pool_push_and_hash(mut pool, k)
+                    let nid = try { ingest_pull_node(mut pull, mut pool, mut key_buf, mut val_buf, 0, true)? } catch {
+                        std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+                    }
+                    if !pool.overflow {
+                        pool_insert_extra_saved(mut pool, koff, klen, kh, nid)
+                    }
+                }
+            }
+        } else if rk.len() == 4 && std.bytes.eq(rk, b"defs") {
+            if saw_defs { saw_duplicate_root = true }
+            saw_defs = true
+            let dk = try { pull.peek_kind()? } catch {
+                std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+            }
+            if !(dk is .Object) {
+                bad_defs_type = true
+                try { pull.skip_value()? } catch {
+                    std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+                }
+                continue
+            }
+            bad_defs_type = false
+            try { pull.enter_object()? } catch {
+                std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+            }
+            loop {
+                let maybe_dk = try { pull.next_field_key_bytes(mut key_buf)? } catch {
+                    std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+                }
+                let .Some(k) = maybe_dk else { break }
+                let (koff, klen, h) = pool_push_and_hash(mut pool, k)
+                let nid = try { ingest_pull_node(mut pull, mut pool, mut key_buf, mut val_buf, 0, false)? } catch {
+                    std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+                }
+                if !pool.overflow {
+                    pool_insert_def_saved(mut pool, koff, klen, h, nid)
+                }
+            }
+        } else {
+            try { pull.skip_value()? } catch {
+                std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+            }
+        }
+    }
+
+    // Reject trailing non-whitespace tokens after the root object (strict RFC 8259).
+    let trailing = try { pull.next_doc()? } catch {
+        std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid JSON in theme document")
+    }
+    if trailing.is_some() {
+        fail problem(.InvalidJson, "Invalid JSON in theme document")
+    }
+
+    if pool.overflow || saw_duplicate_root {
+        return resolve_payload_doc_fallback(payload)?
+    }
+    if !saw_theme || bad_theme_type {
+        fail problem(.InvalidSchema, "A theme must contain a theme object")
+    }
+    if bad_defs_type {
+        fail problem(.InvalidSchema, "Theme definitions must be an object")
+    }
+    if bad_opacity {
+        fail problem(.InvalidSchema, "Theme subtleOpacity must be between 0 and 1")
+    }
+
+    let has_selected = pool.token_slots[IDX_SELECTED_LIST_ITEM_TEXT] != 0u16
+    if pool.token_slots[IDX_SELECTED_LIST_ITEM_TEXT] == 0u16 {
+        pool.token_slots[IDX_SELECTED_LIST_ITEM_TEXT] = pool.token_slots[IDX_BACKGROUND]
+    }
+    if pool.token_slots[IDX_BACKGROUND_MENU] == 0u16 {
+        pool.token_slots[IDX_BACKGROUND_MENU] = pool.token_slots[IDX_BACKGROUND_ELEMENT]
+    }
+
+    let light: [HexColor; 52] = [HEX_BLACK; 52]
+    let dark: [HexColor; 52] = [HEX_BLACK; 52]
+    for i in 0..TOKEN_COUNT {
+        let nid = pool.token_slots[i]
+        let (lc, dc) = resolve_pool_pair(pool, nid)?
+        light[i] = lc
+        dark[i] = dc
+    }
+
+    ResolvedHexPalettes {
         light
         dark
         has_selected_list_item_text: has_selected
@@ -364,73 +1206,104 @@ pub fn resolve_theme_bytes_with(bytes: [u8], mut doc: std.json.Doc, mut refs: Ve
     }
 }
 
-priv fn push_palette_json(mut out: std.bytes.Bytes, colors: Vec<str>, has_selected: bool, opacity: f64) {
+/// Parses and resolves theme JSON bytes reusing a caller-owned `ThemeScratch` (0 heap allocations, zero-copy Pull).
+pub fn resolve_theme_hex_scratch(bytes: [u8], mut scratch: ThemeScratch) -> ResolvedHexPalettes fails { Problem } {
+    let payload: [u8] = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        bytes[3..bytes.len()]
+    } else {
+        bytes
+    }
+    resolve_pull_into_pool(payload, mut scratch.pool, mut scratch.key_buf, mut scratch.val_buf)?
+}
+
+/// Validates theme JSON bytes zero-copy via streaming `Pull` (0 heap allocations even on a cold call).
+pub fn validate_theme_bytes(bytes: [u8]) fails { Problem } {
+    let payload: [u8] = if bytes.len() >= 3 && bytes[0] == 0xef && bytes[1] == 0xbb && bytes[2] == 0xbf {
+        bytes[3..bytes.len()]
+    } else {
+        bytes
+    }
+    let pool = ColorPool.new()
+    let key_buf = std.bytes.Bytes.new()
+    let val_buf = std.bytes.Bytes.new()
+    let _ = resolve_pull_into_pool(payload, mut pool, mut key_buf, mut val_buf)?
+}
+
+priv fn push_hex_palette_json(mut out: std.bytes.Bytes, colors: [HexColor], has_selected: bool, opacity: f64) {
     out.push_byte('{')
     for i in 0..TOKEN_COUNT {
         if i > 0 { out.push_byte(',') }
         out.push_byte('"')
         out.push_str(token_name(i))
         out.push_str("\":\"")
-        out.push_str(colors[i])
+        let c = colors[i]
+        out.push_bytes(c.bytes[0..c.len.to_u64()])
         out.push_byte('"')
     }
     out.push_str(",\"hasSelectedListItemText\":")
     out.push_str(if has_selected { "true" } else { "false" })
     out.push_str(",\"subtleOpacity\":")
-    out.push_str(std.json.Value.from_f64(opacity).encode())
+    out.push_str(std.json.encode(opacity))
     out.push_byte('}')
 }
 
-/// Serializes resolved palettes directly into a reusable Bytes buffer (zero intermediate Value tree).
-pub fn encode_palettes_into(p: ResolvedPalettes, mut out: std.bytes.Bytes) {
+/// Serializes `ResolvedHexPalettes` directly into a reusable `Bytes` buffer (zero intermediate strings or Value trees).
+pub fn encode_hex_palettes_into(p: ResolvedHexPalettes, mut out: std.bytes.Bytes) {
     out.clear()
     out.push_str("{\"light\":")
-    push_palette_json(mut out, p.light, p.has_selected_list_item_text, p.subtle_opacity)
+    push_hex_palette_json(mut out, p.light, p.has_selected_list_item_text, p.subtle_opacity)
     out.push_str(",\"dark\":")
-    push_palette_json(mut out, p.dark, p.has_selected_list_item_text, p.subtle_opacity)
+    push_hex_palette_json(mut out, p.dark, p.has_selected_list_item_text, p.subtle_opacity)
     out.push_byte('}')
 }
 
-pub fn encode_palettes_json(p: ResolvedPalettes) -> str {
+pub fn encode_hex_palettes_json(p: ResolvedHexPalettes) -> str {
     let out = std.bytes.Bytes.with_capacity(2800)
-    encode_palettes_into(p, mut out)
-    try { out.to_str()? } catch { std.Malformed { .. } => "{}" }
+    encode_hex_palettes_into(p, mut out)
+    try { std.bytes.Bytes.into_str(move out)? } catch { std.Malformed { .. } => "{}" }
 }
 
-/// Validates every *.json theme file in `dir` reusing one std.json.Doc arena across all files.
+/// Validates every `*.json` theme file in `dir` reusing one `Doc` arena and one file buffer.
 pub fn check_theme_directory(dir: str) -> Vec<str> needs { std.sys.Fs } fails { Problem } {
     let entries = try { std.sys.Fs.list(dir)? } catch {
         std.sys.IoError { .. } => fail problem_for(.Io, dir, "Unable to list theme directory: $dir")
     }
-    let names: Vec<str> = []
+    let names: Vec<str> = Vec.with_capacity(entries.len())
     for entry in entries {
         if entry.name.ends_with(".json") {
-            names.push(entry.name[0..entry.name.len() - 5].clone())
+            let stem: view str = entry.name[0..entry.name.len() - 5]
+            names.push(stem.to_owned())
         }
     }
     names.sort()
-    let doc = std.json.Doc.new()
-    let refs: Vec<str> = Vec.with_capacity(16)
+    let scratch = ThemeScratch.new()
+    let file_buf = std.bytes.Bytes.with_capacity(8192)
     for name in names {
         let file = "$name.json"
         if name == "system" {
             fail problem_for(.ReservedName, file, "The system theme is reserved for native appearance")
         }
         let full = std.path.join(dir, file)
-        let bytes = try { std.sys.Fs.read(full)? } catch {
+        file_buf.clear()
+        try { std.sys.Fs.read_into(full, mut file_buf)? } catch {
             std.sys.IoError { .. } => fail problem_for(.Io, file, "Unable to read theme file")
         }
-        let _ = try { resolve_theme_bytes_with(bytes.view_of(), mut doc, mut refs)? } catch {
+        let _ = try { resolve_theme_hex_scratch(file_buf, mut scratch)? } catch {
             Problem { kind, message, .. } => fail problem_for(kind, file, message)
         }
     }
     names
 }
 
-@inline
-priv fn fnv1a_bytes(bs: [u8], mut h: u64) -> u64 {
-    for i in 0..bs.len() {
-        h = (h ^ bs[i].to_u64()).wrapping_mul(1099511628211u64)
+@inline(always)
+@overflow(wrap)
+priv fn fnv1a_hash_into(bs: [u8], h0: u64) -> u64 {
+    let h = h0
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        h = (h ^ bs[i].to_u64()) * 1099511628211u64
+        i += 1
     }
     h
 }
@@ -440,10 +1313,11 @@ pub fn bench_theme_directory(dir: str, iters: u64) -> (u64, u64, u64) needs { st
     let entries = try { std.sys.Fs.list(dir)? } catch {
         std.sys.IoError { .. } => fail problem_for(.Io, dir, "Unable to list theme directory: $dir")
     }
-    let names: Vec<str> = []
+    let names: Vec<str> = Vec.with_capacity(entries.len())
     for entry in entries {
         if entry.name.ends_with(".json") {
-            names.push(entry.name[0..entry.name.len() - 5].clone())
+            let stem: view str = entry.name[0..entry.name.len() - 5]
+            names.push(stem.to_owned())
         }
     }
     names.sort()
@@ -456,16 +1330,17 @@ pub fn bench_theme_directory(dir: str, iters: u64) -> (u64, u64, u64) needs { st
         }
         blobs.push(move bytes)
     }
-    let doc = std.json.Doc.new()
-    let refs: Vec<str> = Vec.with_capacity(16)
+    let scratch = ThemeScratch.new()
     let checksum: u64 = 14695981039346656037u64
     let resolutions: u64 = 0
     for _ in 0..iters {
         for i in 0..blobs.len() {
-            let palettes = resolve_theme_bytes_with(blobs[i].view_of(), mut doc, mut refs)?
+            let palettes = resolve_theme_hex_scratch(blobs[i], mut scratch)?
             for t in 0..TOKEN_COUNT {
-                checksum = fnv1a_bytes(palettes.light[t], mut checksum)
-                checksum = fnv1a_bytes(palettes.dark[t], mut checksum)
+                let lc = palettes.light[t]
+                let dc = palettes.dark[t]
+                checksum = fnv1a_hash_into(lc.bytes[0..lc.len.to_u64()], checksum)
+                checksum = fnv1a_hash_into(dc.bytes[0..dc.len.to_u64()], checksum)
             }
             resolutions += TOKEN_COUNT * 2
         }
@@ -478,7 +1353,7 @@ priv fn write_line(line: str) needs { std.sys.Stdio } {
     out.push_str(line)
     out.push_byte('\n')
     let wrote = try {
-        std.sys.Stdio.write_out(out.view_of())?
+        std.sys.Stdio.write_out(out)?
         true
     } catch {
         std.sys.IoError { .. } => false
@@ -538,12 +1413,11 @@ pub fn run_cli(raw_args: [str]) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
         let bytes = try { std.sys.Fs.read(target)? } catch {
             std.sys.IoError { .. } => return emit_problem(problem_for(.Io, target, "Unable to read file"), json_out)
         }
-        let doc = std.json.Doc.new()
-        let refs: Vec<str> = Vec.with_capacity(16)
-        let palettes = try { resolve_theme_bytes_with(bytes.view_of(), mut doc, mut refs)? } catch {
+        let scratch = ThemeScratch.new()
+        let palettes = try { resolve_theme_hex_scratch(bytes, mut scratch)? } catch {
             err => return emit_problem(err, json_out)
         }
-        write_line(encode_palettes_json(palettes))
+        write_line(encode_hex_palettes_json(palettes))
         return 0
     }
     if cmd == "bench" {

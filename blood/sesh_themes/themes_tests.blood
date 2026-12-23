@@ -20,27 +20,61 @@ priv fn minimal_valid_theme_json() -> str {
         }
     }
     b.push_str("}}")
-    try { b.to_str()? } catch { std.Malformed { .. } => "{}" }
+    try { std.bytes.Bytes.into_str(move b)? } catch { std.Malformed { .. } => "{}" }
 }
 
-priv fn parse_once(raw: str) -> ResolvedPalettes fails { Problem } {
-    let doc = std.json.Doc.new()
-    let refs: Vec<str> = Vec.with_capacity(16)
-    resolve_theme_bytes_with(raw, mut doc, mut refs)?
+priv fn parse_once(raw: str) -> ResolvedHexPalettes fails { Problem } {
+    let scratch = ThemeScratch.new()
+    resolve_theme_hex_scratch(raw, mut scratch)?
+}
+
+@budget(max_heap_allocs: 0)
+priv fn resolve_warm_zero_alloc(raw: [u8], mut scratch: ThemeScratch) -> bool fails { Problem } {
+    let palettes = resolve_theme_hex_scratch(raw, mut scratch)?
+    palettes.has_selected_list_item_text
+}
+
+@budget(max_heap_allocs: 0)
+priv fn normalize_and_ansi_zero_alloc() -> u64 {
+    let acc: u64 = 0
+    if normalize_hex_bytes(b"#123") is .Some(s) { acc += s.len() }
+    if normalize_hex_bytes(b"#1234") is .Some(s) { acc += s.len() }
+    if normalize_hex_bytes(b"#aabbcc") is .Some(s) { acc += s.len() }
+    acc += ansi_color(196).len()
+    acc += ansi_color(240).len()
+    acc
 }
 
 test "resolves shorthand hex, ANSI codes, transparent, and light/dark defs" {
-    let palettes = parse_once(minimal_valid_theme_json())?
+    let raw = minimal_valid_theme_json()
+    let palettes = parse_once(raw)?
     // 10 = background, 7 = text, 14 = border
-    assert palettes.dark[10] == "#112233"
-    assert palettes.dark[7] == "#ffffff"
-    assert palettes.light[7] == "#000000"
-    assert palettes.dark[14] == "#00000000"
+    assert hex_color_to_str(palettes.dark[10]) == "#112233"
+    assert hex_color_to_str(palettes.dark[7]) == "#ffffff"
+    assert hex_color_to_str(palettes.light[7]) == "#000000"
+    assert hex_color_to_str(palettes.dark[14]) == "#00000000"
     assert palettes.has_selected_list_item_text
     assert palettes.subtle_opacity == 0.6
-    let encoded = encode_palettes_json(palettes)
+    let encoded = encode_hex_palettes_json(palettes)
     assert encoded.contains("\"background\":\"#112233\"")
     assert encoded.contains("\"hasSelectedListItemText\":true")
+}
+
+test "steady-state theme resolution and hex/ANSI helpers make zero heap allocations" {
+    let raw = minimal_valid_theme_json()
+    let scratch = ThemeScratch.new()
+    // Warm the Doc arena once, then prove subsequent resolutions do 0 heap allocs.
+    let _ = resolve_theme_hex_scratch(raw, mut scratch)?
+    assert resolve_warm_zero_alloc(raw, mut scratch)?
+    assert normalize_and_ansi_zero_alloc() == 7 + 9 + 7 + 7 + 7
+}
+
+test "token_slot_from_bytes round-trips every canonical token name" {
+    for i in 0..TOKEN_COUNT {
+        let name = token_name(i)
+        assert token_slot_from_bytes(name) is .Some(slot) && slot == i
+    }
+    assert token_slot_from_bytes(b"unknownToken").is_none()
 }
 
 test "detects circular theme references with typed CircularReference fault" {
@@ -70,13 +104,8 @@ test "3-digit shorthand hex expansion doubles every channel" (seed: u64, mut ran
     let r = digits.byte(random.pick(16))
     let g = digits.byte(random.pick(16))
     let b = digits.byte(random.pick(16))
-    let short = std.bytes.Bytes.new()
-    short.push_byte('#')
-    short.push_byte(r)
-    short.push_byte(g)
-    short.push_byte(b)
-    let raw = short.to_str()?
-    let .Some(expanded) = normalize_hex_bytes(raw) else {
+    let short: [u8; 4] = ['#', r, g, b]
+    let .Some(expanded) = normalize_hex_bytes(short) else {
         assert false
         return
     }
@@ -84,4 +113,20 @@ test "3-digit shorthand hex expansion doubles every channel" (seed: u64, mut ran
     assert expanded.byte(1) == r && expanded.byte(2) == r
     assert expanded.byte(3) == g && expanded.byte(4) == g
     assert expanded.byte(5) == b && expanded.byte(6) == b
+}
+
+pub fn bench_resolve_theme(mut b: std.perf.Bencher) -> u64 {
+    let raw = minimal_valid_theme_json()
+    let scratch = ThemeScratch.new()
+    let acc: u64 = 0
+    while b.step() {
+        let len_sum: u64 = try {
+            let p = resolve_theme_hex_scratch(raw, mut scratch)?
+            p.light[10].len.to_u64() + p.dark[7].len.to_u64()
+        } catch {
+            Problem { .. } => 0
+        }
+        acc += len_sum
+    }
+    acc
 }
