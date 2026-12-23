@@ -262,8 +262,8 @@ struct AccountDrag {
 
 #[derive(Default)]
 struct DataIndex {
-    account_search: Vec<String>,
-    credential_search: Vec<String>,
+    account_search: RefCell<Option<sesh_blood::BloodSearchIndex>>,
+    credential_search: RefCell<Option<sesh_blood::BloodSearchIndex>>,
     credential_expirations: Vec<Option<i64>>,
     preferred_credentials: HashMap<String, usize>,
     has_session_credentials: bool,
@@ -688,12 +688,14 @@ impl Sesh {
 
     fn apply_preloaded(&mut self, preloaded: sdk::PreloadedStartup) {
         if let Some(Ok(mut appearance)) = preloaded.appearance {
-            match platform::validate_shortcuts(&appearance.shortcuts) {
-                Ok(shortcuts) => appearance.shortcuts = shortcuts,
-                Err(error) => {
-                    self.error = true;
-                    self.message = format!("Cannot apply shortcuts: {error}");
-                    appearance.shortcuts.clear();
+            if !appearance.shortcuts.is_empty() {
+                match platform::validate_shortcuts(&appearance.shortcuts) {
+                    Ok(shortcuts) => appearance.shortcuts = shortcuts,
+                    Err(error) => {
+                        self.error = true;
+                        self.message = format!("Cannot apply shortcuts: {error}");
+                        appearance.shortcuts.clear();
+                    }
                 }
             }
             if !appearance.warnings.is_empty() {
@@ -1376,38 +1378,8 @@ impl Sesh {
     }
 
     fn rebuild_index(&mut self) {
-        self.index.account_search = self
-            .data
-            .accounts
-            .iter()
-            .map(|account| {
-                format!(
-                    "{} {} {} {} {} {}",
-                    account.name,
-                    account.account_id,
-                    account.roles.join(" "),
-                    account.region.as_deref().unwrap_or(""),
-                    account.last_profile.as_deref().unwrap_or(""),
-                    account.group.as_deref().unwrap_or("")
-                )
-                .to_lowercase()
-            })
-            .collect();
-        self.index.credential_search = self
-            .data
-            .credentials
-            .iter()
-            .map(|credential| {
-                format!(
-                    "{} {} {} {}",
-                    credential.account_name,
-                    credential.account_id,
-                    credential.role_name,
-                    credential.profile_name
-                )
-                .to_lowercase()
-            })
-            .collect();
+        *self.index.account_search.borrow_mut() = None;
+        *self.index.credential_search.borrow_mut() = None;
         self.index.credential_expirations = self
             .data
             .credentials
@@ -1486,6 +1458,58 @@ impl Sesh {
         self.list.borrow_mut().valid = false;
     }
 
+    fn build_account_search_index(&self) -> sesh_blood::BloodSearchIndex {
+        let mut packed = Vec::with_capacity(self.data.accounts.len() * 64 + 4);
+        packed.extend_from_slice(&(self.data.accounts.len() as u32).to_le_bytes());
+        let mut scratch = String::with_capacity(128);
+        for account in &self.data.accounts {
+            scratch.clear();
+            scratch.push_str(&account.name);
+            scratch.push(' ');
+            scratch.push_str(&account.account_id);
+            for role in &account.roles {
+                scratch.push(' ');
+                scratch.push_str(role);
+            }
+            if let Some(region) = &account.region {
+                scratch.push(' ');
+                scratch.push_str(region);
+            }
+            if let Some(last_profile) = &account.last_profile {
+                scratch.push(' ');
+                scratch.push_str(last_profile);
+            }
+            if let Some(group) = &account.group {
+                scratch.push(' ');
+                scratch.push_str(group);
+            }
+            packed.extend_from_slice(&(scratch.len() as u32).to_le_bytes());
+            packed.extend_from_slice(scratch.as_bytes());
+        }
+        sesh_blood::BloodSearchIndex::from_packed(&packed, self.data.accounts.len())
+            .expect("Blood account search index allocation")
+    }
+
+    fn build_credential_search_index(&self) -> sesh_blood::BloodSearchIndex {
+        let mut packed = Vec::with_capacity(self.data.credentials.len() * 64 + 4);
+        packed.extend_from_slice(&(self.data.credentials.len() as u32).to_le_bytes());
+        let mut scratch = String::with_capacity(128);
+        for credential in &self.data.credentials {
+            scratch.clear();
+            scratch.push_str(&credential.account_name);
+            scratch.push(' ');
+            scratch.push_str(&credential.account_id);
+            scratch.push(' ');
+            scratch.push_str(&credential.role_name);
+            scratch.push(' ');
+            scratch.push_str(&credential.profile_name);
+            packed.extend_from_slice(&(scratch.len() as u32).to_le_bytes());
+            packed.extend_from_slice(scratch.as_bytes());
+        }
+        sesh_blood::BloodSearchIndex::from_packed(&packed, self.data.credentials.len())
+            .expect("Blood credential search index allocation")
+    }
+
     fn projection(&self) -> Ref<'_, ListProjection> {
         let rebuild = {
             let list = self.list.borrow();
@@ -1493,29 +1517,34 @@ impl Sesh {
         };
         if rebuild {
             let next_version = self.list.borrow().version.wrapping_add(1);
-            let query = self.search.text.to_lowercase();
-            let words: Vec<_> = query.split_whitespace().collect();
-            let search: &[String] = match self.screen {
-                Screen::Accounts => &self.index.account_search,
-                Screen::Credentials => &self.index.credential_search,
-                Screen::AccessSets | Screen::Settings => &[],
-            };
-            let matches: Vec<_> = if words.is_empty() {
-                (0..search.len()).collect()
-            } else {
-                search
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, value)| words.iter().all(|word| value.contains(word)))
-                    .map(|(index, _)| index)
-                    .collect()
+            let searching = !self.search.text.trim().is_empty();
+            let matches: Vec<usize> = match self.screen {
+                Screen::Accounts => {
+                    if !searching {
+                        (0..self.data.accounts.len()).collect()
+                    } else {
+                        let mut slot = self.index.account_search.borrow_mut();
+                        let idx = slot.get_or_insert_with(|| self.build_account_search_index());
+                        idx.search(&self.search.text)
+                    }
+                }
+                Screen::Credentials => {
+                    if !searching {
+                        (0..self.data.credentials.len()).collect()
+                    } else {
+                        let mut slot = self.index.credential_search.borrow_mut();
+                        let idx = slot.get_or_insert_with(|| self.build_credential_search_index());
+                        idx.search(&self.search.text)
+                    }
+                }
+                Screen::AccessSets | Screen::Settings => Vec::new(),
             };
             let entries = if self.screen == Screen::Accounts {
                 sections(
                     &self.data.accounts,
                     matches,
                     &self.data.collapsed_groups,
-                    !words.is_empty(),
+                    searching,
                 )
             } else {
                 matches.into_iter().map(Entry::Account).collect()
@@ -3046,6 +3075,8 @@ fn on_key(state: &mut Sesh, event: &KeyEvent, tx: &mut Tx) -> bool {
 
 fn main() {
     updater_install::maybe_run_apply_update_from_args();
+    #[cfg(target_os = "macos")]
+    rune::promote_launch_qos();
     launch_trace::init();
     rune::prewarm_gpu();
     rune::fast_exit(window_state::finish);
@@ -3162,6 +3193,7 @@ fn main() {
     })
     .titlebar(rune::Titlebar::new(40.))
     .transparent(true)
+    .trim_c_heap_at_rest(true)
     .on_window_event(on_window_event)
     .on_window_geometry(on_window_geometry)
     .maximized(saved.is_some_and(|state| state.maximized))

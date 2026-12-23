@@ -53,6 +53,35 @@ pub struct Palette {
 }
 
 impl Palette {
+    pub fn from_rgba_bytes(rgba: &[[u8; 4]; 14], has_selected_list_item_text: bool) -> Self {
+        #[inline]
+        fn c([r, g, b, a]: [u8; 4]) -> TransportColor {
+            TransportColor(Color {
+                r: rune::color::srgb_decode(f32::from(r) / 255.),
+                g: rune::color::srgb_decode(f32::from(g) / 255.),
+                b: rune::color::srgb_decode(f32::from(b) / 255.),
+                a: f32::from(a) / 255.,
+            })
+        }
+        Self {
+            primary: c(rgba[0]),
+            error: c(rgba[1]),
+            warning: c(rgba[2]),
+            info: c(rgba[3]),
+            text: c(rgba[4]),
+            text_muted: c(rgba[5]),
+            selected_list_item_text: c(rgba[6]),
+            background: c(rgba[7]),
+            background_panel: c(rgba[8]),
+            background_element: c(rgba[9]),
+            background_menu: c(rgba[10]),
+            border: c(rgba[11]),
+            border_active: c(rgba[12]),
+            border_subtle: c(rgba[13]),
+            has_selected_list_item_text,
+        }
+    }
+
     fn hash_bits(&self, state: &mut impl Hasher) {
         self.primary.hash_bits(state);
         self.error.hash_bits(state);
@@ -76,6 +105,12 @@ impl Palette {
 pub struct Palettes {
     light: Palette,
     dark: Palette,
+}
+
+impl Palettes {
+    pub fn new(light: Palette, dark: Palette) -> Self {
+        Self { light, dark }
+    }
 }
 
 #[derive(Deserialize)]

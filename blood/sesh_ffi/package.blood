@@ -34,6 +34,10 @@ Package {
             "sesh_blood_format_rfc3339_ms"
             "sesh_blood_format_local_datetime"
             "sesh_blood_sha256_hex"
+            "sesh_blood_preload_binary"
+            "sesh_blood_index_open"
+            "sesh_blood_index_free"
+            "sesh_blood_index_search"
         ]
     }
 }

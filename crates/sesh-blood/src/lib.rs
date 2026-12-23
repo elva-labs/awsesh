@@ -174,6 +174,26 @@ unsafe extern "C" {
         out_ptr: *mut u8,
         out_len: usize,
     ) -> i32;
+    fn sesh_blood_preload_binary(
+        cfg_ptr: *const u8,
+        cfg_len: usize,
+        data_ptr: *const u8,
+        data_len: usize,
+        aws_ptr: *const u8,
+        aws_len: usize,
+        include_snapshot: i32,
+        out_ptr: *mut u8,
+        out_len: usize,
+    ) -> i32;
+    fn sesh_blood_index_open(packed_ptr: *const u8, packed_len: usize) -> u64;
+    fn sesh_blood_index_free(handle: u64);
+    fn sesh_blood_index_search(
+        handle: u64,
+        query_ptr: *const u8,
+        query_len: usize,
+        out_ptr: *mut u8,
+        out_len: usize,
+    ) -> i32;
 }
 
 struct ThreadGuard;
@@ -659,6 +679,118 @@ pub fn sha256_hex(data: &[u8]) -> String {
     }
 }
 
+/// Single-call, zero-JSON binary preload returning packed `Appearance` + `Snapshot` bytes.
+pub fn preload_binary_bytes(
+    config_dir: &Path,
+    data_dir: &Path,
+    aws_dir: &Path,
+    include_snapshot: bool,
+) -> Result<Vec<u8>, String> {
+    ensure_thread();
+    let cfg_s = config_dir.to_string_lossy();
+    let data_s = data_dir.to_string_lossy();
+    let aws_s = aws_dir.to_string_lossy();
+    let mut cap = if include_snapshot { 256 * 1024 } else { 16 * 1024 };
+    loop {
+        let mut out = Vec::<u8>::with_capacity(cap);
+        let rc = unsafe {
+            sesh_blood_preload_binary(
+                cfg_s.as_ptr(),
+                cfg_s.len(),
+                data_s.as_ptr(),
+                data_s.len(),
+                aws_s.as_ptr(),
+                aws_s.len(),
+                i32::from(include_snapshot),
+                out.as_mut_ptr(),
+                cap,
+            )
+        };
+        if rc >= 0 {
+            unsafe {
+                out.set_len(rc as usize);
+            }
+            return Ok(out);
+        }
+        if rc == -2 && cap < 16 * 1024 * 1024 {
+            cap *= 4;
+            continue;
+        }
+        return Err("Blood binary preload failed".to_owned());
+    }
+}
+
+/// Resident flat-arena Blood search index (`std.hot.box_new_shared<AccountSearchIndex>`).
+pub struct BloodSearchIndex {
+    handle: u64,
+    len: usize,
+}
+
+impl BloodSearchIndex {
+    pub fn from_packed(packed: &[u8], len: usize) -> Option<Self> {
+        ensure_thread();
+        let handle = unsafe { sesh_blood_index_open(packed.as_ptr(), packed.len()) };
+        if handle == 0 {
+            None
+        } else {
+            Some(Self { handle, len })
+        }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    pub fn search(&self, query: &str) -> Vec<usize> {
+        if self.len == 0 {
+            return Vec::new();
+        }
+        if query.trim().is_empty() {
+            return (0..self.len).collect();
+        }
+        ensure_thread();
+        let cap = self.len * 4;
+        let mut out = Vec::<u8>::with_capacity(cap);
+        let rc = unsafe {
+            sesh_blood_index_search(
+                self.handle,
+                query.as_ptr(),
+                query.len(),
+                out.as_mut_ptr(),
+                cap,
+            )
+        };
+        if rc <= 0 {
+            return Vec::new();
+        }
+        unsafe {
+            out.set_len(rc as usize);
+        }
+        let count = (rc as usize) / 4;
+        let mut res = Vec::with_capacity(count);
+        for chunk in out.chunks_exact(4) {
+            res.push(u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]) as usize);
+        }
+        res
+    }
+}
+
+impl Drop for BloodSearchIndex {
+    fn drop(&mut self) {
+        if self.handle != 0 {
+            ensure_thread();
+            unsafe {
+                sesh_blood_index_free(self.handle);
+            }
+            self.handle = 0;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -680,5 +812,22 @@ mod tests {
             sha256_hex(b""),
             "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
         );
+
+        let items = [
+            "Production Core 111122223333 AdministratorAccess us-east-1 prod-admin Platform",
+            "Staging Web 444455556666 ReadOnlyAccess eu-north-1 stage-ro Frontend",
+            "Sandbox ML 777788889999 PowerUserAccess us-west-2 ml-dev Data",
+        ];
+        let mut packed = Vec::new();
+        packed.extend_from_slice(&(items.len() as u32).to_le_bytes());
+        for s in items {
+            packed.extend_from_slice(&(s.len() as u32).to_le_bytes());
+            packed.extend_from_slice(s.as_bytes());
+        }
+        let idx = BloodSearchIndex::from_packed(&packed, items.len()).unwrap();
+        assert_eq!(idx.search("prod admin"), vec![0]);
+        assert_eq!(idx.search("EU-NORTH-1"), vec![1]);
+        assert_eq!(idx.search("access"), vec![0, 1, 2]);
+        assert_eq!(idx.search("nonexistent"), Vec::<usize>::new());
     }
 }

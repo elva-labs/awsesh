@@ -1,0 +1,805 @@
+namespace sesh_storage
+
+// Zero-JSON binary preload encoder (`pack_desktop_preload_binary`) and resident Blood
+// flat-arena account search engine (`AccountIndex`, designed for `std.hot.box_new_shared`).
+
+@inline
+priv fn push_u32_le(mut out: std.bytes.Bytes, v: u32) {
+    out.push_byte((v & 0xffu32).to_u8())
+    out.push_byte(((v >> 8u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 16u32) & 0xffu32).to_u8())
+    out.push_byte(((v >> 24u32) & 0xffu32).to_u8())
+}
+
+@inline
+priv fn push_u64_le(mut out: std.bytes.Bytes, v: u64) {
+    push_u32_le(mut out, (v & 0xffff_ffffu64).to_u32())
+    push_u32_le(mut out, ((v >> 32u64) & 0xffff_ffffu64).to_u32())
+}
+
+@inline
+priv fn push_f64_le(mut out: std.bytes.Bytes, v: f64) {
+    push_u64_le(mut out, v.to_bits())
+}
+
+@inline
+priv fn push_bin_bytes(mut out: std.bytes.Bytes, b: [u8]) {
+    push_u32_le(mut out, b.len().to_u32())
+    out.push_bytes(b)
+}
+
+@inline
+priv fn push_bin_str(mut out: std.bytes.Bytes, s: view str) {
+    let b: [u8] = s
+    push_u32_le(mut out, b.len().to_u32())
+    out.push_bytes(b)
+}
+
+@inline
+priv fn push_bin_opt_str(mut out: std.bytes.Bytes, has: bool, s: view str) {
+    if has {
+        out.push_byte(1u8)
+        push_bin_str(mut out, s)
+    } else {
+        out.push_byte(0u8)
+    }
+}
+
+priv fn push_bin_str_vec(mut out: std.bytes.Bytes, items: Vec<str>) {
+    push_u32_le(mut out, items.len().to_u32())
+    for i in 0..items.len() {
+        push_bin_str(mut out, items[i])
+    }
+}
+
+priv fn push_bin_str_map(mut out: std.bytes.Bytes, m: std.BTreeMap<str, str>) {
+    push_u32_le(mut out, m.len().to_u32())
+    m.for_each { k, v =>
+        push_bin_str(mut out, k)
+        push_bin_str(mut out, v)
+    }
+}
+
+@inline
+priv fn hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10u8
+    } else if b >= 'A' && b <= 'F' {
+        b - 'A' + 10u8
+    } else {
+        0u8
+    }
+}
+
+@inline
+priv fn push_hex_rgba(mut out: std.bytes.Bytes, c: sesh_themes.HexColor) {
+    let r = (hex_nibble(c.bytes[1]) << 4u8) | hex_nibble(c.bytes[2])
+    let g = (hex_nibble(c.bytes[3]) << 4u8) | hex_nibble(c.bytes[4])
+    let b = (hex_nibble(c.bytes[5]) << 4u8) | hex_nibble(c.bytes[6])
+    let a = if c.len == 9u8 {
+        (hex_nibble(c.bytes[7]) << 4u8) | hex_nibble(c.bytes[8])
+    } else {
+        255u8
+    }
+    out.push_byte(r)
+    out.push_byte(g)
+    out.push_byte(b)
+    out.push_byte(a)
+}
+
+priv fn push_palette_rgba(mut out: std.bytes.Bytes, slots: [sesh_themes.HexColor; 52], has_sel: bool) {
+    // Canonical order matching packages/desktop/src/theme.rs Palette:
+    // primary(0), error(3), warning(4), info(6), text(7), textMuted(8),
+    // selectedListItemText(9), background(10), backgroundPanel(11),
+    // backgroundElement(12), backgroundMenu(13), border(14), borderActive(15), borderSubtle(16)
+    push_hex_rgba(mut out, slots[0])
+    push_hex_rgba(mut out, slots[3])
+    push_hex_rgba(mut out, slots[4])
+    push_hex_rgba(mut out, slots[6])
+    push_hex_rgba(mut out, slots[7])
+    push_hex_rgba(mut out, slots[8])
+    push_hex_rgba(mut out, slots[9])
+    push_hex_rgba(mut out, slots[10])
+    push_hex_rgba(mut out, slots[11])
+    push_hex_rgba(mut out, slots[12])
+    push_hex_rgba(mut out, slots[13])
+    push_hex_rgba(mut out, slots[14])
+    push_hex_rgba(mut out, slots[15])
+    push_hex_rgba(mut out, slots[16])
+    out.push_byte(if has_sel { 1u8 } else { 0u8 })
+}
+
+priv fn pack_appearance_section(p: CorePaths, mut out: std.bytes.Bytes) needs { std.sys.Fs } fails { Problem } {
+    let custom = load_custom_themes_raw(p.config_dir)?
+    let filename = "${p.config_dir}/desktop.json"
+    let base_val = match read_json_opt(filename)? {
+        .Some(v) => move v
+        .None => {
+            let legacy_path = "${p.data_dir}/storage/preference/desktop-appearance.json"
+            let mode = match read_json_opt(legacy_path)? {
+                .Some(lv) => match json_field_str(lv, "appearance") {
+                    .Some(m) => if m == "light" || m == "dark" { m } else { "system" }
+                    .None => "system"
+                }
+                .None => "system"
+            }
+            parse_json_value("{\"theme\":\"system\",\"mode\":\"${mode}\"}")?
+        }
+    }
+    let prefs = validate_and_normalize_prefs(base_val)?
+
+    let has_pal = false
+    let pal_resolved: Option<sesh_themes.ResolvedHexPalettes> = .None
+    if prefs.theme != "system" {
+        if custom.palettes.remove(prefs.theme) is .Some(cp) {
+            has_pal = true
+            pal_resolved = .Some(move cp)
+        } else if sesh_themes.bundled_theme_source(prefs.theme) is .Some(src) {
+            let scratch = sesh_themes.ThemeScratch.new()
+            let pal = try { sesh_themes.resolve_theme_hex_scratch(src, mut scratch)? } catch {
+                sesh_themes.Problem { message, .. } => fail problem(.InvalidInput, message)
+            }
+            has_pal = true
+            pal_resolved = .Some(move pal)
+        }
+    }
+
+    let warnings = custom.warnings
+    let eff_theme: str = if prefs.theme != "system" && !has_pal {
+        warnings.push("Theme \"${prefs.theme}\" is unavailable; using the system theme")
+        "system"
+    } else {
+        prefs.theme.clone()
+    }
+
+    let bundled = sesh_themes.bundled_theme_names()
+    let combined: Vec<str> = Vec.with_capacity(bundled.len() + custom.palettes.len() + 1)
+    for b in bundled { combined.push(b.clone()) }
+    if has_pal && eff_theme != "system" && !combined.contains(eff_theme) {
+        combined.push(eff_theme.clone())
+    }
+    custom.palettes.for_each { ck, _ =>
+        if !combined.contains(ck) { combined.push(ck.clone()) }
+    }
+    combined.sort()
+    let theme_names: Vec<str> = Vec.with_capacity(combined.len() + 1)
+    theme_names.push("system")
+    for n in combined { theme_names.push(n.clone()) }
+
+    out.push_byte(1u8) // appearance ok
+    push_bin_str(mut out, eff_theme)
+    push_bin_str(mut out, prefs.mode)
+    push_f64_le(mut out, prefs.translucency)
+    out.push_byte(if prefs.sidebar_visible { 1u8 } else { 0u8 })
+    push_f64_le(mut out, prefs.sidebar_width)
+    push_f64_le(mut out, prefs.access_set_list_width)
+    if prefs.has_inspector_width {
+        out.push_byte(1u8)
+        push_f64_le(mut out, prefs.inspector_width)
+    } else {
+        out.push_byte(0u8)
+    }
+    push_bin_str_map(mut out, prefs.shortcuts)
+    push_bin_str_vec(mut out, theme_names)
+    match pal_resolved {
+        .Some(pal) => {
+            out.push_byte(1u8)
+            push_palette_rgba(mut out, pal.light, pal.has_selected_list_item_text)
+            push_palette_rgba(mut out, pal.dark, pal.has_selected_list_item_text)
+        }
+        .None => out.push_byte(0u8)
+    }
+    push_bin_str_vec(mut out, warnings)
+}
+
+priv fn pack_snapshot_section(p: CorePaths, mut out: std.bytes.Bytes) needs { std.sys.Fs, std.sys.Clock } fails { Problem } {
+    let now_ms = now_utc_ms()
+    let sessions = list_sessions(p)
+    let cred_state = read_credential_state(p, now_ms)?
+
+    let valid_tokens = std.BTreeMap.new<str, TokenRecord>()
+    for i in 0..sessions.len() {
+        let tok_res = try get_valid_token(p, sessions[i].start_url, now_ms)
+        if tok_res is .Ok(.Some(t)) {
+            sessions[i].authenticated = true
+            valid_tokens.insert(sessions[i].name.clone(), move t)
+        }
+    }
+
+    let last_sess_opt = get_last_session(p)
+
+    out.push_byte(1u8) // snapshot ok
+    // 1. Sessions
+    push_u32_le(mut out, sessions.len().to_u32())
+    for i in 0..sessions.len() {
+        let s = sessions[i]
+        push_bin_str(mut out, s.name)
+        push_bin_str(mut out, s.start_url)
+        push_bin_str(mut out, s.sso_region)
+        push_bin_str(mut out, s.default_region)
+        out.push_byte(if s.authenticated { 1u8 } else { 0u8 })
+    }
+    // 2. Active credentials
+    push_u32_le(mut out, cred_state.active.len().to_u32())
+    for i in 0..cred_state.active.len() {
+        let c = cred_state.active[i]
+        push_bin_str(mut out, c.profile_name)
+        push_bin_str(mut out, c.account_id)
+        push_bin_str(mut out, c.account_name)
+        push_bin_str(mut out, c.role_name)
+        push_bin_str(mut out, c.session_name)
+        push_bin_str(mut out, c.expiration)
+        out.push_byte(if c.is_default { 1u8 } else { 0u8 })
+        push_bin_opt_str(mut out, c.has_region, c.aws_region)
+    }
+    // 3. Last session
+    match last_sess_opt {
+        .Some(ls) => push_bin_opt_str(mut out, true, ls)
+        .None => push_bin_opt_str(mut out, false, "")
+    }
+    // 4. Account views (single-pass load of all 6 prefs, O(1) pinned map, direct binary write!)
+    let all_prefs = load_all_prefs(p)
+    // Reserve placeholder for account_views count
+    let views_count_pos = out.len()
+    push_u32_le(mut out, 0u32)
+    let views_written: u32 = 0u32
+
+    for si in 0..sessions.len() {
+        let s = sessions[si]
+        let cache_opt = get_account_cache(p, s.name)
+        let cached = cache_opt.is_some()
+        if !cached && s.authenticated {
+            continue
+        }
+        views_written += 1u32
+        push_bin_str(mut out, s.name)
+        out.push_byte(if cached { 1u8 } else { 0u8 })
+
+        let pref_roles = match all_prefs.pref_roles.remove(s.name) {
+            .Some(m) => move m
+            .None => std.BTreeMap.new<str, str>()
+        }
+        let pref_regions = match all_prefs.pref_regions.remove(s.name) {
+            .Some(m) => move m
+            .None => std.BTreeMap.new<str, str>()
+        }
+        let last_profs = match all_prefs.last_profs.remove(s.name) {
+            .Some(m) => move m
+            .None => std.BTreeMap.new<str, str>()
+        }
+        let sess_pnames = match all_prefs.profile_names.remove(s.name) {
+            .Some(m) => move m
+            .None => std.BTreeMap.new<str, std.BTreeMap<str, str>>()
+        }
+        let layout = match all_prefs.layouts.remove(s.name) {
+            .Some(l) => move l
+            .None => empty_layout()
+        }
+        let (has_last_acct, last_acct) = match all_prefs.last_accounts.remove(s.name) {
+            .Some(a) => (true, a)
+            .None => (false, "")
+        }
+
+        // O(1) pinned lookup instead of O(P) Vec.contains per account!
+        let pinned_map = std.BTreeMap.new<str, bool>()
+        for pi in 0..layout.pinned.len() {
+            pinned_map.insert(layout.pinned[pi].clone(), true)
+        }
+
+        let active_profs = std.BTreeMap.new<str, str>()
+        for ci in 0..cred_state.active.len() {
+            let c = cred_state.active[ci]
+            if c.session_name == s.name {
+                active_profs.insert(c.account_id.clone(), c.profile_name.clone())
+            }
+        }
+
+        if cache_opt is .Some(cache) {
+            let roles_current = if cache.has_role_scope {
+                match valid_tokens.get_view(s.name) {
+                    .Some(t) => {
+                        let tok_copy = TokenRecord {
+                            token: t.token.clone()
+                            expires_at: t.expires_at.clone()
+                            start_url: t.start_url.clone()
+                            has_sign_in_id: t.has_sign_in_id
+                            sign_in_id: t.sign_in_id.clone()
+                        }
+                        compute_role_scope(tok_copy, s) == cache.role_scope
+                    }
+                    .None => false
+                }
+            } else {
+                false
+            }
+            let default_reg: view str = s.default_region
+            let empty_roles: Vec<str> = []
+            push_u32_le(mut out, cache.accounts.len().to_u32())
+            for ai in 0..cache.accounts.len() {
+                let a = cache.accounts[ai]
+                let roles_loaded_eff = if roles_current { a.roles_loaded } else { false }
+                let reg_v: view str = match pref_regions.get_view(a.account_id) {
+                    .Some(r) => r
+                    .None => default_reg
+                }
+                let pref_role_opt: Option<view str> = if roles_current {
+                    match pref_roles.get_view(a.account_id) {
+                        .Some(pr) => if a.roles.contains(pr) { .Some(pr) } else { .None }
+                        .None => .None
+                    }
+                } else {
+                    .None
+                }
+                let last_prof_opt: Option<view str> = match last_profs.get_view(a.account_id) {
+                    .Some(lp) => .Some(lp)
+                    .None => if cred_state.has_single_selection
+                        && cred_state.single_cred.session_name == s.name
+                        && cred_state.single_cred.account_id == a.account_id
+                    {
+                        .Some(cred_state.single_cred.profile_name)
+                    } else {
+                        active_profs.get_view(a.account_id)
+                    }
+                }
+                let pinned = pinned_map.get_view(a.account_id).is_some()
+                let grp_opt = layout.groups.get_view(a.account_id)
+
+                push_bin_str(mut out, a.account_id)
+                push_bin_str(mut out, a.name)
+                if roles_current {
+                    push_bin_str_vec(mut out, a.roles)
+                } else {
+                    push_bin_str_vec(mut out, empty_roles)
+                }
+                out.push_byte(if roles_loaded_eff { 1u8 } else { 0u8 })
+                match pref_role_opt {
+                    .Some(pr) => push_bin_opt_str(mut out, true, pr)
+                    .None => push_bin_opt_str(mut out, false, "")
+                }
+                push_bin_opt_str(mut out, true, reg_v)
+                match sess_pnames.get_view(a.name) {
+                    .Some(pm) => push_bin_str_map(mut out, pm)
+                    .None => push_u32_le(mut out, 0u32)
+                }
+                match last_prof_opt {
+                    .Some(lp) => push_bin_opt_str(mut out, true, lp)
+                    .None => push_bin_opt_str(mut out, false, "")
+                }
+                out.push_byte(if pinned { 1u8 } else { 0u8 })
+                match grp_opt {
+                    .Some(g) => push_bin_opt_str(mut out, true, g)
+                    .None => push_bin_opt_str(mut out, false, "")
+                }
+            }
+        } else {
+            push_u32_le(mut out, 0u32)
+        }
+        push_bin_str_vec(mut out, layout.collapsed)
+        push_bin_opt_str(mut out, has_last_acct, last_acct)
+    }
+
+    // Patch views_written count in-place
+    out.set(views_count_pos, (views_written & 0xffu32).to_u8())
+    out.set(views_count_pos + 1, ((views_written >> 8u32) & 0xffu32).to_u8())
+    out.set(views_count_pos + 2, ((views_written >> 16u32) & 0xffu32).to_u8())
+    out.set(views_count_pos + 3, ((views_written >> 24u32) & 0xffu32).to_u8())
+
+    // 5. Access sets
+    match (try list_access_sets(p)) {
+        .Ok(sets) => {
+            out.push_byte(1u8)
+            push_u32_le(mut out, sets.len().to_u32())
+            for i in 0..sets.len() {
+                let s = sets[i]
+                push_bin_str(mut out, s.name)
+                push_u32_le(mut out, s.profiles.len().to_u32())
+                for j in 0..s.profiles.len() {
+                    let pr = s.profiles[j]
+                    push_bin_str(mut out, pr.alias)
+                    push_bin_str(mut out, pr.session_name)
+                    push_bin_str(mut out, pr.account_id)
+                    push_bin_str(mut out, pr.role_name)
+                    push_bin_opt_str(mut out, pr.has_account_name, pr.account_name)
+                }
+            }
+        }
+        .Err(err) => {
+            out.push_byte(2u8)
+            push_bin_str(mut out, err.message)
+        }
+    }
+}
+
+/// Packs both `Appearance` and `desktopStartup` `Snapshot` into a single flat binary wire buffer
+/// (zero JSON serialization in Blood, zero `serde_json` parsing in Rust).
+pub fn pack_desktop_preload_binary(
+    p: CorePaths,
+    include_snapshot: bool,
+    mut out: std.bytes.Bytes,
+) needs { std.sys.Fs, std.sys.Clock } {
+    out.clear()
+    match (try pack_appearance_section(p, mut out)) {
+        .Ok(_) => ()
+        .Err(err) => {
+            out.clear()
+            out.push_byte(0u8)
+            push_bin_str(mut out, err.message)
+        }
+    }
+    if !include_snapshot {
+        out.push_byte(0u8) // skipped
+        return
+    }
+    let snap_start = out.len()
+    match (try pack_snapshot_section(p, mut out)) {
+        .Ok(_) => ()
+        .Err(err) => {
+            out.truncate(snap_start)
+            out.push_byte(2u8)
+            push_bin_str(mut out, err.message)
+        }
+    }
+}
+
+// ============================================================================
+// Resident flat-arena AccountSearchIndex (for `std.hot.box_new_shared` handle)
+// ============================================================================
+
+/// Contiguous byte-arena search index storing all pre-lowercased account haystacks
+/// back-to-back in a single `Bytes` buffer with precomputed rarest-pair word metadata
+/// (hoisted once per query) and 64-bit bigram Bloom prefilter (8 B/entry = 8 KiB/1k accts).
+pub struct AccountSearchIndex {
+    arena: std.bytes.Bytes
+    offsets: Vec<u32>
+    lens: Vec<u32>
+    bloom_bi: Vec<u64>
+    word_starts: Vec<u32>
+    word_lens: Vec<u32>
+    word_k1: Vec<u32>
+    word_k2: Vec<u32>
+    word_b1: Vec<u8>
+    word_b2: Vec<u8>
+    word_rank: Vec<u8>
+    query_lower: std.bytes.Bytes
+}
+
+@inline
+priv fn byte_rarity(b: u8) -> u8 {
+    // Lower score = rarer byte in AWS account names / IDs / roles / regions.
+    if b == ' ' || b == 'e' || b == 'a' || b == 'r' || b == 'o' || b == 'i' || b == 'n' || b == 't' || b == 's' || b == 'c' || b == '0' {
+        3u8
+    } else if b == '-' || b == 'd' || b == 'l' || b == 'u' || b == 'p' || b == 'm' || b == 'g' || b == '1' || b == '2' {
+        2u8
+    } else if b >= '3' && b <= '9' {
+        0u8
+    } else {
+        1u8
+    }
+}
+
+@inline
+@overflow(wrap)
+priv fn bigram_mask(s: [u8]) -> u64 {
+    let bi: u64 = 0u64
+    let n = s.len()
+    if n < 2 { return 0u64 }
+    let i: u64 = 0
+    while i + 1 < n {
+        let h = ((s[i].to_u32() * 37u32) ^ (s[i + 1].to_u32() * 13u32)) & 63u32
+        bi = bi | (1u64 << h.to_u64())
+        i += 1
+    }
+    bi
+}
+
+@inline
+priv fn read_u32_le(src: [u8], pos: u64) -> u32 {
+    src[pos].to_u32()
+        | (src[pos + 1].to_u32() << 8u32)
+        | (src[pos + 2].to_u32() << 16u32)
+        | (src[pos + 3].to_u32() << 24u32)
+}
+
+@inline
+priv fn ascii_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn push_lowercased_utf8(mut dst: std.bytes.Bytes, src: [u8]) {
+    let ascii = true
+    for i in 0..src.len() {
+        if src[i] >= 0x80u8 {
+            ascii = false
+            break
+        }
+    }
+    if ascii {
+        dst.reserve(src.len())
+        for i in 0..src.len() {
+            dst.push_byte(ascii_lower_byte(src[i]))
+        }
+    } else {
+        let s = std.text.from_utf8_lossy(src)
+        let low = s.lower()
+        dst.push_str(low)
+    }
+}
+
+/// Builds a resident flat-arena search index from packed `[count: u32][len: u32, utf8...]...`
+/// raw haystack records (lowercased + 64-bit bigram-indexed once on ingest).
+pub fn build_account_search_index(packed: [u8]) -> AccountSearchIndex {
+    if packed.len() < 4 {
+        return AccountSearchIndex {
+            arena: std.bytes.Bytes.with_capacity(64)
+            offsets: []
+            lens: []
+            bloom_bi: []
+            word_starts: Vec.with_capacity(8)
+            word_lens: Vec.with_capacity(8)
+            word_k1: Vec.with_capacity(8)
+            word_k2: Vec.with_capacity(8)
+            word_b1: Vec.with_capacity(8)
+            word_b2: Vec.with_capacity(8)
+            word_rank: Vec.with_capacity(8)
+            query_lower: std.bytes.Bytes.with_capacity(64)
+        }
+    }
+    let count = read_u32_le(packed, 0).to_u64()
+    let arena = std.bytes.Bytes.with_capacity(packed.len())
+    let offsets: Vec<u32> = Vec.with_capacity(count)
+    let lens: Vec<u32> = Vec.with_capacity(count)
+    let bloom_bi: Vec<u64> = Vec.with_capacity(count)
+    let pos: u64 = 4
+    let i: u64 = 0
+    while i < count && pos + 4 <= packed.len() {
+        let slen = read_u32_le(packed, pos).to_u64()
+        pos += 4
+        if pos + slen > packed.len() { break }
+        let start = arena.len()
+        push_lowercased_utf8(mut arena, packed[pos..pos + slen])
+        let end = arena.len()
+        let bi = bigram_mask(arena.view_of()[start..end])
+        offsets.push(start.to_u32())
+        lens.push((end - start).to_u32())
+        bloom_bi.push(bi)
+        pos += slen
+        i += 1
+    }
+    AccountSearchIndex {
+        arena
+        offsets
+        lens
+        bloom_bi
+        word_starts: Vec.with_capacity(8)
+        word_lens: Vec.with_capacity(8)
+        word_k1: Vec.with_capacity(8)
+        word_k2: Vec.with_capacity(8)
+        word_b1: Vec.with_capacity(8)
+        word_b2: Vec.with_capacity(8)
+        word_rank: Vec.with_capacity(8)
+        query_lower: std.bytes.Bytes.with_capacity(64)
+    }
+}
+
+@inline
+priv fn match_hoisted(
+    arena: [u8],
+    off: u64,
+    end: u64,
+    needle: [u8],
+    k1: u64,
+    k2: u64,
+    s1: simd<u8, 16>,
+    s2: simd<u8, 16>,
+    b1: u8,
+    b2: u8,
+) -> bool {
+    let m = needle.len()
+    if m == 0 { return true }
+    if end - off < m { return false }
+    let last_start = end - m
+    let base = off
+    // 16-byte NEON dual-byte SIMD loop: checks 16 candidate offsets for BOTH rarest bytes at once!
+    while base + 15 <= last_start {
+        let v1 = std.simd.u8x16.load_slice(arena, base + k1)
+        let v2 = std.simd.u8x16.load_slice(arena, base + k2)
+        let hits = (v1 == s1) & (v2 == s2)
+        if std.simd.boolx16.any(hits) {
+            let mask = std.simd.boolx16.bitmask(hits)
+            while mask != 0u32 {
+                let lane = mask.trailing_zeros().to_u64()
+                let cand = base + lane
+                let j: u64 = 0
+                let eq = true
+                while j < m {
+                    if arena[cand + j] != needle[j] {
+                        eq = false
+                        break
+                    }
+                    j += 1
+                }
+                if eq { return true }
+                mask = mask & (mask - 1u32)
+            }
+        }
+        base += 16
+    }
+    // Scalar tail (< 16 remaining candidate starts)
+    while base <= last_start {
+        if arena[base + k1] == b1 && arena[base + k2] == b2 {
+            let j: u64 = 0
+            let eq = true
+            while j < m {
+                if arena[base + j] != needle[j] {
+                    eq = false
+                    break
+                }
+                j += 1
+            }
+            if eq { return true }
+        }
+        base += 1
+    }
+    false
+}
+
+/// Filters all indexed entries matching every whitespace-separated word in `query`, writing
+/// matching `u32` indices directly into `out` (hoisted rarest-pair + rarest-word-first +
+/// 64-bit bigram prefilter, zero steady-state heap allocations!).
+pub fn search_account_index(
+    mut idx: AccountSearchIndex,
+    query: [u8],
+    mut out: [u8],
+) -> i32 {
+    idx.query_lower.clear()
+    idx.word_starts.clear()
+    idx.word_lens.clear()
+    idx.word_k1.clear()
+    idx.word_k2.clear()
+    idx.word_b1.clear()
+    idx.word_b2.clear()
+    idx.word_rank.clear()
+    push_lowercased_utf8(mut idx.query_lower, query)
+    let qb = idx.query_lower.view_of()
+    let q_bi: u64 = 0u64
+    let p: u64 = 0
+    while p < qb.len() {
+        while p < qb.len() && (qb[p] == ' ' || qb[p] == '\t' || qb[p] == '\n' || qb[p] == '\r') {
+            p += 1
+        }
+        let ws = p
+        while p < qb.len() && qb[p] != ' ' && qb[p] != '\t' && qb[p] != '\n' && qb[p] != '\r' {
+            p += 1
+        }
+        if p > ws {
+            let wl = p - ws
+            let wslice = qb[ws..p]
+            q_bi = q_bi | bigram_mask(wslice)
+            // Pick rarest byte k1 and second-rarest (preferring end of word) k2 once per query!
+            let k1: u64 = wl - 1
+            let r1: u8 = byte_rarity(wslice[k1])
+            let wi: u64 = 0
+            while wi + 1 < wl {
+                let r = byte_rarity(wslice[wi])
+                if r < r1 {
+                    r1 = r
+                    k1 = wi
+                }
+                wi += 1
+            }
+            let k2: u64 = if k1 == 0 && wl > 1 { wl - 1 } else { 0 }
+            let r2: u8 = byte_rarity(wslice[k2])
+            wi = 0
+            while wi < wl {
+                if wi != k1 {
+                    let r = byte_rarity(wslice[wi])
+                    if r < r2 {
+                        r2 = r
+                        k2 = wi
+                    }
+                }
+                wi += 1
+            }
+            idx.word_starts.push(ws.to_u32())
+            idx.word_lens.push(wl.to_u32())
+            idx.word_k1.push(k1.to_u32())
+            idx.word_k2.push(k2.to_u32())
+            idx.word_b1.push(wslice[k1])
+            idx.word_b2.push(wslice[k2])
+            idx.word_rank.push(r1)
+        }
+    }
+
+    // Insertion-sort words so rarest-byte / longest words run FIRST (rejects 99% on word 0!)
+    let wcount = idx.word_starts.len()
+    let a: u64 = 1
+    while a < wcount {
+        let b = a
+        while b > 0 && (idx.word_rank[b] < idx.word_rank[b - 1]
+            || (idx.word_rank[b] == idx.word_rank[b - 1] && idx.word_lens[b] > idx.word_lens[b - 1]))
+        {
+            let ts = idx.word_starts[b]; idx.word_starts[b] = idx.word_starts[b - 1]; idx.word_starts[b - 1] = ts
+            let tl = idx.word_lens[b]; idx.word_lens[b] = idx.word_lens[b - 1]; idx.word_lens[b - 1] = tl
+            let t1 = idx.word_k1[b]; idx.word_k1[b] = idx.word_k1[b - 1]; idx.word_k1[b - 1] = t1
+            let t2 = idx.word_k2[b]; idx.word_k2[b] = idx.word_k2[b - 1]; idx.word_k2[b - 1] = t2
+            let tb1 = idx.word_b1[b]; idx.word_b1[b] = idx.word_b1[b - 1]; idx.word_b1[b - 1] = tb1
+            let tb2 = idx.word_b2[b]; idx.word_b2[b] = idx.word_b2[b - 1]; idx.word_b2[b - 1] = tb2
+            let tr = idx.word_rank[b]; idx.word_rank[b] = idx.word_rank[b - 1]; idx.word_rank[b - 1] = tr
+            b -= 1
+        }
+        a += 1
+    }
+
+    let arena = idx.arena.view_of()
+    let n = idx.offsets.len()
+    let out_pos: u64 = 0
+    let i: u64 = 0
+    if wcount == 0 {
+        while i < n {
+            if out_pos + 4 > out.len() { return -2 }
+            let iv = i.to_u32()
+            out[out_pos] = (iv & 0xffu32).to_u8()
+            out[out_pos + 1] = ((iv >> 8u32) & 0xffu32).to_u8()
+            out[out_pos + 2] = ((iv >> 16u32) & 0xffu32).to_u8()
+            out[out_pos + 3] = ((iv >> 24u32) & 0xffu32).to_u8()
+            out_pos += 4
+            i += 1
+        }
+        return out_pos.to_i32()
+    }
+    let w0_s = idx.word_starts[0].to_u64()
+    let w0_l = idx.word_lens[0].to_u64()
+    let w0_k1 = idx.word_k1[0].to_u64()
+    let w0_k2 = idx.word_k2[0].to_u64()
+    let w0_b1 = idx.word_b1[0]
+    let w0_b2 = idx.word_b2[0]
+    let w0_s1 = std.simd.u8x16.splat(w0_b1)
+    let w0_s2 = std.simd.u8x16.splat(w0_b2)
+    let w0_needle = qb[w0_s..w0_s + w0_l]
+
+    while i < n {
+        if (idx.bloom_bi[i] & q_bi) == q_bi {
+            let off = idx.offsets[i].to_u64()
+            let end = off + idx.lens[i].to_u64()
+            if match_hoisted(arena, off, end, w0_needle, w0_k1, w0_k2, w0_s1, w0_s2, w0_b1, w0_b2) {
+                let matched = true
+                let wi: u64 = 1
+                while wi < wcount {
+                    let ws = idx.word_starts[wi].to_u64()
+                    let wl = idx.word_lens[wi].to_u64()
+                    let b1 = idx.word_b1[wi]
+                    let b2 = idx.word_b2[wi]
+                    if !match_hoisted(
+                        arena,
+                        off,
+                        end,
+                        qb[ws..ws + wl],
+                        idx.word_k1[wi].to_u64(),
+                        idx.word_k2[wi].to_u64(),
+                        std.simd.u8x16.splat(b1),
+                        std.simd.u8x16.splat(b2),
+                        b1,
+                        b2,
+                    ) {
+                        matched = false
+                        break
+                    }
+                    wi += 1
+                }
+                if matched {
+                    if out_pos + 4 > out.len() { return -2 }
+                    let iv = i.to_u32()
+                    out[out_pos] = (iv & 0xffu32).to_u8()
+                    out[out_pos + 1] = ((iv >> 8u32) & 0xffu32).to_u8()
+                    out[out_pos + 2] = ((iv >> 16u32) & 0xffu32).to_u8()
+                    out[out_pos + 3] = ((iv >> 24u32) & 0xffu32).to_u8()
+                    out_pos += 4
+                }
+            }
+        }
+        i += 1
+    }
+    out_pos.to_i32()
+}

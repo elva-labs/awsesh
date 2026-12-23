@@ -222,6 +222,65 @@ priv fn encode_prefs_json(p: AppearancePrefs) -> std.bytes.Bytes {
     out
 }
 
+/// Custom theme catalog with pre-resolved `ResolvedHexPalettes` (zero JSON encode/decode).
+priv struct CustomThemesRaw {
+    palettes: std.BTreeMap<str, sesh_themes.ResolvedHexPalettes>
+    warnings: Vec<str>
+}
+
+priv fn load_custom_themes_raw(config_dir: str) -> CustomThemesRaw needs { std.sys.Fs } fails { Problem } {
+    let dir = "${config_dir}/themes"
+    let palettes = std.BTreeMap.new<str, sesh_themes.ResolvedHexPalettes>()
+    let warnings: Vec<str> = []
+    let exists = try { std.sys.Fs.exists(dir)? } catch { std.sys.IoError { .. } => false }
+    if !exists {
+        return CustomThemesRaw { palettes, warnings }
+    }
+    let entries = try { std.sys.Fs.list(dir)? } catch {
+        std.sys.IoError { .. } => fail problem(.Io, "Reading $dir")
+    }
+    let files: Vec<str> = Vec.with_capacity(entries.len())
+    for entry in entries {
+        if entry.name.ends_with(".json") {
+            files.push(entry.name.clone())
+        }
+    }
+    files.sort()
+    let scratch = sesh_themes.ThemeScratch.new()
+    for filename in files {
+        let name: str = if filename.len() > 5 {
+            filename[0..filename.len() - 5].clone()
+        } else {
+            filename.clone()
+        }
+        if name == "system" {
+            warnings.push("${filename}: The system theme is reserved for the interface's native appearance")
+            continue
+        }
+        let full = "${dir}/${filename}"
+        if is_directory(full) {
+            warnings.push("${filename}: Directories cannot be read like files")
+            continue
+        }
+        let raw = try { std.sys.Fs.read(full)? } catch {
+            std.sys.IoError { .. } => {
+                warnings.push("${filename}: Unable to read theme file")
+                continue
+            }
+        }
+        let resolved_res = try sesh_themes.resolve_theme_hex_scratch(raw, mut scratch)
+        match resolved_res {
+            .Ok(pal) => {
+                palettes.insert(move name, move pal)
+            }
+            .Err(err) => {
+                warnings.push("${filename}: ${err.message}")
+            }
+        }
+    }
+    CustomThemesRaw { palettes, warnings }
+}
+
 /// Custom theme catalog loaded from `<config_dir>/themes/*.json`.
 priv struct CustomThemes {
     palettes: std.BTreeMap<str, str>
@@ -381,10 +440,10 @@ pub fn configure_appearance_json(
         }
     }
     let normalized_base = validate_and_normalize_prefs(base_val)?
-    let base_obj = parse_json_value(encode_prefs_json(normalized_base))?
 
     let explicit_theme = false
     let final_prefs = if has_selection {
+        let base_obj = parse_json_value(encode_prefs_json(normalized_base))?
         let sel_val = parse_json_value(selection_json)?
         if !(sel_val is std.json.Value.Object { .. }) {
             fail problem(.InvalidInput, "Invalid appearance preferences")

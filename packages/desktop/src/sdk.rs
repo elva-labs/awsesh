@@ -170,6 +170,264 @@ pub fn start_preload() -> std::thread::JoinHandle<PreloadedStartup> {
         .unwrap_or_else(|_| std::thread::spawn(preload_startup))
 }
 
+struct BinCursor<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> BinCursor<'a> {
+    fn new(buf: &'a [u8]) -> Self {
+        Self { buf, pos: 0 }
+    }
+
+    #[inline]
+    fn u8(&mut self) -> Result<u8> {
+        let b = *self.buf.get(self.pos).context("Unexpected EOF in binary preload")?;
+        self.pos += 1;
+        Ok(b)
+    }
+
+    #[inline]
+    fn bool(&mut self) -> Result<bool> {
+        Ok(self.u8()? != 0)
+    }
+
+    #[inline]
+    fn u32(&mut self) -> Result<u32> {
+        let end = self.pos.checked_add(4).context("Binary preload overflow")?;
+        let slice = self.buf.get(self.pos..end).context("Unexpected EOF in binary preload")?;
+        self.pos = end;
+        Ok(u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+    }
+
+    #[inline]
+    fn f64(&mut self) -> Result<f64> {
+        let end = self.pos.checked_add(8).context("Binary preload overflow")?;
+        let slice = self.buf.get(self.pos..end).context("Unexpected EOF in binary preload")?;
+        self.pos = end;
+        Ok(f64::from_bits(u64::from_le_bytes([
+            slice[0], slice[1], slice[2], slice[3], slice[4], slice[5], slice[6], slice[7],
+        ])))
+    }
+
+    #[inline]
+    fn string(&mut self) -> Result<String> {
+        let len = self.u32()? as usize;
+        let end = self.pos.checked_add(len).context("Binary preload overflow")?;
+        let slice = self.buf.get(self.pos..end).context("Unexpected EOF in binary preload")?;
+        self.pos = end;
+        Ok(std::str::from_utf8(slice)?.to_owned())
+    }
+
+    #[inline]
+    fn opt_string(&mut self) -> Result<Option<String>> {
+        if self.bool()? {
+            Ok(Some(self.string()?))
+        } else {
+            Ok(None)
+        }
+    }
+
+    fn string_vec(&mut self) -> Result<Vec<String>> {
+        let n = self.u32()? as usize;
+        let mut v = Vec::with_capacity(n);
+        for _ in 0..n {
+            v.push(self.string()?);
+        }
+        Ok(v)
+    }
+
+    fn string_btree(&mut self) -> Result<std::collections::BTreeMap<String, String>> {
+        let n = self.u32()? as usize;
+        let mut m = std::collections::BTreeMap::new();
+        for _ in 0..n {
+            let k = self.string()?;
+            let v = self.string()?;
+            m.insert(k, v);
+        }
+        Ok(m)
+    }
+
+    fn string_hashmap(&mut self) -> Result<std::collections::HashMap<String, String>> {
+        let n = self.u32()? as usize;
+        let mut m = std::collections::HashMap::with_capacity(n);
+        for _ in 0..n {
+            let k = self.string()?;
+            let v = self.string()?;
+            m.insert(k, v);
+        }
+        Ok(m)
+    }
+
+    fn palette(&mut self) -> Result<theme::Palette> {
+        let end = self.pos.checked_add(14 * 4 + 1).context("Binary preload overflow")?;
+        let slice = self.buf.get(self.pos..end).context("Unexpected EOF in binary preload")?;
+        self.pos = end;
+        let mut rgba = [[0u8; 4]; 14];
+        for i in 0..14 {
+            let off = i * 4;
+            rgba[i] = [slice[off], slice[off + 1], slice[off + 2], slice[off + 3]];
+        }
+        Ok(theme::Palette::from_rgba_bytes(&rgba, slice[56] != 0))
+    }
+}
+
+fn decode_preload_binary(bytes: &[u8]) -> PreloadedStartup {
+    let mut cur = BinCursor::new(bytes);
+    let appearance = match cur.u8() {
+        Ok(1) => (|| -> Result<theme::Appearance> {
+            let theme = cur.string()?;
+            let mode = cur.string()?;
+            let translucency = cur.f64()? as f32;
+            let sidebar_visible = cur.bool()?;
+            let sidebar_width = cur.f64()? as f32;
+            let access_set_list_width = cur.f64()? as f32;
+            let inspector_width = if cur.bool()? {
+                Some(cur.f64()? as f32)
+            } else {
+                None
+            };
+            let shortcuts = cur.string_btree()?;
+            let themes = cur.string_vec()?;
+            let palettes = if cur.bool()? {
+                let light = cur.palette()?;
+                let dark = cur.palette()?;
+                Some(theme::Palettes::new(light, dark))
+            } else {
+                None
+            };
+            let warnings = cur.string_vec()?;
+            Ok(theme::Appearance {
+                theme,
+                mode,
+                translucency,
+                sidebar_visible,
+                sidebar_width,
+                access_set_list_width,
+                inspector_width,
+                shortcuts,
+                themes,
+                palettes,
+                warnings,
+            })
+        })(),
+        Ok(0) => Err(anyhow!("{}", cur.string().unwrap_or_else(|_| "Appearance preload failed".into()))),
+        _ => Err(anyhow!("Invalid binary appearance preload")),
+    };
+
+    let snapshot = match cur.u8() {
+        Ok(0) => None,
+        Ok(1) => Some((|| -> Result<Snapshot> {
+            let s_len = cur.u32()? as usize;
+            let mut sessions = Vec::with_capacity(s_len);
+            for _ in 0..s_len {
+                sessions.push(Session {
+                    name: cur.string()?,
+                    start_url: cur.string()?,
+                    sso_region: cur.string()?,
+                    default_region: cur.string()?,
+                    authenticated: cur.bool()?,
+                });
+            }
+            let c_len = cur.u32()? as usize;
+            let mut credentials = Vec::with_capacity(c_len);
+            for _ in 0..c_len {
+                credentials.push(Credential {
+                    profile_name: cur.string()?,
+                    account_id: cur.string()?,
+                    account_name: cur.string()?,
+                    role_name: cur.string()?,
+                    session_name: cur.string()?,
+                    expiration: cur.string()?,
+                    is_default: cur.bool()?,
+                    region: cur.opt_string()?,
+                });
+            }
+            let last_session = cur.opt_string()?;
+            let v_len = cur.u32()? as usize;
+            let mut account_views = std::collections::BTreeMap::new();
+            for _ in 0..v_len {
+                let name = cur.string()?;
+                let cached = Some(cur.bool()?);
+                let a_len = cur.u32()? as usize;
+                let mut accounts = Vec::with_capacity(a_len);
+                for _ in 0..a_len {
+                    accounts.push(Account {
+                        account_id: cur.string()?,
+                        name: cur.string()?,
+                        roles: cur.string_vec()?,
+                        roles_loaded: cur.bool()?,
+                        preferred_role: cur.opt_string()?,
+                        region: cur.opt_string()?,
+                        profiles: cur.string_hashmap()?,
+                        last_profile: cur.opt_string()?,
+                        pinned: cur.bool()?,
+                        group: cur.opt_string()?,
+                    });
+                }
+                let collapsed_groups = cur.string_vec()?;
+                let last_account = cur.opt_string()?;
+                account_views.insert(
+                    name,
+                    AccountView {
+                        cached,
+                        accounts,
+                        collapsed_groups,
+                        last_account,
+                    },
+                );
+            }
+            let (access_sets, access_sets_error) = match cur.u8()? {
+                1 => {
+                    let g_len = cur.u32()? as usize;
+                    let mut sets = Vec::with_capacity(g_len);
+                    for _ in 0..g_len {
+                        let name = cur.string()?;
+                        let p_len = cur.u32()? as usize;
+                        let mut profiles = Vec::with_capacity(p_len);
+                        for _ in 0..p_len {
+                            profiles.push(AccessProfile {
+                                alias: cur.string()?,
+                                session_name: cur.string()?,
+                                account_id: cur.string()?,
+                                role_name: cur.string()?,
+                                account_name: cur.opt_string()?,
+                            });
+                        }
+                        sets.push(AccessSet { name, profiles });
+                    }
+                    (Some(sets), None)
+                }
+                2 => (None, Some(cur.string()?)),
+                _ => (None, None),
+            };
+            Ok(Snapshot {
+                sessions,
+                session: None,
+                accounts: Vec::new(),
+                accounts_cached: Some(false),
+                collapsed_groups: Vec::new(),
+                credentials,
+                last_account: None,
+                last_session,
+                account_views,
+                access_sets,
+                access_sets_error,
+            })
+        })()),
+        Ok(2) => Some(Err(anyhow!(
+            "{}",
+            cur.string().unwrap_or_else(|_| "Snapshot preload failed".into())
+        ))),
+        _ => Some(Err(anyhow!("Invalid binary snapshot preload"))),
+    };
+
+    PreloadedStartup {
+        appearance: Some(appearance),
+        snapshot,
+    }
+}
+
 fn preload_startup() -> PreloadedStartup {
     let Ok(paths) = CorePaths::from_environment() else {
         return PreloadedStartup {
@@ -177,17 +435,21 @@ fn preload_startup() -> PreloadedStartup {
             snapshot: None,
         };
     };
-    let appearance = paths.dispatch_typed::<theme::Appearance>("getAppearance", "{}");
-    let snapshot = if wsl_workspace_selected(&paths.config_dir) {
-        None
-    } else {
-        Some(paths.dispatch_typed::<Snapshot>("desktopStartup", "{}"))
+    let include_snapshot = !wsl_workspace_selected(&paths.config_dir);
+    let result = match sesh_blood::preload_binary_bytes(
+        &paths.config_dir,
+        &paths.data_dir,
+        &paths.aws_dir,
+        include_snapshot,
+    ) {
+        Ok(bytes) => decode_preload_binary(&bytes),
+        Err(err) => PreloadedStartup {
+            appearance: Some(Err(anyhow!("{err}"))),
+            snapshot: include_snapshot.then(|| Err(anyhow!("{err}"))),
+        },
     };
     crate::launch_trace::mark("sesh.preload.done");
-    PreloadedStartup {
-        appearance: Some(appearance),
-        snapshot,
-    }
+    result
 }
 
 fn wsl_workspace_selected(config_dir: &Path) -> bool {

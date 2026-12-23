@@ -1,8 +1,8 @@
 # Full Blood Core Rewrite (`awsesh`)
 
-Experimental [Blood](https://blood-lang.org/) (`v0.0.19`) workspace replacing **100% of `awsesh`'s non-frontend core** — storage, profiles, preferences, access sets, credentials, AWS SSO (OIDC + Portal over live HTTPS/TLS 1.3), GitHub auto-updater, 35 bundled themes + custom theme engine, SDK workflow & 28-operation JSON dispatcher, and release verification utilities — statically linked into `awsesh-desktop` via a 24-symbol C-ABI library (`libsesh_blood.a`) and `crates/sesh-blood`.
+Experimental [Blood](https://blood-lang.org/) (`v0.0.19`) workspace replacing **100% of `awsesh`'s non-frontend core** — storage, profiles, preferences, access sets, credentials, AWS SSO (OIDC + Portal over live HTTPS/TLS 1.3), GitHub auto-updater, 35 bundled themes + custom theme engine, SDK workflow & 28-operation JSON dispatcher, zero-JSON binary desktop preload, NEON SIMD resident search index (`std.hot.box_new_shared`), and release verification utilities — statically linked into `awsesh-desktop` via a 28-symbol C-ABI library (`libsesh_blood.a`, `--lto full`) and `crates/sesh-blood`.
 
-All Rust backend crates (`sesh-appearance`, `sesh-core`, `sesh-dispatch`, `sesh-workspace`, `reqwest`, `rustls`, `ring`, `hyper`, `tower`, `tokio`, `chrono`, `sha2`, `regex`, `icu_collator`) have been stripped from `packages/desktop/Cargo.toml`. Only the Rune GUI frontend, macOS/Windows native window chrome, `serde`/`serde_json`, `anyhow`, `tempfile`, and `sesh-blood` remain in the desktop binary (`127` total Cargo crates, down from `498` in `v1.7.0-beta.4` and `267` on pure-Rust `chore/rune-upgrade`; `28.53 MB` stripped binary, down from `35.62 MB` / `32.11 MB`).
+All Rust backend crates (`sesh-appearance`, `sesh-core`, `sesh-dispatch`, `sesh-workspace`, `reqwest`, `rustls`, `ring`, `hyper`, `tower`, `tokio`, `chrono`, `sha2`, `regex`, `icu_collator`) have been stripped from `packages/desktop/Cargo.toml`. Only the Rune GUI frontend, macOS/Windows native window chrome, `serde`/`serde_json`, `anyhow`, `tempfile`, and `sesh-blood` remain in the desktop binary (`127` total Cargo crates, down from `498` in `v1.7.0-beta.4` and `267` on pure-Rust `chore/rune-upgrade`; `26.38 MB` stripped fat-LTO binary, down from `35.62 MB` / `32.11 MB`).
 
 > **Status:** Experimental spike (`Blood` is pre-alpha with experimental Windows x86_64 support and unaudited crypto/TLS; ship `chore/rune-upgrade` for production).
 
@@ -36,7 +36,7 @@ Full SDK backend & live HTTPS runtime replacing `sesh-workflow`, `sesh-dispatch`
 - Implements the complete 28-operation JSON SDK dispatcher (`dispatch_operation`) callable either from the standalone `sesh-core` binary or via FFI.
 
 ### `sesh_ffi` (`libsesh_blood.a` + `sesh_blood.h`) & `crates/sesh-blood`
-24-symbol C-ABI static library linked directly into `awsesh-desktop` with zero extra dynamic libraries (`otool -L` matches stock macOS frameworks) and 54/54 desktop Rust tests passing.
+28-symbol C-ABI static library (`--opt 3 --lto full`) featuring single-call zero-JSON binary desktop preload (`sesh_blood_preload_binary`) and a `psychoscript`-style resident flat-arena NEON `u8x16` search index (`std.hot.box_new_shared<AccountSearchIndex>`, **1.54× faster** than Rust `Vec<String>::contains` on 1,000 accounts, 0 steady-state allocs). Linked directly into `awsesh-desktop` with zero extra dynamic libraries (`otool -L` matches stock macOS frameworks) and 54/54 desktop Rust tests passing.
 
 ## Commands
 

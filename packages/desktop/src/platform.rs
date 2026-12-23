@@ -8,30 +8,81 @@ pub struct ShortcutDefinition {
     pub default: &'static str,
 }
 
-pub fn shortcuts() -> Vec<ShortcutDefinition> {
-    [
-        ("search", "Search the current list", "mod+f"),
-        ("commands", "Open command bar", "mod+k"),
-        (
-            "commands_alternative",
-            "Open command bar (alternative)",
-            "mod+p",
-        ),
-        ("new_session", "Add an SSO session", "mod+n"),
-        ("edit_session", "Edit the current session", "mod+e"),
-        ("set_credentials", "Set credentials explicitly", "mod+enter"),
-        ("console", "Open AWS Console", "mod+o"),
-        ("pin_account", "Toggle account favorites", "mod+d"),
-        ("accounts", "Accounts", "mod+1"),
-        ("credentials", "Credentials", "mod+2"),
-        ("access_sets", "Access sets", "mod+3"),
-        ("refresh", "Refresh the current list", "mod+r"),
-        ("settings", "Settings", "mod+,"),
-        ("toggle_sidebar", "Toggle sidebar", "mod+b"),
-    ]
-    .into_iter()
-    .map(|(id, label, default)| ShortcutDefinition { id, label, default })
-    .collect()
+pub const SHORTCUTS: &[ShortcutDefinition] = &[
+    ShortcutDefinition {
+        id: "search",
+        label: "Search the current list",
+        default: "mod+f",
+    },
+    ShortcutDefinition {
+        id: "commands",
+        label: "Open command bar",
+        default: "mod+k",
+    },
+    ShortcutDefinition {
+        id: "commands_alternative",
+        label: "Open command bar (alternative)",
+        default: "mod+p",
+    },
+    ShortcutDefinition {
+        id: "new_session",
+        label: "Add an SSO session",
+        default: "mod+n",
+    },
+    ShortcutDefinition {
+        id: "edit_session",
+        label: "Edit the current session",
+        default: "mod+e",
+    },
+    ShortcutDefinition {
+        id: "set_credentials",
+        label: "Set credentials explicitly",
+        default: "mod+enter",
+    },
+    ShortcutDefinition {
+        id: "console",
+        label: "Open AWS Console",
+        default: "mod+o",
+    },
+    ShortcutDefinition {
+        id: "pin_account",
+        label: "Toggle account favorites",
+        default: "mod+d",
+    },
+    ShortcutDefinition {
+        id: "accounts",
+        label: "Accounts",
+        default: "mod+1",
+    },
+    ShortcutDefinition {
+        id: "credentials",
+        label: "Credentials",
+        default: "mod+2",
+    },
+    ShortcutDefinition {
+        id: "access_sets",
+        label: "Access sets",
+        default: "mod+3",
+    },
+    ShortcutDefinition {
+        id: "refresh",
+        label: "Refresh the current list",
+        default: "mod+r",
+    },
+    ShortcutDefinition {
+        id: "settings",
+        label: "Settings",
+        default: "mod+,",
+    },
+    ShortcutDefinition {
+        id: "toggle_sidebar",
+        label: "Toggle sidebar",
+        default: "mod+b",
+    },
+];
+
+pub fn shortcuts() -> &'static [ShortcutDefinition] {
+    SHORTCUTS
 }
 
 pub fn normalize_shortcut(value: &str) -> String {
@@ -143,7 +194,7 @@ pub fn validate_shortcuts(
         normalized.insert(id.clone(), chord.to_string());
     }
     let mut assigned: Vec<(Chord, &str)> = vec![];
-    for definition in &definitions {
+    for definition in definitions {
         let value = shortcut_value(definition, &normalized);
         if value.is_empty() {
             continue;
@@ -169,8 +220,8 @@ pub fn shortcut_action(
     tx: &Tx,
     overrides: &BTreeMap<String, String>,
 ) -> Option<&'static str> {
-    shortcuts()
-        .into_iter()
+    SHORTCUTS
+        .iter()
         .find(|definition| {
             Chord::parse(&normalize_shortcut(&shortcut_value(definition, overrides)))
                 .is_ok_and(|chord| chord.matches_tx(event, tx))

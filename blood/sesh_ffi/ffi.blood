@@ -306,3 +306,59 @@ pub fn sha256_hex_c(data: [u8], mut out: [u8]) -> i32 {
     let s = sesh_storage.sha256_hex(data)
     copy_into_out(s, mut out)
 }
+
+/// C-ABI: single-pass, zero-JSON binary desktop preload (`Appearance` + `Snapshot`).
+/// Returns byte length (>= 0), or -2 if `out` is too small.
+@export("sesh_blood_preload_binary")
+pub fn preload_binary_c(
+    config_dir: [u8],
+    data_dir: [u8],
+    aws_dir: [u8],
+    include_snapshot: i32,
+    mut out: [u8],
+) -> i32 {
+    let cfg_s = try { std.text.from_utf8_slice(config_dir)? } catch { std.Malformed { .. } => return -1 }
+    let data_s = try { std.text.from_utf8_slice(data_dir)? } catch { std.Malformed { .. } => return -1 }
+    let aws_s = try { std.text.from_utf8_slice(aws_dir)? } catch { std.Malformed { .. } => return -1 }
+    let paths = sesh_storage.CorePaths { config_dir: cfg_s, data_dir: data_s, aws_dir: aws_s }
+    let buf = std.bytes.Bytes.with_capacity(if include_snapshot != 0 { 65536 } else { 4096 })
+    provide { std.sys.Host } {
+        sesh_storage.pack_desktop_preload_binary(paths, include_snapshot != 0, mut buf)
+    }
+    copy_into_out(buf.view_of(), mut out)
+}
+
+/// C-ABI: creates a resident flat-arena Blood search index (`std.hot.box_new_shared`), returning an opaque handle (0 on failure).
+@export("sesh_blood_index_open")
+pub fn index_open_c(packed: [u8]) -> u64 {
+    let idx = sesh_storage.build_account_search_index(packed)
+    std.hot.box_new_shared<sesh_storage.AccountSearchIndex>(move idx)
+}
+
+/// C-ABI: frees a resident Blood search index handle.
+@export("sesh_blood_index_free")
+pub fn index_free_c(handle: u64) {
+    if handle == 0u64 { return }
+    match std.hot.try_box_into_inner<sesh_storage.AccountSearchIndex>(handle) {
+        .Some(held) => {
+            let _ = held
+        }
+        .None => ()
+    }
+}
+
+/// C-ABI: searches a resident Blood index with SIMD first-byte scanning (0 steady-state heap allocs).
+/// Writes matching `u32` indices (LE) into `out`. Returns byte length (>= 0), -1 on bad handle, -2 if buffer too small.
+@export("sesh_blood_index_search")
+pub fn index_search_c(handle: u64, query: [u8], mut out: [u8]) -> i32 {
+    if handle == 0u64 { return -1 }
+    let .Some(idx) = std.hot.try_box_take<sesh_storage.AccountSearchIndex>(handle) else { return -1 }
+    let rc = sesh_storage.search_account_index(mut idx, query, mut out)
+    match std.hot.try_box_put<sesh_storage.AccountSearchIndex>(handle, move idx) {
+        .None => rc
+        .Some(lost) => {
+            let _ = lost
+            -1
+        }
+    }
+}
