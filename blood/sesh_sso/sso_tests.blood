@@ -1,0 +1,91 @@
+namespace sesh_sso
+
+@budget(max_heap_allocs: 0)
+priv fn ini_and_rfc3339_zero_alloc(ini: [u8], cfg: [u8], mut spans: Vec<IniSectionSpan>, mut out: std.bytes.Bytes) -> u64 fails { Problem } {
+    validate_profile_bytes(b"prod", b"ASIA123", b"secret", b"token", b"eu-north-1")?
+    check_profile_collision_bytes(ini, cfg, b"prod", true, mut spans)?
+    replace_single_profile_into(ini, b"prod", b"ASIA999", b"sec999", b"tok999", b"eu-north-1", false, mut spans, mut out)
+    let active = is_expiration_active(b"2099-01-01T00:00:00.000Z", 1700000000000i64)
+    let pending = is_pending_code(b"AuthorizationPendingException")
+    let expired = is_expired_code(b"ExpiredTokenException")
+    let throttled = is_throttling_code(b"TooManyRequestsException")
+    if active && pending && expired && throttled { out.len() } else { 0 }
+}
+
+test "INI section scanner handles comments, whitespace, BOM, CRLF, and exact replacement" {
+    let raw = "# leading comment\r\n  [default] ; inline\r\naws_access_key_id = OLD\r\n\r\n[keep]\r\naws_access_key_id = KEEP\r\n"
+    let spans: Vec<IniSectionSpan> = Vec.with_capacity(8)
+    let out = std.bytes.Bytes.with_capacity(256)
+    replace_single_profile_into(raw, b"default", b"NEWAK", b"NEWSEC", b"NEWTOK", b"eu-north-1", false, mut spans, mut out)
+    let text = out.to_str()?
+    assert text.starts_with("# leading comment\r\n[default]\r\naws_access_key_id = NEWAK\r\n")
+    assert text.contains("region = eu-north-1\r\n\r\n[keep]\r\naws_access_key_id = KEEP\r\n")
+
+    // Remove profile
+    replace_single_profile_into(text, b"default", b"", b"", b"", b"", true, mut spans, mut out)
+    let removed = out.to_str()?
+    assert !removed.contains("[default]") && removed.contains("[keep]")
+}
+
+test "INI collision detector catches untracked credentials and quoted config profiles" {
+    let creds = "[existing]\naws_access_key_id = A\n"
+    let cfg = "[profile 'quoted-prof']\nregion = us-east-1\n[profile \"dbl-prof\"]\nregion = us-west-2\n"
+    let spans: Vec<IniSectionSpan> = Vec.with_capacity(8)
+    assert (try check_profile_collision_bytes(creds, cfg, b"existing", false, mut spans)) is .Err(Problem { kind: .Conflict, .. })
+    assert (try check_profile_collision_bytes(creds, cfg, b"existing", true, mut spans)).is_ok()
+    assert (try check_profile_collision_bytes(creds, cfg, b"quoted-prof", true, mut spans)) is .Err(Problem { kind: .Conflict, .. })
+    assert (try check_profile_collision_bytes(creds, cfg, b"dbl-prof", true, mut spans)) is .Err(Problem { kind: .Conflict, .. })
+    assert (try check_profile_collision_bytes(creds, cfg, b"fresh", false, mut spans)).is_ok()
+}
+
+test "RFC3339 parser handles UTC, fractional millis, offsets, and leap years" {
+    assert parse_rfc3339_ms(b"1970-01-01T00:00:00Z") is .Some(v) && v == 0i64
+    assert parse_rfc3339_ms(b"1970-01-01T00:00:01.250Z") is .Some(v) && v == 1250i64
+    assert parse_rfc3339_ms(b"1970-01-01T01:00:00+01:00") is .Some(v) && v == 0i64
+    assert parse_rfc3339_ms(b"2024-02-29T12:00:00Z").is_some()
+    assert parse_rfc3339_ms(b"2023-02-29T12:00:00Z").is_none()
+    assert is_expiration_active(b"2099-01-01T00:00:00.000Z", 1700000000000i64)
+    assert !is_expiration_active(b"2020-01-01T00:00:00.000Z", 1700000000000i64)
+}
+
+test "AWS SSO endpoint resolution matches partitions, FIPS, dualstack, and URL builders" {
+    assert resolve_endpoint_url(b"eu-north-1", .Oidc, EndpointFlags {}, b"")? == "https://oidc.eu-north-1.amazonaws.com"
+    assert resolve_endpoint_url(b"cn-north-1", .Portal, EndpointFlags {}, b"")? == "https://portal.sso.cn-north-1.amazonaws.com.cn"
+    assert resolve_endpoint_url(b"us-east-1", .Oidc, EndpointFlags { fips: true }, b"")? == "https://oidc-fips.us-east-1.amazonaws.com"
+    assert resolve_endpoint_url(b"us-gov-west-1", .Oidc, EndpointFlags { fips: true }, b"")? == "https://oidc.us-gov-west-1.amazonaws.com"
+    assert resolve_endpoint_url(b"us-east-1", .Portal, EndpointFlags { dual_stack: true }, b"")? == "https://portal.sso.us-east-1.api.aws"
+    assert (try resolve_endpoint_url(b"us-east-1", .Oidc, EndpointFlags { fips: true }, b"https://custom")).is_err()
+    assert dashboard_url("https://org.awsapps.com/start/") == "https://org.awsapps.com/start/#/?tab=accounts"
+    assert account_url("123456789012", "https://org.awsapps.com/start", "Admin") == "https://org.awsapps.com/start/#/console?account_id=123456789012&role_name=Admin"
+}
+
+test "INI replace, collision check, RFC3339, and error classifiers make zero steady-state heap allocs" {
+    let ini = "[prod]\naws_access_key_id = OLD\n\n[dev]\naws_access_key_id = DEV\n"
+    let cfg = "[profile staging]\nregion = eu-north-1\n"
+    let spans: Vec<IniSectionSpan> = Vec.with_capacity(16)
+    let out = std.bytes.Bytes.with_capacity(512)
+    let n = ini_and_rfc3339_zero_alloc(ini, cfg, mut spans, mut out)?
+    assert n > 0
+}
+
+pub fn bench_ini_replace_50_profiles(mut b: std.perf.Bencher) -> u64 {
+    let fixture = make_ini_fixture(50)
+    let spans: Vec<IniSectionSpan> = Vec.with_capacity(64)
+    let out = std.bytes.Bytes.with_capacity(fixture.len() + 256)
+    let acc: u64 = 0
+    while b.step() {
+        replace_single_profile_into(
+            fixture,
+            b"org-profile-25",
+            b"ASIARENEWED000000025",
+            b"renewed-secret-key-0000000000000000000025",
+            b"IQoJb3JpZ2luX2VjEL//////////RENEWEDTOKEN25",
+            b"eu-north-1",
+            false,
+            mut spans,
+            mut out,
+        )
+        acc += out.len()
+    }
+    acc
+}

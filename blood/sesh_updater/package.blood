@@ -1,0 +1,4 @@
+Package {
+    name: "sesh_updater"
+    entry: "sesh_updater.main"
+}

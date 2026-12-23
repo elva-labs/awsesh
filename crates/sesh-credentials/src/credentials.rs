@@ -70,6 +70,19 @@ impl Credentials {
                 check_collisions(aws_dir, original, targets)?;
             }
             let original = original.unwrap_or_default();
+            if profiles.len() == 1 {
+                let p = profiles[0];
+                let updated = sesh_blood::ini_replace_profile(
+                    original,
+                    p.profile_name.as_bytes(),
+                    p.credentials.access_key_id.as_bytes(),
+                    p.credentials.secret_access_key.as_bytes(),
+                    p.credentials.session_token.as_bytes(),
+                    p.region.unwrap_or("").as_bytes(),
+                    false,
+                );
+                return Ok(Some(updated));
+            }
             let newline = if original.windows(2).any(|bytes| bytes == b"\r\n") {
                 "\r\n"
             } else {
@@ -105,7 +118,20 @@ impl Credentials {
             let Some(original) = original else {
                 return Ok(None);
             };
-            let updated = replace_sections(original, replacements, "\n");
+            let updated = if replacements.len() == 1 {
+                let name = *replacements.keys().next().unwrap();
+                sesh_blood::ini_replace_profile(
+                    original,
+                    name.as_bytes(),
+                    b"",
+                    b"",
+                    b"",
+                    b"",
+                    true,
+                )
+            } else {
+                replace_sections(original, replacements, "\n")
+            };
             Ok((updated != original).then_some(updated))
         })
     }

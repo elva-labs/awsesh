@@ -185,6 +185,7 @@ pub(crate) fn dns_suffix(region: &str) -> &'static str {
     }
 }
 
+#[allow(dead_code)]
 pub(crate) fn dual_stack_dns_suffix(region: &str) -> &'static str {
     match dns_suffix(region) {
         "amazonaws.com.cn" => "api.amazonwebservices.com.cn",

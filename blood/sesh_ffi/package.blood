@@ -3,12 +3,25 @@ Package {
     deps: [
         Dep { name: "sesh_themes" }
         Dep { name: "sesh_verify" }
+        Dep { name: "sesh_sso" }
+        Dep { name: "sesh_updater" }
     ]
     ffi: Ffi {
         symbols: [
             "sesh_blood_validate_theme"
+            "sesh_blood_resolve_theme_json"
             "sesh_blood_verify_linux_helper"
             "sesh_blood_verify_pe_version"
+            "sesh_blood_ini_validate_profile"
+            "sesh_blood_ini_check_collision"
+            "sesh_blood_ini_replace_profile"
+            "sesh_blood_sso_resolve_endpoint"
+            "sesh_blood_updater_validate_version"
+            "sesh_blood_updater_compare_versions"
+            "sesh_blood_updater_check_stable"
+            "sesh_blood_updater_check_beta"
+            "sesh_blood_updater_find_sha256sum"
+            "sesh_blood_updater_verify_sha256"
         ]
     }
 }

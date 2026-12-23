@@ -81,7 +81,7 @@ impl Environment {
             self.get(environment)
                 .or_else(|| profile.and_then(|profile| profile.get(property).copied()))
         };
-        let (service_key, endpoint_variable, host) = service.identifier();
+        let (service_key, endpoint_variable, _host) = service.identifier();
         let endpoint = if flag(setting(
             "AWS_IGNORE_CONFIGURED_ENDPOINT_URLS",
             "ignore_configured_endpoint_urls",
@@ -123,7 +123,14 @@ impl Environment {
                 ));
             }
             Some(endpoint) => endpoint.to_owned(),
-            None => endpoint_url(region, host, fips, dual_stack)?,
+            None => sesh_blood::sso_resolve_endpoint(
+                region.as_bytes(),
+                matches!(service, Service::Portal),
+                fips,
+                dual_stack,
+                b"",
+            )
+            .ok_or_else(|| Error::InvalidRegion(region.to_owned()))?,
         };
         let max_attempts = match setting("AWS_MAX_ATTEMPTS", "max_attempts") {
             Some(value) => value
@@ -166,28 +173,6 @@ fn flag(value: Option<&str>) -> Result<bool, Error> {
             "Invalid AWS boolean setting: expected true or false",
         )),
     }
-}
-
-fn endpoint_url(region: &str, host: &str, fips: bool, dual_stack: bool) -> Result<String, Error> {
-    if region.is_empty()
-        || region.len() > 63
-        || !region
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-')
-    {
-        return Err(Error::InvalidRegion(region.into()));
-    }
-    let suffix = if dual_stack {
-        protocol::dual_stack_dns_suffix(region)
-    } else {
-        protocol::dns_suffix(region)
-    };
-    let fips_label = if fips && (dual_stack || !region.starts_with("us-gov-")) {
-        "-fips"
-    } else {
-        ""
-    };
-    Ok(format!("https://{host}{fips_label}.{region}.{suffix}"))
 }
 
 fn sections(input: &str) -> BTreeMap<String, BTreeMap<String, &str>> {

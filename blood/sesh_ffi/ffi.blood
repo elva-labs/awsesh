@@ -1,26 +1,184 @@
 namespace sesh_ffi
 
-/// C-ABI entry point: returns 0 if `json` is a valid awsesh theme document, non-zero otherwise.
-/// Uses zero-copy streaming `Pull` parsing with zero heap allocations on standard themes.
+priv fn copy_into_out(src: [u8], mut out: [u8]) -> i32 {
+    if src.len() > out.len() { return -2 }
+    for i in 0..src.len() {
+        out[i] = src[i]
+    }
+    src.len().to_i32()
+}
+
+/// C-ABI: returns 0 if `json` is a valid awsesh theme document, non-zero otherwise.
 @export("sesh_blood_validate_theme")
 pub fn validate_theme_c(json: [u8]) -> i32 {
     let r = try sesh_themes.validate_theme_bytes(json)
     if r.is_ok() { 0 } else { 1 }
 }
 
-/// C-ABI entry point: returns 0 if `elf` is a valid x86_64 Linux WSL SDK helper executable (0 heap allocs).
+/// C-ABI: resolves a theme JSON document and writes normalized `{"light":{...},"dark":{...}}` into `out`.
+/// Returns byte length written (>= 0), -1 on invalid theme, or -2 if `out` is too small.
+@export("sesh_blood_resolve_theme_json")
+pub fn resolve_theme_json_c(json: [u8], mut out: [u8]) -> i32 {
+    let scratch = sesh_themes.ThemeScratch.new()
+    let resolved = try { sesh_themes.resolve_theme_hex_scratch(json, mut scratch)? } catch {
+        sesh_themes.Problem { .. } => return -1
+    }
+    let buf = std.bytes.Bytes.with_capacity(2800)
+    sesh_themes.encode_hex_palettes_into(resolved, mut buf)
+    copy_into_out(buf.view_of(), mut out)
+}
+
+/// C-ABI: returns 0 if `elf` is a valid x86_64 Linux WSL SDK helper executable (0 heap allocs).
 @export("sesh_blood_verify_linux_helper")
 pub fn verify_linux_helper_c(elf: [u8]) -> i32 {
     let r = try sesh_verify.verify_linux_helper(elf)
     if r.is_ok() { 0 } else { 1 }
 }
 
-/// C-ABI entry point: validates a PE32+ GUI executable and writes its AWSESHReleaseVersion directly into `out`.
-/// Returns the byte length written (>= 0), or -1 on error / insufficient output buffer (0 heap allocs).
+/// C-ABI: validates a PE32+ GUI executable and writes its AWSESHReleaseVersion into `out`.
 @export("sesh_blood_verify_pe_version")
 pub fn verify_pe_version_c(pe: [u8], mut out: [u8]) -> i32 {
     let n = try { sesh_verify.verify_pe_release_version_into(pe, mut out)? } catch {
         sesh_verify.Problem { .. } => return -1
     }
     n.to_i32()
+}
+
+/// C-ABI: validates AWS credentials profile fields (0 = ok, 1 = invalid).
+@export("sesh_blood_ini_validate_profile")
+pub fn ini_validate_profile_c(
+    name: [u8],
+    akid: [u8],
+    secret: [u8],
+    token: [u8],
+    aws_region: [u8],
+) -> i32 {
+    let r = try sesh_sso.validate_profile_bytes(name, akid, secret, token, aws_region)
+    if r.is_ok() { 0 } else { 1 }
+}
+
+/// C-ABI: checks for INI profile collisions across `creds` and `config` (0 = ok, 1 = conflict).
+@export("sesh_blood_ini_check_collision")
+pub fn ini_check_collision_c(creds: [u8], config: [u8], target: [u8], tracked: i32) -> i32 {
+    let spans: Vec<sesh_sso.IniSectionSpan> = Vec.with_capacity(64)
+    let r = try sesh_sso.check_profile_collision_bytes(creds, config, target, tracked != 0, mut spans)
+    if r.is_ok() { 0 } else { 1 }
+}
+
+/// C-ABI: replaces/appends (or removes when `remove_only != 0`) a profile in AWS credentials INI bytes.
+/// Returns output byte length (>= 0) or -2 if `out` is too small.
+@export("sesh_blood_ini_replace_profile")
+pub fn ini_replace_profile_c(
+    original: [u8],
+    name: [u8],
+    akid: [u8],
+    secret: [u8],
+    token: [u8],
+    aws_region: [u8],
+    remove_only: i32,
+    mut out: [u8],
+) -> i32 {
+    let spans: Vec<sesh_sso.IniSectionSpan> = Vec.with_capacity(64)
+    let buf = std.bytes.Bytes.with_capacity(original.len() + 256)
+    sesh_sso.replace_single_profile_into(
+        original,
+        name,
+        akid,
+        secret,
+        token,
+        aws_region,
+        remove_only != 0,
+        mut spans,
+        mut buf,
+    )
+    copy_into_out(buf.view_of(), mut out)
+}
+
+/// C-ABI: resolves an AWS SSO OIDC (`is_portal == 0`) or Portal (`is_portal != 0`) endpoint URL into `out`.
+/// Returns byte length written (>= 0), -1 on invalid region/config, or -2 if `out` is too small.
+@export("sesh_blood_sso_resolve_endpoint")
+pub fn sso_resolve_endpoint_c(
+    raw_region: [u8],
+    is_portal: i32,
+    fips: i32,
+    dual_stack: i32,
+    custom_endpoint: [u8],
+    mut out: [u8],
+) -> i32 {
+    let svc: sesh_sso.Service = if is_portal != 0 { .Portal } else { .Oidc }
+    let flags = sesh_sso.EndpointFlags { fips: fips != 0, dual_stack: dual_stack != 0 }
+    let url = try { sesh_sso.resolve_endpoint_url(raw_region, svc, flags, custom_endpoint)? } catch {
+        sesh_sso.Problem { .. } => return -1
+    }
+    let bytes: [u8] = url
+    copy_into_out(bytes, mut out)
+}
+
+/// C-ABI: validates an updater version string (`0` = valid, `1` = invalid).
+@export("sesh_blood_updater_validate_version")
+pub fn updater_validate_version_c(ver: [u8]) -> i32 {
+    let r = try sesh_updater.validate_version_bytes(ver)
+    if r.is_ok() { 0 } else { 1 }
+}
+
+/// C-ABI: compares two updater version strings (`-1`, `0`, `1`, or `-2` if invalid).
+@export("sesh_blood_updater_compare_versions")
+pub fn updater_compare_versions_c(a: [u8], b: [u8]) -> i32 {
+    let c = try { sesh_updater.compare_versions_bytes(a, b)? } catch {
+        sesh_updater.Problem { .. } => return -2
+    }
+    c.to_i32()
+}
+
+/// C-ABI: checks `release.json` for a stable update.
+/// Writes `out[0] = 1` (available) or `0` (not newer), followed by version bytes `out[1..1+len]`.
+/// Returns `1 + len` on success, `-1` on invalid metadata/version, `-2` if `out` is too small.
+@export("sesh_blood_updater_check_stable")
+pub fn updater_check_stable_c(json: [u8], current: [u8], mut out: [u8]) -> i32 {
+    let scratch = sesh_updater.UpdaterScratch.new()
+    let avail = try { sesh_updater.check_stable_release_into(json, current, mut scratch)? } catch {
+        sesh_updater.Problem { .. } => return -1
+    }
+    let ver = scratch.best_tag.view_of()
+    if ver.len() + 1 > out.len() { return -2 }
+    out[0] = if avail { 1u8 } else { 0u8 }
+    for i in 0..ver.len() {
+        out[1 + i] = ver[i]
+    }
+    (1 + ver.len()).to_i32()
+}
+
+/// C-ABI: checks GitHub `/releases?per_page=30` JSON array for the highest published beta/stable release.
+/// Returns `0` if no valid release matched, `1 + len` with `out[0] = avail` & `out[1..]` = version,
+/// `-1` on invalid JSON/version, or `-2` if `out` is too small.
+@export("sesh_blood_updater_check_beta")
+pub fn updater_check_beta_c(json: [u8], current: [u8], asset: [u8], mut out: [u8]) -> i32 {
+    let scratch = sesh_updater.UpdaterScratch.new()
+    let avail = try { sesh_updater.check_beta_releases_into(json, current, asset, mut scratch)? } catch {
+        sesh_updater.Problem { .. } => return -1
+    }
+    let ver = scratch.best_tag.view_of()
+    if ver.len() == 0 { return 0 }
+    if ver.len() + 1 > out.len() { return -2 }
+    out[0] = if avail { 1u8 } else { 0u8 }
+    for i in 0..ver.len() {
+        out[1 + i] = ver[i]
+    }
+    (1 + ver.len()).to_i32()
+}
+
+/// C-ABI: extracts the 64-byte lowercase hex SHA-256 checksum for `asset` from `SHA256SUMS`.
+/// Returns `64` if found, `0` if missing, or `-2` if `out` is smaller than 64 bytes.
+@export("sesh_blood_updater_find_sha256sum")
+pub fn updater_find_sha256sum_c(sums: [u8], asset: [u8], mut out: [u8]) -> i32 {
+    let .Some(hex) = sesh_updater.find_sha256sum_bytes(sums, asset) else {
+        return 0
+    }
+    copy_into_out(hex, mut out)
+}
+
+/// C-ABI: verifies `data` against a 64-byte lowercase hex SHA-256 digest (`0` = match, `1` = mismatch).
+@export("sesh_blood_updater_verify_sha256")
+pub fn updater_verify_sha256_c(data: [u8], expected_hex: [u8]) -> i32 {
+    if sesh_updater.verify_sha256_bytes(data, expected_hex) { 0 } else { 1 }
 }

@@ -133,6 +133,9 @@ impl ThemeCatalog {
             .iter()
             .find(|(bundled, _)| *bundled == name)
             .map(|(_, source)| {
+                if let Some(resolved_json) = sesh_blood::resolve_theme_json(source) {
+                    return Ok(serde_json::from_str(&resolved_json)?);
+                }
                 let definition = serde_json::from_slice(source)?;
                 resolve_palettes(&definition)
             })
@@ -146,6 +149,10 @@ fn custom_palettes(name: &str, path: &Path) -> Result<Value> {
         "The system theme is reserved for the interface's native appearance"
     );
     ensure!(!path.is_dir(), "Directories cannot be read like files");
+    let raw = fs::read(path)?;
+    if let Some(resolved_json) = sesh_blood::resolve_theme_json(&raw) {
+        return Ok(serde_json::from_str(&resolved_json)?);
+    }
     let definition = read_json(path)?;
     resolve_palettes(&definition)
 }

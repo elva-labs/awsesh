@@ -67,6 +67,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sesh-appearance",
+ "sesh-blood",
  "sesh-core",
  "sesh-dispatch",
  "sesh-workspace",
@@ -1911,8 +1912,13 @@ dependencies = [
  "icu_collator",
  "num-traits",
  "serde_json",
+ "sesh-blood",
  "tempfile",
 ]
+
+[[package]]
+name = "sesh-blood"
+version = "0.1.0"
 
 [[package]]
 name = "sesh-core"
@@ -1934,6 +1940,7 @@ dependencies = [
  "regex",
  "serde",
  "serde_json",
+ "sesh-blood",
  "sesh-profiles",
  "tempfile",
  "thiserror",
@@ -1987,6 +1994,7 @@ dependencies = [
  "reqwest",
  "serde",
  "serde_json",
+ "sesh-blood",
  "thiserror",
  "tokio",
 ]

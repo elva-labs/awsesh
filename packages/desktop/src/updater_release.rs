@@ -1,6 +1,5 @@
 use anyhow::{Context, Result, ensure};
 use serde::Serialize;
-use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
 use std::future::Future;
@@ -115,7 +114,10 @@ impl<'a> Version<'a> {
 }
 
 pub fn validate_version(version: &str) -> Result<()> {
-    Version::parse(version).context(INVALID_VERSION)?;
+    ensure!(
+        sesh_blood::updater_validate_version(version.as_bytes()),
+        INVALID_VERSION
+    );
     Ok(())
 }
 
@@ -222,56 +224,28 @@ async fn check_with<T: ReleaseTransport>(
         Channel::Stable => LATEST,
         Channel::Beta(_) => RELEASE_LIST,
     };
-    let response = get(&transport, url, CHECK_TIMEOUT).await?.json().await?;
+    let response_bytes = get(&transport, url, CHECK_TIMEOUT).await?.bytes().await?;
     let latest = match current.channel {
-        Channel::Stable => Some(stable_release(&response)?),
-        Channel::Beta(_) => beta_release(&response, platform.asset())?,
+        Channel::Stable => Some(
+            sesh_blood::updater_check_stable(&response_bytes, version.as_bytes())
+                .context("Invalid release metadata")?,
+        ),
+        Channel::Beta(_) => sesh_blood::updater_check_beta(
+            &response_bytes,
+            version.as_bytes(),
+            platform.asset().as_bytes(),
+        )
+        .map_err(|()| anyhow::anyhow!("Invalid release list"))?,
     };
     Ok(Check {
         supported: true,
-        available: latest.is_some_and(|(_, version)| version > current),
-        url: latest.map(|(tag, _)| format!("{RELEASES}/tag/v{tag}")),
-        version: latest.map(|(tag, _)| tag.to_owned()),
+        available: latest.as_ref().is_some_and(|(available, _)| *available),
+        url: latest
+            .as_ref()
+            .map(|(_, tag)| format!("{RELEASES}/tag/v{tag}")),
+        version: latest.map(|(_, tag)| tag),
         command,
     })
-}
-
-fn stable_release(release: &Value) -> Result<(&str, Version<'_>)> {
-    let version = release["version"]
-        .as_str()
-        .context("Invalid release metadata")?;
-    let parsed = Version::parse(version).context("Invalid release metadata")?;
-    ensure!(
-        parsed.channel == Channel::Stable
-            && release["tag"]
-                .as_str()
-                .and_then(|tag| tag.strip_prefix('v'))
-                == Some(version),
-        "Invalid release metadata"
-    );
-    Ok((version, parsed))
-}
-
-fn beta_release<'a>(releases: &'a Value, asset: &str) -> Result<Option<(&'a str, Version<'a>)>> {
-    Ok(releases
-        .as_array()
-        .context("Invalid release list")?
-        .iter()
-        .filter_map(|release| {
-            if release["draft"].as_bool() == Some(true) {
-                return None;
-            }
-            let version = release["tag_name"].as_str()?.strip_prefix('v')?;
-            let parsed = Version::parse(version)?;
-            let assets = release["assets"].as_array()?;
-            let contains = |name| {
-                assets
-                    .iter()
-                    .any(|entry| entry["name"].as_str() == Some(name))
-            };
-            (contains(asset) && contains("SHA256SUMS")).then_some((version, parsed))
-        })
-        .max_by_key(|(_, parsed)| *parsed))
 }
 
 pub async fn download_release(version: &str, asset: &str, directory: &Path) -> Result<PathBuf> {
@@ -295,18 +269,10 @@ async fn download_with<T: ReleaseTransport>(
         .await?
         .text()
         .await?;
-    let expected = sums
-        .lines()
-        .find_map(|line| {
-            let (digest, name) = line.trim().split_once("  ")?;
-            (name == asset
-                && digest.len() == 64
-                && digest
-                    .bytes()
-                    .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)))
-            .then_some(digest)
-        })
+    let expected_bytes = sesh_blood::updater_find_sha256sum(sums.as_bytes(), asset.as_bytes())
         .with_context(|| format!("The {version} release has no checksum for {asset}"))?;
+    let expected = std::str::from_utf8(&expected_bytes)
+        .context("Invalid checksum encoding")?;
 
     let mut response = get(&transport, &format!("{base}/{asset}"), DOWNLOAD_TIMEOUT).await?;
     let (file, temporary) = tempfile::NamedTempFile::new_in(directory)?.into_parts();
@@ -333,7 +299,7 @@ async fn download_with<T: ReleaseTransport>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::collections::BTreeMap;
     use std::fs;
     use std::sync::Mutex;

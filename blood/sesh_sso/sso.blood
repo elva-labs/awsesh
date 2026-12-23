@@ -1,0 +1,1096 @@
+namespace sesh_sso
+
+/// AWS SSO service selector matching `crates/sesh-sso/src/configuration.rs`.
+@derive(Copy, Eq, Show)
+pub enum Service {
+    Oidc
+    Portal
+}
+
+/// Result of `start_sso_login` (device authorization flow).
+pub struct SsoLoginInfo {
+    pub verification_uri: str
+    pub verification_uri_complete: str
+    pub user_code: str
+    pub device_code: str
+    pub interval: i64
+    pub client_id: str
+    pub client_secret: str
+    pub expires_in: i64
+    pub start_url: str
+}
+
+/// Result of `poll_for_token`.
+pub struct TokenResult {
+    pub token: str
+    pub expires_in: i64
+}
+
+/// AWS account returned by `list_accounts`.
+pub struct SsoAccount {
+    pub account_id: str
+    pub name: str
+}
+
+/// Parsed `http://host:port[/prefix]` endpoint for native TCP HTTP/1.1 transport.
+pub struct ParsedHttpUrl {
+    pub addr: std.sys.SocketAddr
+    pub host_header: str
+    pub base_path: str
+}
+
+/// Persistent HTTP/1.1 keep-alive connection over raw `std.os.Fd` (linear resource).
+pub linear struct HttpConn {
+    fd: std.os.Fd
+    rx: std.bytes.Bytes
+    tx: std.bytes.Bytes
+    host_header: str
+    base_path: str
+}
+
+pub struct HttpResponse {
+    pub status: u16
+    pub body: std.bytes.Bytes
+    pub error_type: str
+    pub request_id: str
+}
+
+/// Validates an AWS region string (`1..=63` ASCII alphanumeric or `-`, 0 heap allocs).
+@inline
+pub fn is_valid_region_bytes(aws_region: [u8]) -> bool {
+    let n = aws_region.len()
+    if n == 0 || n > 63 { return false }
+    let i: u64 = 0
+    while i < n {
+        let b = aws_region[i]
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-'
+        if !ok { return false }
+        i += 1
+    }
+    true
+}
+
+/// Partition DNS suffix matching `crates/sesh-sso/src/protocol.rs`.
+@inline
+pub fn dns_suffix_bytes(aws_region: [u8]) -> str {
+    if aws_region.len() >= 3 && std.bytes.eq(aws_region[0..3], b"cn-") { return "amazonaws.com.cn" }
+    if aws_region.len() >= 8 && std.bytes.eq(aws_region[0..8], b"eusc-de-") { return "amazonaws.eu" }
+    if aws_region.len() >= 7 && std.bytes.eq(aws_region[0..7], b"us-iso-") { return "c2s.ic.gov" }
+    if aws_region.len() >= 8 && std.bytes.eq(aws_region[0..8], b"us-isob-") { return "sc2s.sgov.gov" }
+    if aws_region.len() >= 8 && std.bytes.eq(aws_region[0..8], b"eu-isoe-") { return "cloud.adc-e.uk" }
+    if aws_region.len() >= 8 && std.bytes.eq(aws_region[0..8], b"us-isof-") { return "csp.hci.ic.gov" }
+    "amazonaws.com"
+}
+
+/// Dual-stack DNS suffix matching `crates/sesh-sso/src/protocol.rs`.
+@inline
+pub fn dual_stack_dns_suffix_bytes(aws_region: [u8]) -> str {
+    if aws_region.len() >= 3 && std.bytes.eq(aws_region[0..3], b"cn-") { return "api.amazonwebservices.com.cn" }
+    if aws_region.len() >= 8 && std.bytes.eq(aws_region[0..8], b"eusc-de-") { return "api.amazonwebservices.eu" }
+    if aws_region.len() >= 7 && std.bytes.eq(aws_region[0..7], b"us-iso-") { return "api.aws.ic.gov" }
+    if aws_region.len() >= 8 && std.bytes.eq(aws_region[0..8], b"us-isob-") { return "api.aws.scloud" }
+    if aws_region.len() >= 8 && std.bytes.eq(aws_region[0..8], b"eu-isoe-") { return "api.cloud-aws.adc-e.uk" }
+    if aws_region.len() >= 8 && std.bytes.eq(aws_region[0..8], b"us-isof-") { return "api.aws.hci.ic.gov" }
+    "api.aws"
+}
+
+/// AWS SSO endpoint options.
+@derive(Copy, Eq)
+pub struct EndpointFlags {
+    pub fips: bool = false
+    pub dual_stack: bool = false
+}
+
+/// Builds the regional AWS SSO OIDC or Portal HTTPS endpoint URL (handling `fips-` / `-fips` and dualstack).
+pub fn resolve_endpoint_url(
+    raw_region: [u8],
+    service: Service,
+    flags: EndpointFlags,
+    custom_endpoint: [u8],
+) -> str fails { Problem } {
+    let aws_region: [u8] = if raw_region.len() > 5 && std.bytes.eq(raw_region[0..5], b"fips-") {
+        raw_region[5..raw_region.len()]
+    } else if raw_region.len() > 5 && std.bytes.eq(raw_region[raw_region.len() - 5..raw_region.len()], b"-fips") {
+        raw_region[0..raw_region.len() - 5]
+    } else {
+        raw_region
+    }
+    let legacy_fips = aws_region.len() != raw_region.len()
+    let fips = legacy_fips || flags.fips
+    let dual_stack = flags.dual_stack
+    if custom_endpoint.len() > 0 {
+        if fips {
+            fail problem(.ConfigError, "Invalid Configuration: FIPS and custom endpoint are not supported")
+        }
+        if dual_stack {
+            fail problem(.ConfigError, "Invalid Configuration: Dualstack and custom endpoint are not supported")
+        }
+        let ep = try { std.text.from_utf8_slice(custom_endpoint)? } catch {
+            std.Malformed { .. } => fail problem(.InvalidEndpoint, "Invalid SSO endpoint")
+        }
+        return ep
+    }
+    if !is_valid_region_bytes(aws_region) {
+        let reg_s = std.text.from_utf8_lossy(aws_region)
+        fail problem(.InvalidRegion, "Invalid AWS region: $reg_s")
+    }
+    let host = match service {
+        .Oidc => "oidc"
+        .Portal => "portal.sso"
+    }
+    let is_gov = aws_region.len() >= 7 && std.bytes.eq(aws_region[0..7], b"us-gov-")
+    let fips_label = if fips && (dual_stack || !is_gov) { "-fips" } else { "" }
+    let suffix = if dual_stack { dual_stack_dns_suffix_bytes(aws_region) } else { dns_suffix_bytes(aws_region) }
+    let out = std.bytes.Bytes.with_capacity(64)
+    out.push_bytes(b"https://")
+    out.push_str(host)
+    out.push_str(fips_label)
+    out.push_byte('.')
+    out.push_bytes(aws_region)
+    out.push_byte('.')
+    out.push_str(suffix)
+    try { std.bytes.Bytes.into_str(move out)? } catch {
+        std.Malformed { .. } => fail problem(.InvalidEndpoint, "Invalid SSO endpoint")
+    }
+}
+
+/// Matches AWS OIDC/SSO pending device-authorization error codes (0 heap allocs).
+@inline
+pub fn is_pending_code(code: [u8]) -> bool {
+    std.bytes.eq(code, b"AuthorizationPendingException")
+        || std.bytes.eq(code, b"SlowDownException")
+        || std.bytes.eq(code, b"authorization_pending")
+        || std.bytes.eq(code, b"slow_down")
+}
+
+/// Matches AWS OIDC/SSO expired device-code error codes (0 heap allocs).
+@inline
+pub fn is_expired_code(code: [u8]) -> bool {
+    std.bytes.eq(code, b"ExpiredTokenException") || std.bytes.eq(code, b"expired_token")
+}
+
+/// Matches AWS throttling error codes (0 heap allocs).
+@inline
+pub fn is_throttling_code(code: [u8]) -> bool {
+    std.bytes.eq(code, b"BandwidthLimitExceeded")
+        || std.bytes.eq(code, b"EC2ThrottledException")
+        || std.bytes.eq(code, b"LimitExceededException")
+        || std.bytes.eq(code, b"PriorRequestNotComplete")
+        || std.bytes.eq(code, b"ProvisionedThroughputExceededException")
+        || std.bytes.eq(code, b"RequestLimitExceeded")
+        || std.bytes.eq(code, b"RequestThrottled")
+        || std.bytes.eq(code, b"RequestThrottledException")
+        || std.bytes.eq(code, b"SlowDown")
+        || std.bytes.eq(code, b"ThrottledException")
+        || std.bytes.eq(code, b"Throttling")
+        || std.bytes.eq(code, b"ThrottlingException")
+        || std.bytes.eq(code, b"TooManyRequestsException")
+        || std.bytes.eq(code, b"TransactionInProgressException")
+}
+
+/// Extracts canonical AWS error code from `x-amzn-errortype` header value (stripping `#` namespace and `:...`/`,...`).
+@inline
+pub fn normalize_error_code_bytes(raw: [u8]) -> [u8] from { raw } {
+    let n = raw.len()
+    let cut = n
+    let i: u64 = 0
+    while i < n {
+        if raw[i] == ',' || raw[i] == ':' {
+            cut = i
+            break
+        }
+        i += 1
+    }
+    let slice = raw[0..cut]
+    let hash = std.bytes.find_byte(slice, 0, slice.len(), '#')
+    if hash < slice.len() {
+        slice[hash + 1..slice.len()]
+    } else {
+        slice
+    }
+}
+
+/// Builds the AWS SSO portal dashboard URL.
+pub fn dashboard_url(start_url: str) -> str {
+    let base: view str = if start_url.ends_with("/start/") {
+        start_url[0..start_url.len() - 7]
+    } else if start_url.ends_with("/start") {
+        start_url[0..start_url.len() - 6]
+    } else {
+        start_url[0..start_url.len()]
+    }
+    "${base}/start/#/?tab=accounts"
+}
+
+/// Builds the AWS SSO console launch URL for a specific account and role.
+pub fn account_url(account_id: str, start_url: str, role_name: str) -> str {
+    let base: view str = if start_url.ends_with("/start/") {
+        start_url[0..start_url.len() - 7]
+    } else if start_url.ends_with("/start") {
+        start_url[0..start_url.len() - 6]
+    } else {
+        start_url[0..start_url.len()]
+    }
+    "${base}/start/#/console?account_id=$account_id&role_name=$role_name"
+}
+
+/// Parses an `http://<ipv4|localhost>[:port][/prefix]` URL for direct TCP HTTP/1.1 connection.
+pub fn parse_http_url(url: str) -> ParsedHttpUrl fails { Problem } {
+    let raw: [u8] = url
+    if raw.len() < 8 || !std.bytes.eq(raw[0..7], b"http://") {
+        fail problem(.InvalidEndpoint, "Expected http:// endpoint URL")
+    }
+    let rest = raw[7..raw.len()]
+    let slash = std.bytes.find_byte(rest, 0, rest.len(), '/')
+    let authority = rest[0..slash]
+    let empty_bs: [u8] = b""
+    let base_path_bytes: [u8] = if slash < rest.len() { rest[slash..rest.len()] } else { empty_bs }
+    let colon = std.bytes.find_byte(authority, 0, authority.len(), ':')
+    let host = authority[0..colon]
+    let port: u16 = if colon < authority.len() {
+        let port_str = try { std.text.from_utf8_slice(authority[colon + 1..authority.len()])? } catch {
+            std.Malformed { .. } => fail problem(.InvalidEndpoint, "Invalid port in endpoint URL")
+        }
+        let p = try { std.num.parse_u64(port_str)? } catch {
+            std.Malformed { .. } => fail problem(.InvalidEndpoint, "Invalid port in endpoint URL")
+            std.Overflow { .. } => fail problem(.InvalidEndpoint, "Invalid port in endpoint URL")
+        }
+        if p == 0 || p > 65535 { fail problem(.InvalidEndpoint, "Port out of range") }
+        p.to_u16()
+    } else {
+        80u16
+    }
+    let addr = if std.bytes.eq(host, b"localhost") || std.bytes.eq(host, b"127.0.0.1") {
+        std.sys.SocketAddr.localhost(port)
+    } else {
+        let host_s = try { std.text.from_utf8_slice(host)? } catch {
+            std.Malformed { .. } => fail problem(.InvalidEndpoint, "Invalid host in endpoint URL")
+        }
+        try { std.sys.SocketAddr.parse_ip(host_s, port)? } catch {
+            std.Malformed { .. } => fail problem(.InvalidEndpoint, "Unsupported non-IP HTTP host")
+        }
+    }
+    let host_header = try { std.text.from_utf8_slice(authority)? } catch {
+        std.Malformed { .. } => fail problem(.InvalidEndpoint, "Invalid host in endpoint URL")
+    }
+    let bp_end = base_path_bytes.len()
+    while bp_end > 0 && base_path_bytes[bp_end - 1] == '/' {
+        bp_end -= 1
+    }
+    let base_path = try { std.text.from_utf8_slice(base_path_bytes[0..bp_end])? } catch {
+        std.Malformed { .. } => fail problem(.InvalidEndpoint, "Invalid path in endpoint URL")
+    }
+    ParsedHttpUrl { addr, host_header, base_path }
+}
+
+/// Opens a persistent HTTP/1.1 keep-alive TCP connection to `url`.
+pub fn HttpConn.connect(url: str) -> HttpConn needs { std.sys.Net } fails { Problem } {
+    let parsed = parse_http_url(url)?
+    let fd = try { std.sys.Net.connect(parsed.addr, .None)? } catch {
+        std.sys.IoError { .. } => fail problem(.HttpError, "TCP connect failed")
+    }
+    HttpConn {
+        fd
+        rx: std.bytes.Bytes.with_capacity(8192)
+        tx: std.bytes.Bytes.with_capacity(1024)
+        host_header: parsed.host_header
+        base_path: parsed.base_path
+    }
+}
+
+pub fn HttpConn.close(move c: HttpConn) needs { std.sys.Net } {
+    match move c {
+        HttpConn { fd, .. } => std.sys.Net.close_quiet(move fd)
+    }
+}
+
+@inline
+priv fn find_crlf2(b: [u8]) -> Option<u64> {
+    let n = b.len()
+    if n < 4 { return .None }
+    let pos: u64 = 0
+    while pos + 3 < n {
+        let cr = std.bytes.find_byte(b, pos, n - 3, '\r')
+        if cr >= n - 3 { return .None }
+        if b[cr + 1] == '\n' && b[cr + 2] == '\r' && b[cr + 3] == '\n' {
+            return .Some(cr)
+        }
+        pos = cr + 1
+    }
+    .None
+}
+
+@inline
+priv fn eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    let n = a.len()
+    while i < n {
+        let ca = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32 } else { a[i] }
+        let cb = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32 } else { b[i] }
+        if ca != cb { return false }
+        i += 1
+    }
+    true
+}
+
+priv fn parse_u64_ascii(b: [u8]) -> Option<u64> {
+    let s = trim_ini_bytes(b)
+    if s.len() == 0 { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u64()
+    }
+    .Some(v)
+}
+
+priv fn parse_hex_u64_ascii(b: [u8]) -> Option<u64> {
+    let s = trim_ini_bytes(b)
+    if s.len() == 0 { return .None }
+    let v: u64 = 0
+    for i in 0..s.len() {
+        let c = s[i]
+        let d: u64 = if c >= '0' && c <= '9' {
+            (c - '0').to_u64()
+        } else if c >= 'a' && c <= 'f' {
+            (c - 'a' + 10).to_u64()
+        } else if c >= 'A' && c <= 'F' {
+            (c - 'A' + 10).to_u64()
+        } else {
+            return .None
+        }
+        v = (v << 4) | d
+    }
+    .Some(v)
+}
+
+/// Sends one HTTP/1.1 request over the keep-alive socket and reads the full response.
+pub fn HttpConn.request(
+    mut c: HttpConn,
+    method: [u8],
+    path: [u8],
+    bearer: [u8],
+    body: [u8],
+) -> HttpResponse needs { std.sys.Net } fails { Problem } {
+    c.tx.clear()
+    c.tx.push_bytes(method)
+    c.tx.push_byte(' ')
+    if c.base_path.len() > 0 {
+        c.tx.push_str(c.base_path)
+    }
+    c.tx.push_bytes(path)
+    c.tx.push_bytes(b" HTTP/1.1\r\nHost: ")
+    c.tx.push_str(c.host_header)
+    c.tx.push_bytes(b"\r\nConnection: keep-alive\r\n")
+    if bearer.len() > 0 {
+        c.tx.push_bytes(b"x-amz-sso_bearer_token: ")
+        c.tx.push_bytes(bearer)
+        c.tx.push_bytes(b"\r\n")
+    }
+    if body.len() > 0 {
+        c.tx.push_bytes(b"Content-Type: application/json\r\nContent-Length: ")
+        c.tx.push_u64(body.len())
+        c.tx.push_bytes(b"\r\n\r\n")
+        c.tx.push_bytes(body)
+    } else {
+        c.tx.push_bytes(b"\r\n")
+    }
+    try { std.sys.Net.send(c.fd, c.tx)? } catch {
+        std.sys.IoError { .. } => fail problem(.HttpError, "HTTP write failed")
+    }
+
+    c.rx.clear()
+    let header_end: u64 = 0
+    loop {
+        if find_crlf2(c.rx) is .Some(at) {
+            header_end = at
+            break
+        }
+        let got = try { std.sys.Net.recv_upto(c.fd, mut c.rx, 8192)? } catch {
+            std.sys.IoError { .. } => fail problem(.HttpError, "HTTP read failed")
+        }
+        if got == 0 {
+            fail problem(.HttpError, "Unexpected EOF reading HTTP headers")
+        }
+    }
+
+    // Parse status line & headers.
+    let hdr = c.rx.view_of()[0..header_end]
+    let first_nl = std.bytes.find_byte(hdr, 0, hdr.len(), '\n')
+    let status_line = if first_nl > 0 && hdr[first_nl - 1] == '\r' { hdr[0..first_nl - 1] } else { hdr[0..first_nl] }
+    let sp1 = std.bytes.find_byte(status_line, 0, status_line.len(), ' ')
+    if sp1 + 4 > status_line.len() {
+        fail problem(.HttpError, "Malformed HTTP status line")
+    }
+    let .Some(status_u64) = parse_u64_ascii(status_line[sp1 + 1..sp1 + 4]) else {
+        fail problem(.HttpError, "Malformed HTTP status code")
+    }
+    let status = status_u64.to_u16()
+
+    let content_length: Option<u64> = .None
+    let is_chunked = false
+    let error_type = ""
+    let request_id = ""
+    let pos = if first_nl < hdr.len() { first_nl + 1 } else { hdr.len() }
+    while pos < hdr.len() {
+        let nl = std.bytes.find_byte(hdr, pos, hdr.len(), '\n')
+        let lend = if nl > pos && hdr[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line = hdr[pos..lend]
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon < line.len() {
+            let hname = line[0..colon]
+            let hval = trim_ini_bytes(line[colon + 1..line.len()])
+            if eq_ascii_ci(hname, b"content-length") {
+                content_length = parse_u64_ascii(hval)
+            } else if eq_ascii_ci(hname, b"transfer-encoding") {
+                if eq_ascii_ci(hval, b"chunked") { is_chunked = true }
+            } else if eq_ascii_ci(hname, b"x-amzn-errortype") {
+                error_type = std.text.from_utf8_lossy(hval)
+            } else if eq_ascii_ci(hname, b"x-amzn-requestid") || eq_ascii_ci(hname, b"x-amz-request-id") {
+                request_id = std.text.from_utf8_lossy(hval)
+            }
+        }
+        if nl >= hdr.len() { break }
+        pos = nl + 1
+    }
+
+    let body_start = header_end + 4
+    let out_body = std.bytes.Bytes.with_capacity(256)
+    if content_length is .Some(clen) {
+        let needed = body_start + clen
+        while c.rx.len() < needed {
+            let spare = needed - c.rx.len()
+            let ask = if spare < 8192 { 8192 } else { spare }
+            let got = try { std.sys.Net.recv_upto(c.fd, mut c.rx, ask)? } catch {
+                std.sys.IoError { .. } => fail problem(.HttpError, "HTTP body read failed")
+            }
+            if got == 0 { fail problem(.HttpError, "Unexpected EOF reading HTTP body") }
+        }
+        out_body.push_bytes(c.rx.view_of()[body_start..needed])
+    } else if is_chunked {
+        let cursor = body_start
+        loop {
+            let line_end: u64 = 0
+            loop {
+                let raw = c.rx.view_of()
+                let cr = std.bytes.find_byte(raw, cursor, raw.len(), '\r')
+                if cr + 1 < raw.len() && raw[cr + 1] == '\n' {
+                    line_end = cr
+                    break
+                }
+                let got = try { std.sys.Net.recv_upto(c.fd, mut c.rx, 8192)? } catch {
+                    std.sys.IoError { .. } => fail problem(.HttpError, "HTTP chunk read failed")
+                }
+                if got == 0 { fail problem(.HttpError, "Unexpected EOF reading HTTP chunk size") }
+            }
+            let size_line = c.rx.view_of()[cursor..line_end]
+            let semi = std.bytes.find_byte(size_line, 0, size_line.len(), ';')
+            let .Some(chunk_len) = parse_hex_u64_ascii(size_line[0..semi]) else {
+                fail problem(.HttpError, "Malformed HTTP chunk size")
+            }
+            cursor = line_end + 2
+            let needed = cursor + chunk_len + 2
+            while c.rx.len() < needed {
+                let got = try { std.sys.Net.recv_upto(c.fd, mut c.rx, 8192)? } catch {
+                    std.sys.IoError { .. } => fail problem(.HttpError, "HTTP chunk body read failed")
+                }
+                if got == 0 { fail problem(.HttpError, "Unexpected EOF reading HTTP chunk body") }
+            }
+            if chunk_len == 0 { break }
+            out_body.push_bytes(c.rx.view_of()[cursor..cursor + chunk_len])
+            cursor = needed
+        }
+    }
+
+    HttpResponse { status, body: out_body, error_type, request_id }
+}
+
+/// Appends percent-encoded query parameter bytes into `out`.
+priv fn push_url_encoded(mut out: std.bytes.Bytes, s: [u8]) {
+    let hex: [u8; 16] = b"0123456789ABCDEF"
+    for i in 0..s.len() {
+        let b = s[i]
+        let unreserved = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z')
+            || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.' || b == '~'
+        if unreserved {
+            out.push_byte(b)
+        } else {
+            out.push_byte('%')
+            out.push_byte(hex[(b >> 4).to_u64()])
+            out.push_byte(hex[(b & 0x0f).to_u64()])
+        }
+    }
+}
+
+/// Appends a JSON-escaped string literal (`"..."`) into `out`.
+priv fn push_json_str(mut out: std.bytes.Bytes, s: [u8]) {
+    out.push_byte('"')
+    for i in 0..s.len() {
+        let b = s[i]
+        if b == '"' {
+            out.push_bytes(b"\\\"")
+        } else if b == '\\' {
+            out.push_bytes(b"\\\\")
+        } else {
+            out.push_byte(b)
+        }
+    }
+    out.push_byte('"')
+}
+
+priv fn extract_service_error(resp: HttpResponse) -> Problem {
+    let code_bytes: [u8] = if resp.error_type.len() > 0 {
+        normalize_error_code_bytes(resp.error_type)
+    } else {
+        b"Unknown"
+    }
+    let code = std.text.from_utf8_lossy(code_bytes)
+    if code == "Unknown" && resp.body.len() > 0 {
+        let kb = std.bytes.Bytes.with_capacity(32)
+        let vb = std.bytes.Bytes.with_capacity(64)
+        let pull = std.json.Pull.new(resp.body)
+        let parsed = try {
+            if pull.peek_kind()? is .Object {
+                pull.enter_object()?
+                while pull.next_field_key_bytes(mut kb)? is .Some(k) {
+                    if (eq_ascii_ci(k, b"code") || std.bytes.eq(k, b"__type") || std.bytes.eq(k, b"error"))
+                        && pull.peek_kind()? is .Str
+                    {
+                        let v = pull.read_str_bytes(mut vb)?
+                        code = std.text.from_utf8_lossy(normalize_error_code_bytes(v))
+                        break
+                    } else {
+                        pull.skip_value()?
+                    }
+                }
+            }
+            true
+        } catch {
+            std.json.Bad { .. } => false
+        }
+        let _ = parsed
+    }
+    let kind_label = if is_throttling_code(code) { "throttled" } else { "error" }
+    problem_code(.ServiceError, code, "SSO service $kind_label HTTP ${resp.status} ($code)")
+}
+
+/// Parses `federation/credentials` JSON bytes directly via streaming `std.json.Pull`.
+pub fn parse_role_credentials_json(body: [u8]) -> RoleCredentials fails { Problem } {
+    let kb = std.bytes.Bytes.with_capacity(32)
+    let pull = std.json.Pull.new(body)
+    let found = false
+    let akid = ""
+    let secret = ""
+    let token = ""
+    let exp_ms: i64 = 0
+    try {
+        pull.enter_object()?
+        while pull.next_field_key_bytes(mut kb)? is .Some(k) {
+            let is_rc = std.bytes.eq(k, b"roleCredentials")
+            if is_rc && pull.peek_kind()? is .Object {
+                found = true
+                pull.enter_object()?
+                while pull.next_field_key_bytes(mut kb)? is .Some(ck) {
+                    let tag: u8 = if std.bytes.eq(ck, b"accessKeyId") { 1 }
+                        else if std.bytes.eq(ck, b"secretAccessKey") { 2 }
+                        else if std.bytes.eq(ck, b"sessionToken") { 3 }
+                        else if std.bytes.eq(ck, b"expiration") { 4 }
+                        else { 0 }
+                    if tag == 1 && pull.peek_kind()? is .Str {
+                        akid = pull.read_str()?
+                    } else if tag == 2 && pull.peek_kind()? is .Str {
+                        secret = pull.read_str()?
+                    } else if tag == 3 && pull.peek_kind()? is .Str {
+                        token = pull.read_str()?
+                    } else if tag == 4 && pull.peek_kind()? is .Number {
+                        exp_ms = pull.read_i64()?
+                    } else {
+                        pull.skip_value()?
+                    }
+                }
+            } else {
+                pull.skip_value()?
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid SSO roleCredentials JSON")
+    }
+    if !found {
+        fail problem(.NoCredentials, "No roleCredentials returned")
+    }
+    RoleCredentials {
+        access_key_id: akid
+        secret_access_key: secret
+        session_token: token
+        expiration_ms: exp_ms
+    }
+}
+
+/// Runs AWS SSO OIDC `POST /client/register` + `POST /device_authorization` over `conn`.
+pub fn start_sso_login(mut conn: HttpConn, start_url: str) -> SsoLoginInfo needs { std.sys.Net } fails { Problem } {
+    let reg_resp = conn.request(b"POST", b"/client/register", b"", b"{\"clientName\":\"awsesh\",\"clientType\":\"public\"}")?
+    if reg_resp.status < 200 || reg_resp.status >= 300 {
+        fail extract_service_error(reg_resp)
+    }
+    let kb = std.bytes.Bytes.with_capacity(32)
+    let client_id = ""
+    let client_secret = ""
+    let p1 = std.json.Pull.new(reg_resp.body)
+    try {
+        p1.enter_object()?
+        while p1.next_field_key_bytes(mut kb)? is .Some(k) {
+            let tag: u8 = if std.bytes.eq(k, b"clientId") { 1 }
+                else if std.bytes.eq(k, b"clientSecret") { 2 }
+                else { 0 }
+            if tag == 1 && p1.peek_kind()? is .Str {
+                client_id = p1.read_str()?
+            } else if tag == 2 && p1.peek_kind()? is .Str {
+                client_secret = p1.read_str()?
+            } else {
+                p1.skip_value()?
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid client/register JSON")
+    }
+
+    let req_body = std.bytes.Bytes.with_capacity(256)
+    req_body.push_bytes(b"{\"clientId\":")
+    push_json_str(mut req_body, client_id)
+    req_body.push_bytes(b",\"clientSecret\":")
+    push_json_str(mut req_body, client_secret)
+    req_body.push_bytes(b",\"startUrl\":")
+    push_json_str(mut req_body, start_url)
+    req_body.push_byte('}')
+
+    let dev_resp = conn.request(b"POST", b"/device_authorization", b"", req_body)?
+    if dev_resp.status < 200 || dev_resp.status >= 300 {
+        fail extract_service_error(dev_resp)
+    }
+    let verification_uri = ""
+    let verification_uri_complete = ""
+    let user_code = ""
+    let device_code = ""
+    let interval: i64 = 5
+    let expires_in: i64 = 600
+    let p2 = std.json.Pull.new(dev_resp.body)
+    try {
+        p2.enter_object()?
+        while p2.next_field_key_bytes(mut kb)? is .Some(k) {
+            let tag: u8 = if std.bytes.eq(k, b"verificationUri") { 1 }
+                else if std.bytes.eq(k, b"verificationUriComplete") { 2 }
+                else if std.bytes.eq(k, b"userCode") { 3 }
+                else if std.bytes.eq(k, b"deviceCode") { 4 }
+                else if std.bytes.eq(k, b"interval") { 5 }
+                else if std.bytes.eq(k, b"expiresIn") { 6 }
+                else { 0 }
+            if tag == 1 && p2.peek_kind()? is .Str {
+                verification_uri = p2.read_str()?
+            } else if tag == 2 && p2.peek_kind()? is .Str {
+                verification_uri_complete = p2.read_str()?
+            } else if tag == 3 && p2.peek_kind()? is .Str {
+                user_code = p2.read_str()?
+            } else if tag == 4 && p2.peek_kind()? is .Str {
+                device_code = p2.read_str()?
+            } else if tag == 5 && p2.peek_kind()? is .Number {
+                interval = p2.read_i64()?
+            } else if tag == 6 && p2.peek_kind()? is .Number {
+                expires_in = p2.read_i64()?
+            } else {
+                p2.skip_value()?
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid device_authorization JSON")
+    }
+    SsoLoginInfo {
+        verification_uri
+        verification_uri_complete
+        user_code
+        device_code
+        interval
+        client_id
+        client_secret
+        expires_in
+        start_url: start_url.clone()
+    }
+}
+
+/// Polls `POST /token` once; returns `.None` on pending/slow_down and fails `DeviceCodeExpired` on expired token.
+pub fn poll_for_token(mut conn: HttpConn, info: SsoLoginInfo) -> Option<TokenResult> needs { std.sys.Net } fails { Problem } {
+    let req_body = std.bytes.Bytes.with_capacity(256)
+    req_body.push_bytes(b"{\"clientId\":")
+    push_json_str(mut req_body, info.client_id)
+    req_body.push_bytes(b",\"clientSecret\":")
+    push_json_str(mut req_body, info.client_secret)
+    req_body.push_bytes(b",\"grantType\":\"urn:ietf:params:oauth:grant-type:device_code\",\"deviceCode\":")
+    push_json_str(mut req_body, info.device_code)
+    req_body.push_byte('}')
+
+    let resp = conn.request(b"POST", b"/token", b"", req_body)?
+    if resp.status < 200 || resp.status >= 300 {
+        let err = extract_service_error(resp)
+        if is_pending_code(err.code) { return .None }
+        if is_expired_code(err.code) { fail problem(.DeviceCodeExpired, "Device code expired - please try again") }
+        fail err
+    }
+    let kb = std.bytes.Bytes.with_capacity(32)
+    let token = ""
+    let expires_in: i64 = 28800
+    let p = std.json.Pull.new(resp.body)
+    try {
+        p.enter_object()?
+        while p.next_field_key_bytes(mut kb)? is .Some(k) {
+            let tag: u8 = if std.bytes.eq(k, b"accessToken") { 1 }
+                else if std.bytes.eq(k, b"expiresIn") { 2 }
+                else { 0 }
+            if tag == 1 && p.peek_kind()? is .Str {
+                token = p.read_str()?
+            } else if tag == 2 && p.peek_kind()? is .Number {
+                expires_in = p.read_i64()?
+            } else {
+                p.skip_value()?
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid token response JSON")
+    }
+    if token.is_empty() { return .None }
+    .Some(TokenResult { token, expires_in })
+}
+
+/// Paginates `GET /assignment/accounts` using streaming `Pull`.
+pub fn list_accounts(mut conn: HttpConn, access_token: str) -> Vec<SsoAccount> needs { std.sys.Net } fails { Problem } {
+    let accounts: Vec<SsoAccount> = Vec.with_capacity(32)
+    let kb = std.bytes.Bytes.with_capacity(32)
+    let path_buf = std.bytes.Bytes.with_capacity(128)
+    let next_token = ""
+    loop {
+        path_buf.clear()
+        path_buf.push_bytes(b"/assignment/accounts")
+        if !next_token.is_empty() {
+            path_buf.push_bytes(b"?next_token=")
+            push_url_encoded(mut path_buf, next_token)
+        }
+        let resp = conn.request(b"GET", path_buf, access_token, b"")?
+        if resp.status < 200 || resp.status >= 300 {
+            fail extract_service_error(resp)
+        }
+        next_token = ""
+        let p = std.json.Pull.new(resp.body)
+        try {
+            p.enter_object()?
+            while p.next_field_key_bytes(mut kb)? is .Some(k) {
+                let tag: u8 = if std.bytes.eq(k, b"accountList") { 1 }
+                    else if std.bytes.eq(k, b"nextToken") { 2 }
+                    else { 0 }
+                if tag == 1 && p.peek_kind()? is .Array {
+                    p.enter_array()?
+                    while p.next_elem_kind()? is .Some(ek) {
+                        if ek is .Object {
+                            p.enter_object()?
+                            let aid = ""
+                            let aname = ""
+                            while p.next_field_key_bytes(mut kb)? is .Some(ak) {
+                                let atag: u8 = if std.bytes.eq(ak, b"accountId") { 1 }
+                                    else if std.bytes.eq(ak, b"accountName") { 2 }
+                                    else { 0 }
+                                if atag == 1 && p.peek_kind()? is .Str {
+                                    aid = p.read_str()?
+                                } else if atag == 2 && p.peek_kind()? is .Str {
+                                    aname = p.read_str()?
+                                } else {
+                                    p.skip_value()?
+                                }
+                            }
+                            accounts.push(SsoAccount { account_id: aid, name: aname })
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                } else if tag == 2 && p.peek_kind()? is .Str {
+                    next_token = p.read_str()?
+                } else {
+                    p.skip_value()?
+                }
+            }
+        } catch {
+            std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid assignment/accounts JSON")
+        }
+        if next_token.is_empty() { break }
+    }
+    accounts.sort_by { a, b => a.name.cmp(b.name) }
+    accounts
+}
+
+/// Paginates `GET /assignment/roles?account_id=...` using streaming `Pull`.
+pub fn list_account_roles(
+    mut conn: HttpConn,
+    access_token: str,
+    account_id: str,
+) -> Vec<str> needs { std.sys.Net } fails { Problem } {
+    let roles: Vec<str> = Vec.with_capacity(8)
+    let kb = std.bytes.Bytes.with_capacity(32)
+    let path_buf = std.bytes.Bytes.with_capacity(128)
+    let next_token = ""
+    loop {
+        path_buf.clear()
+        path_buf.push_bytes(b"/assignment/roles?account_id=")
+        push_url_encoded(mut path_buf, account_id)
+        if !next_token.is_empty() {
+            path_buf.push_bytes(b"&next_token=")
+            push_url_encoded(mut path_buf, next_token)
+        }
+        let resp = conn.request(b"GET", path_buf, access_token, b"")?
+        if resp.status < 200 || resp.status >= 300 {
+            fail extract_service_error(resp)
+        }
+        next_token = ""
+        let p = std.json.Pull.new(resp.body)
+        try {
+            p.enter_object()?
+            while p.next_field_key_bytes(mut kb)? is .Some(k) {
+                let tag: u8 = if std.bytes.eq(k, b"roleList") { 1 }
+                    else if std.bytes.eq(k, b"nextToken") { 2 }
+                    else { 0 }
+                if tag == 1 && p.peek_kind()? is .Array {
+                    p.enter_array()?
+                    while p.next_elem_kind()? is .Some(ek) {
+                        if ek is .Object {
+                            p.enter_object()?
+                            while p.next_field_key_bytes(mut kb)? is .Some(rk) {
+                                let is_rn = std.bytes.eq(rk, b"roleName")
+                                if is_rn && p.peek_kind()? is .Str {
+                                    let rname = p.read_str()?
+                                    if !rname.is_empty() { roles.push(move rname) }
+                                } else {
+                                    p.skip_value()?
+                                }
+                            }
+                        } else {
+                            p.skip_value()?
+                        }
+                    }
+                } else if tag == 2 && p.peek_kind()? is .Str {
+                    next_token = p.read_str()?
+                } else {
+                    p.skip_value()?
+                }
+            }
+        } catch {
+            std.json.Bad { .. } => fail problem(.InvalidJson, "Invalid assignment/roles JSON")
+        }
+        if next_token.is_empty() { break }
+    }
+    roles.sort()
+    roles
+}
+
+/// Fetches temporary STS credentials from `GET /federation/credentials`.
+pub fn get_role_credentials(
+    mut conn: HttpConn,
+    access_token: str,
+    account_id: str,
+    role_name: str,
+) -> RoleCredentials needs { std.sys.Net } fails { Problem } {
+    let path_buf = std.bytes.Bytes.with_capacity(128)
+    path_buf.push_bytes(b"/federation/credentials?account_id=")
+    push_url_encoded(mut path_buf, account_id)
+    path_buf.push_bytes(b"&role_name=")
+    push_url_encoded(mut path_buf, role_name)
+    let resp = conn.request(b"GET", path_buf, access_token, b"")?
+    if resp.status < 200 || resp.status >= 300 {
+        fail extract_service_error(resp)
+    }
+    parse_role_credentials_json(resp.body)?
+}
+
+@inline(always)
+@overflow(wrap)
+priv fn fnv1a_into(bs: [u8], h0: u64) -> u64 {
+    let h = h0
+    let n = bs.len()
+    let i: u64 = 0
+    while i < n {
+        h = (h ^ bs[i].to_u64()) * 1099511628211u64
+        i += 1
+    }
+    h
+}
+
+/// Builds a synthetic 50-profile `~/.aws/credentials` fixture for INI parity benchmarks.
+pub fn make_ini_fixture(profile_count: u64) -> std.bytes.Bytes {
+    let buf = std.bytes.Bytes.with_capacity(profile_count * 180)
+    buf.push_bytes(b"# Managed by awsesh benchmark\n")
+    for i in 0..profile_count {
+        buf.push_bytes(b"[org-profile-")
+        buf.push_u64(i)
+        buf.push_bytes(b"] ; team account\naws_access_key_id = ASIAEXAMPLEKEY0000")
+        buf.push_u64(i)
+        buf.push_bytes(b"\naws_secret_access_key = secret-example-value-0000000000000000")
+        buf.push_u64(i)
+        buf.push_bytes(b"\naws_session_token = IQoJb3JpZ2luX2VjEL//////////wEaCWV1LW5vcnRoLTE=")
+        buf.push_u64(i)
+        buf.push_bytes(b"\nregion = eu-north-1\n\n")
+    }
+    buf
+}
+
+priv fn bench_ini(iters: u64) -> (u64, u64) fails { Problem } {
+    let fixture = make_ini_fixture(50)
+    let config = b"[profile other-team]\nregion = us-east-1\n[profile 'prod-locked']\nregion = eu-west-1\n"
+    let spans: Vec<IniSectionSpan> = Vec.with_capacity(64)
+    let out = std.bytes.Bytes.with_capacity(fixture.len() + 256)
+    let checksum: u64 = 14695981039346656037u64
+    for _ in 0..iters {
+        validate_profile_bytes(
+            b"org-profile-25",
+            b"ASIARENEWED000000025",
+            b"renewed-secret-key-0000000000000000000025",
+            b"IQoJb3JpZ2luX2VjEL//////////RENEWEDTOKEN25",
+            b"eu-north-1",
+        )?
+        check_profile_collision_bytes(fixture, config, b"org-profile-25", true, mut spans)?
+        replace_single_profile_into(
+            fixture,
+            b"org-profile-25",
+            b"ASIARENEWED000000025",
+            b"renewed-secret-key-0000000000000000000025",
+            b"IQoJb3JpZ2luX2VjEL//////////RENEWEDTOKEN25",
+            b"eu-north-1",
+            false,
+            mut spans,
+            mut out,
+        )
+        checksum = fnv1a_into(out, checksum)
+    }
+    (out.len(), checksum)
+}
+
+priv fn bench_sso_loopback(url: str, iters: u64) -> (u64, u64) needs { std.sys.Net } fails { Problem } {
+    let conn = HttpConn.connect(url)?
+    defer HttpConn.close(move conn)
+    let checksum: u64 = 14695981039346656037u64
+    let calls: u64 = 0
+    for _ in 0..iters {
+        let login = start_sso_login(mut conn, "https://example.awsapps.com/start")?
+        let tok_opt = poll_for_token(mut conn, login)?
+        let .Some(tok) = tok_opt else {
+            fail problem(.ServiceError, "Expected token from mock SSO server")
+        }
+        let accts = list_accounts(mut conn, tok.token)?
+        if accts.len() == 0 { fail problem(.ServiceError, "No accounts returned") }
+        let roles = list_account_roles(mut conn, tok.token, accts[0].account_id)?
+        if roles.len() == 0 { fail problem(.ServiceError, "No roles returned") }
+        let creds = get_role_credentials(mut conn, tok.token, accts[0].account_id, roles[0])?
+        checksum = fnv1a_into(tok.token, checksum)
+        checksum = fnv1a_into(accts[0].name, checksum)
+        checksum = fnv1a_into(roles[0], checksum)
+        checksum = fnv1a_into(creds.access_key_id, checksum)
+        checksum = fnv1a_into(creds.session_token, checksum)
+        calls += 6
+    }
+    (calls, checksum)
+}
+
+priv fn write_line(line: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1)
+    out.push_str(line)
+    out.push_byte('\n')
+    let ok = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("warning: failed to write output")
+    }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 1 {
+        std.sys.Stdio.eprintln("Usage: sesh-sso <bench-ini [iters] | bench-sso <http://host:port> [iters] | endpoint <region> <oidc|portal> | ini-list <file>>")
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "bench-ini" {
+        let iters: u64 = if args.len() >= 2 {
+            try { std.num.parse_u64(args[1])? } catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid iters"); return 2 }
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("Invalid iters"); return 2 }
+            }
+        } else { 2000 }
+        let (bytes_len, hash) = try { bench_ini(iters)? } catch {
+            Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        let hex = ""
+        std.text.push_hex_u64(mut hex, hash, 16)
+        write_line("iters=$iters bytes=$bytes_len checksum=$hex")
+        return 0
+    }
+    if cmd == "bench-sso" {
+        if args.len() < 2 {
+            std.sys.Stdio.eprintln("Usage: sesh-sso bench-sso <http://127.0.0.1:PORT> [iters]")
+            return 2
+        }
+        let iters: u64 = if args.len() >= 3 {
+            try { std.num.parse_u64(args[2])? } catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid iters"); return 2 }
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("Invalid iters"); return 2 }
+            }
+        } else { 100 }
+        let (calls, hash) = try { bench_sso_loopback(args[1], iters)? } catch {
+            Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        let hex = ""
+        std.text.push_hex_u64(mut hex, hash, 16)
+        write_line("iters=$iters requests=$calls checksum=$hex")
+        return 0
+    }
+    if cmd == "endpoint" && args.len() >= 3 {
+        let svc: Service = if args[2] == "oidc" { .Oidc } else { .Portal }
+        let ep = try { resolve_endpoint_url(args[1], svc, EndpointFlags {}, b"")? } catch {
+            Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        write_line(ep)
+        return 0
+    }
+    if cmd == "dashboard-url" && args.len() >= 2 {
+        write_line(dashboard_url(args[1]))
+        return 0
+    }
+    if cmd == "account-url" && args.len() >= 4 {
+        write_line(account_url(args[1], args[2], args[3]))
+        return 0
+    }
+    if cmd == "check-expiry" && args.len() >= 3 {
+        let now_ms = try { std.num.parse_i64(args[2])? } catch {
+            std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid now_ms"); return 2 }
+            std.Overflow { .. } => { std.sys.Stdio.eprintln("Invalid now_ms"); return 2 }
+        }
+        if is_expiration_active(args[1], now_ms) {
+            write_line("active")
+            return 0
+        }
+        write_line("expired")
+        return 1
+    }
+    if cmd == "ini-list" && args.len() >= 2 {
+        let bytes = try { std.sys.Fs.read(args[1])? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Unable to read file"); return 1 }
+        }
+        let names = list_profiles_bytes(bytes)
+        write_line(std.text.join(names, "\n"))
+        return 0
+    }
+    std.sys.Stdio.eprintln("Unknown command: $cmd")
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args.view_of())
+}

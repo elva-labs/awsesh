@@ -1,0 +1,4 @@
+Package {
+    name: "sesh_sso"
+    entry: "sesh_sso.main"
+}

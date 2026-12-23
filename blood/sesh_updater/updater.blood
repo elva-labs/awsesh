@@ -1,0 +1,992 @@
+namespace sesh_updater
+
+pub const MACOS_ASSET: str = "awsesh-desktop-darwin-arm64.zip"
+pub const WINDOWS_ASSET: str = "awsesh-desktop-win32-x64.zip"
+pub const SCOOP_COMMAND: str = "scoop update awsesh-desktop"
+pub const RELEASES_URL: str = "https://github.com/elva-labs/awsesh/releases"
+pub const INVALID_VERSION_MSG: str = "Expected a MAJOR.MINOR.PATCH or MAJOR.MINOR.PATCH-beta.N version"
+
+/// Structured error categories matching `packages/desktop/src/updater_release.rs`.
+@derive(std.Json, Copy, Eq, Show)
+pub enum Fault {
+    InvalidVersion
+    InvalidAsset
+    InvalidMetadata
+    InvalidReleaseList
+    MissingChecksum
+    ChecksumMismatch
+    EmptyDownload
+    HttpError
+    Io
+    Usage
+}
+
+@derive(std.Json, Eq, Show)
+pub struct Problem {
+    pub kind: Fault = .InvalidMetadata
+    pub message: str
+}
+
+@cold
+pub fn problem(kind: Fault, message: str) -> Problem {
+    Problem { kind, message: message.clone() }
+}
+
+/// Byte spans for `MAJOR.MINOR.PATCH[-beta.N]` inside a caller-owned `[u8]` slice (36 bytes, fits in one cache line, 0 heap allocs).
+@derive(Copy, Eq)
+pub struct VersionSpan {
+    pub major_s: u32
+    pub major_e: u32
+    pub minor_s: u32
+    pub minor_e: u32
+    pub patch_s: u32
+    pub patch_e: u32
+    pub beta_s: u32
+    pub beta_e: u32
+    pub is_beta: bool
+}
+
+/// Update check result matching `updater_release::Check`.
+@derive(std.Json, Eq, Show)
+pub struct CheckResult {
+    pub supported: bool
+    pub available: bool
+    pub has_version: bool
+    pub version: str
+    pub url: str
+    pub command: str
+}
+
+/// Reusable scratch buffers for zero-steady-state-allocation release checking.
+pub struct UpdaterScratch {
+    pub key_buf: std.bytes.Bytes
+    pub val_buf: std.bytes.Bytes
+    pub tag_buf: std.bytes.Bytes
+    pub best_tag: std.bytes.Bytes
+}
+
+pub fn UpdaterScratch.new() -> UpdaterScratch {
+    UpdaterScratch {
+        key_buf: std.bytes.Bytes.with_capacity(64)
+        val_buf: std.bytes.Bytes.with_capacity(128)
+        tag_buf: std.bytes.Bytes.with_capacity(64)
+        best_tag: std.bytes.Bytes.with_capacity(64)
+    }
+}
+
+@inline(always)
+priv fn is_valid_decimal(raw: [u8], s: u64, e: u64) -> bool {
+    if s >= e { return false }
+    if e - s > 1 && raw[s] == '0' { return false }
+    let i = s
+    while i < e {
+        let b = raw[i]
+        if b < '0' || b > '9' { return false }
+        i += 1
+    }
+    true
+}
+
+/// Arbitrary-precision decimal comparison (exact parity with `updater_release::Decimal::cmp`).
+@inline(always)
+priv fn cmp_decimal(a: [u8], a_s: u64, a_e: u64, b: [u8], b_s: u64, b_e: u64) -> i8 {
+    let al = a_e - a_s
+    let bl = b_e - b_s
+    if al < bl { return -1i8 }
+    if al > bl { return 1i8 }
+    let i: u64 = 0
+    while i < al {
+        let ca = a[a_s + i]
+        let cb = b[b_s + i]
+        if ca < cb { return -1i8 }
+        if ca > cb { return 1i8 }
+        i += 1
+    }
+    0i8
+}
+
+/// Parses `MAJOR.MINOR.PATCH` or `MAJOR.MINOR.PATCH-beta.N` with zero heap allocations.
+@inline
+pub fn parse_version_span(raw: [u8]) -> Option<VersionSpan> {
+    let n = raw.len()
+    if n < 5 || n > 4096 { return .None }
+    let dash = std.bytes.find_byte(raw, 0, n, '-')
+    let base_end = dash
+    let is_beta = false
+    let beta_s: u64 = 0
+    let beta_e: u64 = 0
+    if dash < n {
+        if dash + 6 >= n { return .None }
+        if !std.bytes.eq(raw[dash..dash + 6], b"-beta.") { return .None }
+        beta_s = dash + 6
+        beta_e = n
+        if !is_valid_decimal(raw, beta_s, beta_e) { return .None }
+        is_beta = true
+    }
+    let dot1 = std.bytes.find_byte(raw, 0, base_end, '.')
+    if dot1 >= base_end { return .None }
+    let dot2 = std.bytes.find_byte(raw, dot1 + 1, base_end, '.')
+    if dot2 >= base_end { return .None }
+    // Must not have a third dot.
+    if std.bytes.find_byte(raw, dot2 + 1, base_end, '.') < base_end { return .None }
+    if !is_valid_decimal(raw, 0, dot1)
+        || !is_valid_decimal(raw, dot1 + 1, dot2)
+        || !is_valid_decimal(raw, dot2 + 1, base_end)
+    {
+        return .None
+    }
+    .Some(VersionSpan {
+        major_s: 0u32
+        major_e: dot1.to_u32()
+        minor_s: (dot1 + 1).to_u32()
+        minor_e: dot2.to_u32()
+        patch_s: (dot2 + 1).to_u32()
+        patch_e: base_end.to_u32()
+        beta_s: beta_s.to_u32()
+        beta_e: beta_e.to_u32()
+        is_beta
+    })
+}
+
+/// Compares two parsed versions: returns -1, 0, or 1 (Stable > Beta for equal MAJOR.MINOR.PATCH).
+@inline
+pub fn cmp_version_spans(a_raw: [u8], a: VersionSpan, b_raw: [u8], b: VersionSpan) -> i8 {
+    let c0 = cmp_decimal(a_raw, a.major_s.to_u64(), a.major_e.to_u64(), b_raw, b.major_s.to_u64(), b.major_e.to_u64())
+    if c0 != 0i8 { return c0 }
+    let c1 = cmp_decimal(a_raw, a.minor_s.to_u64(), a.minor_e.to_u64(), b_raw, b.minor_s.to_u64(), b.minor_e.to_u64())
+    if c1 != 0i8 { return c1 }
+    let c2 = cmp_decimal(a_raw, a.patch_s.to_u64(), a.patch_e.to_u64(), b_raw, b.patch_s.to_u64(), b.patch_e.to_u64())
+    if c2 != 0i8 { return c2 }
+    if a.is_beta && !b.is_beta { return -1i8 }
+    if !a.is_beta && b.is_beta { return 1i8 }
+    if a.is_beta && b.is_beta {
+        return cmp_decimal(a_raw, a.beta_s.to_u64(), a.beta_e.to_u64(), b_raw, b.beta_s.to_u64(), b.beta_e.to_u64())
+    }
+    0i8
+}
+
+/// Validates a version byte slice (0 heap allocs on valid inputs).
+pub fn validate_version_bytes(raw: [u8]) fails { Problem } {
+    if parse_version_span(raw) is .None {
+        fail problem(.InvalidVersion, INVALID_VERSION_MSG)
+    }
+}
+
+/// Compares two version byte slices: -1 if a < b, 0 if a == b, 1 if a > b (0 heap allocs on valid inputs).
+pub fn compare_versions_bytes(a: [u8], b: [u8]) -> i8 fails { Problem } {
+    let .Some(va) = parse_version_span(a) else {
+        fail problem(.InvalidVersion, INVALID_VERSION_MSG)
+    }
+    let .Some(vb) = parse_version_span(b) else {
+        fail problem(.InvalidVersion, INVALID_VERSION_MSG)
+    }
+    cmp_version_spans(a, va, b, vb)
+}
+
+/// Maps `(os, arch)` to the packaged desktop release asset name.
+pub fn desktop_asset_for_target(os: [u8], arch: [u8]) -> Option<str> {
+    if std.bytes.eq(os, b"macos") && std.bytes.eq(arch, b"aarch64") {
+        return .Some(MACOS_ASSET)
+    }
+    if std.bytes.eq(os, b"windows") && std.bytes.eq(arch, b"x86_64") {
+        return .Some(WINDOWS_ASSET)
+    }
+    .None
+}
+
+@inline
+pub fn is_valid_desktop_asset(asset: [u8]) -> bool {
+    std.bytes.eq(asset, MACOS_ASSET) || std.bytes.eq(asset, WINDOWS_ASSET)
+}
+
+priv fn is_regular_file(path: str) -> bool needs { std.sys.Fs } {
+    let st = try { std.sys.Fs.stat(path)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    st.kind is .File
+}
+
+/// Returns true if the executable sits beside Scoop's manifest+install receipt files.
+pub fn scoop_managed(executable: str) -> bool needs { std.sys.Fs } {
+    let raw: [u8] = executable
+    let slash: u64 = raw.len()
+    let i: u64 = raw.len()
+    while i > 0 {
+        i -= 1
+        if raw[i] == '/' || raw[i] == '\\' {
+            slash = i
+            break
+        }
+    }
+    if slash >= raw.len() { return false }
+    let dir = executable[0..slash]
+    let p1 = is_regular_file("${dir}/scoop-manifest.json") && is_regular_file("${dir}/scoop-install.json")
+    if p1 { return true }
+    is_regular_file("${dir}/manifest.json") && is_regular_file("${dir}/install.json")
+}
+
+/// Streaming zero-DOM stable release checker (`release.json`).
+/// Writes the matched version bytes into `scratch.best_tag` (0 steady-state heap allocs).
+pub fn check_stable_release_into(
+    json: [u8],
+    current: [u8],
+    mut scratch: UpdaterScratch,
+) -> bool fails { Problem } {
+    let .Some(cur_span) = parse_version_span(current) else {
+        fail problem(.InvalidVersion, INVALID_VERSION_MSG)
+    }
+    scratch.best_tag.clear()
+    scratch.tag_buf.clear()
+    let has_version = false
+    let has_tag = false
+    let is_obj = false
+    let pull = std.json.Pull.new(json)
+    try {
+        if pull.peek_kind()? is .Object {
+            is_obj = true
+            pull.enter_object()?
+            while pull.next_field_key_bytes(mut scratch.key_buf)? is .Some(k) {
+                let tag: u8 = if std.bytes.eq(k, b"version") { 1 }
+                    else if std.bytes.eq(k, b"tag") { 2 }
+                    else { 0 }
+                if tag == 1 && pull.peek_kind()? is .Str {
+                    let v = pull.read_str_bytes(mut scratch.val_buf)?
+                    scratch.best_tag.clear()
+                    scratch.best_tag.push_bytes(v)
+                    has_version = true
+                } else if tag == 2 && pull.peek_kind()? is .Str {
+                    let t = pull.read_str_bytes(mut scratch.val_buf)?
+                    scratch.tag_buf.clear()
+                    scratch.tag_buf.push_bytes(t)
+                    has_tag = true
+                } else {
+                    pull.skip_value()?
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail problem(.InvalidMetadata, "Invalid release metadata")
+    }
+    if !is_obj || !has_version || !has_tag {
+        fail problem(.InvalidMetadata, "Invalid release metadata")
+    }
+    let ver_bytes = scratch.best_tag.view_of()
+    let .Some(ver_span) = parse_version_span(ver_bytes) else {
+        fail problem(.InvalidMetadata, "Invalid release metadata")
+    }
+    if ver_span.is_beta {
+        fail problem(.InvalidMetadata, "Invalid release metadata")
+    }
+    let tag_bytes = scratch.tag_buf.view_of()
+    if tag_bytes.len() != ver_bytes.len() + 1
+        || tag_bytes[0] != 'v'
+        || !std.bytes.eq(tag_bytes[1..tag_bytes.len()], ver_bytes)
+    {
+        fail problem(.InvalidMetadata, "Invalid release metadata")
+    }
+    cmp_version_spans(ver_bytes, ver_span, current, cur_span) > 0i8
+}
+
+/// Streaming zero-DOM GitHub `/releases?per_page=30` beta release selector.
+/// Writes the highest published release version having both `asset` and `SHA256SUMS` into `scratch.best_tag`.
+/// Returns `true` if `best_tag` is strictly greater than `current` (0 steady-state heap allocs).
+pub fn check_beta_releases_into(
+    json: [u8],
+    current: [u8],
+    asset: [u8],
+    mut scratch: UpdaterScratch,
+) -> bool fails { Problem } {
+    let .Some(cur_span) = parse_version_span(current) else {
+        fail problem(.InvalidVersion, INVALID_VERSION_MSG)
+    }
+    scratch.best_tag.clear()
+    let has_best = false
+    let best_span = cur_span
+    let is_arr = false
+    let pull = std.json.Pull.new(json)
+    try {
+        if pull.peek_kind()? is .Array {
+            is_arr = true
+            pull.enter_array()?
+            while pull.next_elem_kind()? is .Some(ek) {
+                if !(ek is .Object) {
+                    pull.skip_value()?
+                    continue
+                }
+                pull.enter_object()?
+                let is_draft = false
+                let has_tag = false
+                let has_asset = false
+                let has_sums = false
+                scratch.tag_buf.clear()
+                while pull.next_field_key_bytes(mut scratch.key_buf)? is .Some(k) {
+                    let ftag: u8 = if std.bytes.eq(k, b"draft") { 1 }
+                        else if std.bytes.eq(k, b"tag_name") { 2 }
+                        else if std.bytes.eq(k, b"assets") { 3 }
+                        else { 0 }
+                    if ftag == 1 && pull.peek_kind()? is .Bool {
+                        is_draft = pull.read_bool()?
+                    } else if ftag == 2 && pull.peek_kind()? is .Str {
+                        let tn = pull.read_str_bytes(mut scratch.val_buf)?
+                        if tn.len() > 1 && tn[0] == 'v' {
+                            scratch.tag_buf.clear()
+                            scratch.tag_buf.push_bytes(tn[1..tn.len()])
+                            has_tag = true
+                        }
+                    } else if ftag == 3 && pull.peek_kind()? is .Array {
+                        pull.enter_array()?
+                        while pull.next_elem_kind()? is .Some(aek) {
+                            if !(aek is .Object) {
+                                pull.skip_value()?
+                                continue
+                            }
+                            pull.enter_object()?
+                            while pull.next_field_key_bytes(mut scratch.key_buf)? is .Some(ak) {
+                                let is_name = std.bytes.eq(ak, b"name")
+                                if is_name && pull.peek_kind()? is .Str {
+                                    let nm = pull.read_str_bytes(mut scratch.val_buf)?
+                                    if std.bytes.eq(nm, asset) { has_asset = true }
+                                    else if std.bytes.eq(nm, b"SHA256SUMS") { has_sums = true }
+                                } else {
+                                    pull.skip_value()?
+                                }
+                            }
+                        }
+                    } else {
+                        pull.skip_value()?
+                    }
+                }
+                if !is_draft && has_tag && has_asset && has_sums {
+                    let cand = scratch.tag_buf.view_of()
+                    if parse_version_span(cand) is .Some(cspan) {
+                        let is_better = if !has_best {
+                            true
+                        } else {
+                            cmp_version_spans(cand, cspan, scratch.best_tag.view_of(), best_span) > 0i8
+                        }
+                        if is_better {
+                            scratch.best_tag.clear()
+                            scratch.best_tag.push_bytes(cand)
+                            best_span = cspan
+                            has_best = true
+                        }
+                    }
+                }
+            }
+        }
+    } catch {
+        std.json.Bad { .. } => fail problem(.InvalidReleaseList, "Invalid release list")
+    }
+    if !is_arr {
+        fail problem(.InvalidReleaseList, "Invalid release list")
+    }
+    if !has_best { return false }
+    cmp_version_spans(scratch.best_tag.view_of(), best_span, current, cur_span) > 0i8
+}
+
+/// High-level helper returning a `CheckResult` for either stable (`release.json`) or beta (`releases?per_page=30`).
+pub fn check_release_json(json: [u8], current: str, asset: str, scoop: bool) -> CheckResult fails { Problem } {
+    let .Some(cur_span) = parse_version_span(current) else {
+        fail problem(.InvalidVersion, INVALID_VERSION_MSG)
+    }
+    let scratch = UpdaterScratch.new()
+    let available = if cur_span.is_beta {
+        check_beta_releases_into(json, current, asset, mut scratch)?
+    } else {
+        check_stable_release_into(json, current, mut scratch)?
+    }
+    let cmd = if scoop { SCOOP_COMMAND } else { "" }
+    if scratch.best_tag.len() == 0 {
+        return CheckResult {
+            supported: true
+            available: false
+            has_version: false
+            version: ""
+            url: ""
+            command: cmd
+        }
+    }
+    let ver = try { std.text.from_utf8_slice(scratch.best_tag.view_of())? } catch {
+        std.Malformed { .. } => fail problem(.InvalidMetadata, "Invalid release metadata")
+    }
+    let url = "${RELEASES_URL}/tag/v${ver}"
+    CheckResult {
+        supported: true
+        available
+        has_version: true
+        version: ver
+        url
+        command: cmd
+    }
+}
+
+@inline(always)
+priv fn is_ascii_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\r' || b == '\n'
+}
+
+@inline(always)
+priv fn is_lower_hex(b: u8) -> bool {
+    (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f')
+}
+
+/// Zero-allocation parser for `SHA256SUMS`: finds the 64-byte lowercase hex digest matching `asset`.
+pub fn find_sha256sum_bytes(sums: [u8], asset: [u8]) -> Option<[u8]> from { sums } {
+    let n = sums.len()
+    let pos: u64 = 0
+    while pos < n {
+        let nl = std.bytes.find_byte(sums, pos, n, '\n')
+        let s = pos
+        let e = nl
+        while s < e && is_ascii_ws(sums[s]) { s += 1 }
+        while e > s && is_ascii_ws(sums[e - 1]) { e -= 1 }
+        // Line must be `<64 lowercase hex>  <asset>` (length == 66 + asset.len()).
+        if e - s == 66 + asset.len()
+            && sums[s + 64] == ' '
+            && sums[s + 65] == ' '
+            && std.bytes.eq(sums[s + 66..e], asset)
+        {
+            let ok = for i in 0..64 {
+                if !is_lower_hex(sums[s + i]) { break false }
+            } else {
+                true
+            }
+            if ok {
+                return .Some(sums[s..s + 64])
+            }
+        }
+        if nl >= n { break }
+        pos = nl + 1
+    }
+    .None
+}
+
+/// Encodes a 32-byte SHA-256 digest into 64 lowercase ASCII hex bytes (0 heap allocs).
+@inline
+pub fn encode_hex64(digest: [u8; 32], mut out: [u8; 64]) {
+    let hex: [u8; 16] = b"0123456789abcdef"
+    for i in 0..32 {
+        let b = digest[i]
+        out[i * 2] = hex[(b >> 4).to_u64()]
+        out[i * 2 + 1] = hex[(b & 0x0f).to_u64()]
+    }
+}
+
+/// Verifies `data` against a 64-byte lowercase SHA-256 hex digest using hardware-accelerated `std.crypto.sha256_into` (0 heap allocs).
+pub fn verify_sha256_bytes(data: [u8], expected_hex: [u8]) -> bool {
+    if expected_hex.len() != 64 { return false }
+    let digest: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(data, mut digest)
+    let actual: [u8; 64] = [0u8; 64]
+    encode_hex64(digest, mut actual)
+    std.bytes.eq(actual, expected_hex)
+}
+
+priv fn close_read_map(move m: std.ReadMap) {
+    let closed = try {
+        std.ReadMap.close(move m)?
+        true
+    } catch {
+        std.os.Errno { .. } => false
+    }
+    let _ = closed
+}
+
+/// Computes the 64-byte lowercase hex SHA-256 digest of a file via zero-copy `mmap_ro_os`.
+pub fn sha256_file_hex(path: str, mut out: [u8; 64]) needs { std.sys.Fs } fails { Problem } {
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { .. } => fail problem(.Io, "Unable to mmap file for SHA-256")
+    }
+    let digest: [u8; 32] = [0u8; 32]
+    std.crypto.sha256_into(map.view_of(), mut digest)
+    close_read_map(move map)
+    encode_hex64(digest, mut out)
+}
+
+/// Verifies a file on disk against an expected 64-byte lowercase SHA-256 hex digest via zero-copy `mmap_ro_os`.
+pub fn verify_sha256_file(path: str, expected_hex: [u8]) -> bool needs { std.sys.Fs } fails { Problem } {
+    if expected_hex.len() != 64 { return false }
+    let map = try { std.sys.Fs.mmap_ro_os(std.path.OsPath.from_str(path))? } catch {
+        std.sys.IoError { .. } => fail problem(.Io, "Unable to mmap file for SHA-256")
+    }
+    let ok = verify_sha256_bytes(map.view_of(), expected_hex)
+    close_read_map(move map)
+    ok
+}
+
+// --- Pure Blood streaming HTTP/1.1 keep-alive updater downloader (zero-copy hash-as-you-stream) ---
+
+priv struct ParsedUrl {
+    addr: std.sys.SocketAddr
+    host_header: str
+    base_path: str
+}
+
+priv fn parse_u64_ascii(b: [u8]) -> Option<u64> {
+    let s: u64 = 0
+    let e = b.len()
+    while s < e && is_ascii_ws(b[s]) { s += 1 }
+    while e > s && is_ascii_ws(b[e - 1]) { e -= 1 }
+    if s >= e { return .None }
+    let v: u64 = 0
+    let i = s
+    while i < e {
+        let c = b[i]
+        if c < '0' || c > '9' { return .None }
+        v = v * 10 + (c - '0').to_u64()
+        i += 1
+    }
+    .Some(v)
+}
+
+@inline
+priv fn eq_ascii_ci(a: [u8], b: [u8]) -> bool {
+    if a.len() != b.len() { return false }
+    let i: u64 = 0
+    let n = a.len()
+    while i < n {
+        let ca = if a[i] >= 'A' && a[i] <= 'Z' { a[i] + 32 } else { a[i] }
+        let cb = if b[i] >= 'A' && b[i] <= 'Z' { b[i] + 32 } else { b[i] }
+        if ca != cb { return false }
+        i += 1
+    }
+    true
+}
+
+@inline
+priv fn find_crlf2(b: [u8]) -> Option<u64> {
+    let n = b.len()
+    if n < 4 { return .None }
+    let pos: u64 = 0
+    while pos + 3 < n {
+        let cr = std.bytes.find_byte(b, pos, n - 3, '\r')
+        if cr >= n - 3 { return .None }
+        if b[cr + 1] == '\n' && b[cr + 2] == '\r' && b[cr + 3] == '\n' {
+            return .Some(cr)
+        }
+        pos = cr + 1
+    }
+    .None
+}
+
+priv fn parse_http_url(url: str) -> ParsedUrl fails { Problem } {
+    let raw: [u8] = url
+    if raw.len() < 8 || !std.bytes.eq(raw[0..7], b"http://") {
+        fail problem(.HttpError, "Expected http:// base URL")
+    }
+    let rest = raw[7..raw.len()]
+    let slash = std.bytes.find_byte(rest, 0, rest.len(), '/')
+    let authority = rest[0..slash]
+    let empty_bs: [u8] = b""
+    let bp_raw: [u8] = if slash < rest.len() { rest[slash..rest.len()] } else { empty_bs }
+    let colon = std.bytes.find_byte(authority, 0, authority.len(), ':')
+    let host = authority[0..colon]
+    let port: u16 = if colon < authority.len() {
+        let .Some(p) = parse_u64_ascii(authority[colon + 1..authority.len()]) else {
+            fail problem(.HttpError, "Invalid port in URL")
+        }
+        if p == 0 || p > 65535 { fail problem(.HttpError, "Port out of range") }
+        p.to_u16()
+    } else {
+        80u16
+    }
+    let addr = if std.bytes.eq(host, b"localhost") || std.bytes.eq(host, b"127.0.0.1") {
+        std.sys.SocketAddr.localhost(port)
+    } else {
+        let host_s = try { std.text.from_utf8_slice(host)? } catch {
+            std.Malformed { .. } => fail problem(.HttpError, "Invalid host")
+        }
+        try { std.sys.SocketAddr.parse_ip(host_s, port)? } catch {
+            std.Malformed { .. } => fail problem(.HttpError, "Unsupported non-IP HTTP host")
+        }
+    }
+    let host_header = try { std.text.from_utf8_slice(authority)? } catch {
+        std.Malformed { .. } => fail problem(.HttpError, "Invalid authority")
+    }
+    let bp_end = bp_raw.len()
+    while bp_end > 0 && bp_raw[bp_end - 1] == '/' { bp_end -= 1 }
+    let base_path = try { std.text.from_utf8_slice(bp_raw[0..bp_end])? } catch {
+        std.Malformed { .. } => fail problem(.HttpError, "Invalid base path")
+    }
+    ParsedUrl { addr, host_header, base_path }
+}
+
+@derive(Copy)
+priv struct HeaderInfo {
+    status: u16
+    content_length: u64
+    body_start: u64
+}
+
+priv fn send_get_and_read_headers(
+    fd: std.os.Fd,
+    host_header: str,
+    base_path: str,
+    path: [u8],
+    mut tx: std.bytes.Bytes,
+    mut rx: std.bytes.Bytes,
+) -> HeaderInfo needs { std.sys.Net } fails { Problem } {
+    tx.clear()
+    tx.push_bytes(b"GET ")
+    if base_path.len() > 0 { tx.push_str(base_path) }
+    tx.push_bytes(path)
+    tx.push_bytes(b" HTTP/1.1\r\nHost: ")
+    tx.push_str(host_header)
+    tx.push_bytes(b"\r\nUser-Agent: Sesh\r\nConnection: keep-alive\r\n\r\n")
+    try { std.sys.Net.send(fd, tx)? } catch {
+        std.sys.IoError { .. } => fail problem(.HttpError, "HTTP write failed")
+    }
+    rx.clear()
+    let header_end: u64 = 0
+    loop {
+        if find_crlf2(rx) is .Some(at) {
+            header_end = at
+            break
+        }
+        let got = try { std.sys.Net.recv_upto(fd, mut rx, 65536)? } catch {
+            std.sys.IoError { .. } => fail problem(.HttpError, "HTTP read failed")
+        }
+        if got == 0 { fail problem(.HttpError, "Unexpected EOF reading HTTP headers") }
+    }
+    let hdr = rx.view_of()[0..header_end]
+    let first_nl = std.bytes.find_byte(hdr, 0, hdr.len(), '\n')
+    let status_line = if first_nl > 0 && hdr[first_nl - 1] == '\r' { hdr[0..first_nl - 1] } else { hdr[0..first_nl] }
+    let sp1 = std.bytes.find_byte(status_line, 0, status_line.len(), ' ')
+    if sp1 + 4 > status_line.len() { fail problem(.HttpError, "Malformed HTTP status line") }
+    let .Some(st) = parse_u64_ascii(status_line[sp1 + 1..sp1 + 4]) else {
+        fail problem(.HttpError, "Malformed HTTP status code")
+    }
+    let clen: u64 = 0
+    let has_clen = false
+    let pos = if first_nl < hdr.len() { first_nl + 1 } else { hdr.len() }
+    while pos < hdr.len() {
+        let nl = std.bytes.find_byte(hdr, pos, hdr.len(), '\n')
+        let lend = if nl > pos && hdr[nl - 1] == '\r' { nl - 1 } else { nl }
+        let line = hdr[pos..lend]
+        let colon = std.bytes.find_byte(line, 0, line.len(), ':')
+        if colon < line.len() && eq_ascii_ci(line[0..colon], b"content-length") {
+            if parse_u64_ascii(line[colon + 1..line.len()]) is .Some(v) {
+                clen = v
+                has_clen = true
+            }
+        }
+        if nl >= hdr.len() { break }
+        pos = nl + 1
+    }
+    if st < 200 || st >= 300 {
+        fail problem(.HttpError, "Update server returned $st")
+    }
+    if !has_clen {
+        fail problem(.HttpError, "Missing Content-Length header")
+    }
+    HeaderInfo { status: st.to_u16(), content_length: clen, body_start: header_end + 4 }
+}
+
+/// Download parameters for `download_and_verify_http`.
+pub struct DownloadSpec {
+    pub base_url: str
+    pub version: str
+    pub asset: str
+    pub dest_dir: str
+}
+
+/// Downloads `SHA256SUMS` + `<asset>` over one HTTP/1.1 keep-alive socket,
+/// streaming directly to a staged temp file while computing hardware SHA-256 on the fly
+/// (O(1) RAM: 64 KiB buffer even for multi-100 MB archives!), then atomically renames on match.
+pub fn download_and_verify_http(spec: DownloadSpec) -> str needs { std.sys.Net, std.sys.Fs } fails { Problem } {
+    let base_url = spec.base_url
+    let version = spec.version
+    let asset = spec.asset
+    let dest_dir = spec.dest_dir
+    validate_version_bytes(version)?
+    if !is_valid_desktop_asset(asset) {
+        fail problem(.InvalidAsset, "Invalid desktop release asset")
+    }
+    let parsed = parse_http_url(base_url)?
+    let sock = try { std.sys.Net.connect(parsed.addr, .None)? } catch {
+        std.sys.IoError { .. } => fail problem(.HttpError, "TCP connect failed")
+    }
+    defer std.sys.Net.close_quiet(move sock)
+
+    let tx = std.bytes.Bytes.with_capacity(512)
+    let rx = std.bytes.Bytes.with_capacity(65536)
+
+    // 1. Fetch SHA256SUMS
+    let sums_path = "/download/v${version}/SHA256SUMS"
+    let shdr = send_get_and_read_headers(sock, parsed.host_header, parsed.base_path, sums_path, mut tx, mut rx)?
+    let sums_needed = shdr.body_start + shdr.content_length
+    while rx.len() < sums_needed {
+        let got = try { std.sys.Net.recv_upto(sock, mut rx, 65536)? } catch {
+            std.sys.IoError { .. } => fail problem(.HttpError, "HTTP body read failed")
+        }
+        if got == 0 { fail problem(.HttpError, "Unexpected EOF reading SHA256SUMS") }
+    }
+    let sums_slice = rx.view_of()[shdr.body_start..sums_needed]
+    let .Some(exp_slice) = find_sha256sum_bytes(sums_slice, asset) else {
+        fail problem(.MissingChecksum, "The $version release has no checksum for $asset")
+    }
+    let expected: [u8; 64] = [0u8; 64]
+    for i in 0..64 { expected[i] = exp_slice[i] }
+
+    // 2. Fetch archive & stream directly to temp file + Sha256
+    let asset_path = "/download/v${version}/${asset}"
+    let ahdr = send_get_and_read_headers(sock, parsed.host_header, parsed.base_path, asset_path, mut tx, mut rx)?
+    if ahdr.content_length == 0 {
+        fail problem(.EmptyDownload, "Empty update download")
+    }
+
+    let (pid, seq) = std.sys.Fs.temp_seed(asset)
+    let tmp_path = "${dest_dir}/.${asset}.tmp.${pid}.${seq}"
+    let dest_path = "${dest_dir}/${asset}"
+    let out_fd = try { std.sys.Fs.open(tmp_path, .CreateNew)? } catch {
+        std.sys.IoError { .. } => fail problem(.Io, "Unable to create temporary download file")
+    }
+
+    let hasher = std.crypto.Sha256.new()
+    let remaining = ahdr.content_length
+    let failed = false
+    let fail_msg = ""
+
+    // Consume any body bytes already read alongside headers.
+    let initial_avail = rx.len() - ahdr.body_start
+    if initial_avail > 0 {
+        let take = if initial_avail > remaining { remaining } else { initial_avail }
+        let chunk = rx.view_of()[ahdr.body_start..ahdr.body_start + take]
+        hasher.update(chunk)
+        let wok = try {
+            std.sys.Fs.write_all(out_fd, chunk)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wok {
+            failed = true
+            fail_msg = "Failed writing temporary download file"
+        }
+        remaining -= take
+    }
+
+    while !failed && remaining > 0 {
+        rx.clear()
+        let ask = if remaining < 65536 { remaining } else { 65536 }
+        let got = try { std.sys.Net.recv_upto(sock, mut rx, ask)? } catch {
+            std.sys.IoError { .. } => {
+                failed = true
+                fail_msg = "HTTP stream read failed"
+                0u64
+            }
+        }
+        if failed { break }
+        if got == 0 {
+            failed = true
+            fail_msg = "Unexpected EOF reading update archive"
+            break
+        }
+        let chunk = rx.view_of()
+        hasher.update(chunk)
+        let wok = try {
+            std.sys.Fs.write_all(out_fd, chunk)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        if !wok {
+            failed = true
+            fail_msg = "Failed writing temporary download file"
+            break
+        }
+        remaining -= got
+    }
+
+    let close_ok = try {
+        std.sys.Fs.close(move out_fd)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if failed || !close_ok {
+        let rm_ok = try {
+            std.sys.Fs.remove(tmp_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _ = rm_ok
+        fail problem(.HttpError, if failed { fail_msg } else { "Failed closing temporary download file" })
+    }
+
+    let digest = hasher.finish()
+    let actual: [u8; 64] = [0u8; 64]
+    encode_hex64(digest, mut actual)
+    if !std.bytes.eq(actual, expected) {
+        let rm_ok = try {
+            std.sys.Fs.remove(tmp_path)?
+            true
+        } catch {
+            std.sys.IoError { .. } => false
+        }
+        let _ = rm_ok
+        fail problem(.ChecksumMismatch, "The downloaded update does not match its published checksum")
+    }
+
+    try { std.sys.Fs.rename(tmp_path, dest_path)? } catch {
+        std.sys.IoError { .. } => {
+            let rm_ok = try {
+                std.sys.Fs.remove(tmp_path)?
+                true
+            } catch {
+                std.sys.IoError { .. } => false
+            }
+            let _ = rm_ok
+            fail problem(.Io, "Failed persisting verified update archive")
+        }
+    }
+    dest_path
+}
+
+priv fn write_line(line: str) needs { std.sys.Stdio } {
+    let out = std.bytes.Bytes.with_capacity(line.len() + 1)
+    out.push_str(line)
+    out.push_byte('\n')
+    let ok = try {
+        std.sys.Stdio.write_out(out)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false
+    }
+    if !ok {
+        std.sys.Stdio.eprintln("warning: failed to write output")
+    }
+}
+
+pub fn run_cli(args: [str]) -> u8 needs { std.sys.Net, std.sys.Fs, std.sys.Stdio } {
+    if args.len() < 1 {
+        std.sys.Stdio.eprintln("Usage: sesh-updater <validate-version|compare-version|desktop-asset|scoop-managed|check-release|verify-sha256|bench-releases|bench-sha256|bench-download>")
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "validate-version" && args.len() >= 2 {
+        let r = try validate_version_bytes(args[1])
+        if r.is_ok() { write_line("ok"); return 0 }
+        std.sys.Stdio.eprintln(INVALID_VERSION_MSG)
+        return 1
+    }
+    if cmd == "compare-version" && args.len() >= 3 {
+        let c = try { compare_versions_bytes(args[1], args[2])? } catch {
+            Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        let label = if c < 0i8 { "lt" } else if c > 0i8 { "gt" } else { "eq" }
+        write_line(label)
+        return 0
+    }
+    if cmd == "desktop-asset" && args.len() >= 3 {
+        match desktop_asset_for_target(args[1], args[2]) {
+            .Some(a) => { write_line(a); return 0 }
+            .None => return 1
+        }
+    }
+    if cmd == "scoop-managed" && args.len() >= 2 {
+        if scoop_managed(args[1]) { write_line("true"); return 0 }
+        write_line("false")
+        return 1
+    }
+    if cmd == "check-release" && args.len() >= 4 {
+        let data = try { std.sys.Fs.read(args[1])? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Unable to read release JSON"); return 1 }
+        }
+        let res = try { check_release_json(data, args[2], args[3], false)? } catch {
+            Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        write_line("available=${res.available} version=${res.version} url=${res.url}")
+        return 0
+    }
+    if cmd == "verify-sha256" && args.len() >= 4 {
+        let sums = try { std.sys.Fs.read(args[2])? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Unable to read SHA256SUMS"); return 1 }
+        }
+        let .Some(exp) = find_sha256sum_bytes(sums, args[3]) else {
+            std.sys.Stdio.eprintln("No checksum found for asset")
+            return 1
+        }
+        let ok = try { verify_sha256_file(args[1], exp)? } catch {
+            Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        if ok { write_line("ok"); return 0 }
+        std.sys.Stdio.eprintln("Checksum mismatch")
+        return 1
+    }
+    if cmd == "bench-releases" && args.len() >= 4 {
+        let iters: u64 = if args.len() >= 5 {
+            try { std.num.parse_u64(args[4])? } catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid iters"); return 2 }
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("Invalid iters"); return 2 }
+            }
+        } else { 2000 }
+        let data = try { std.sys.Fs.read(args[1])? } catch {
+            std.sys.IoError { .. } => { std.sys.Stdio.eprintln("Unable to read release JSON"); return 1 }
+        }
+        let scratch = UpdaterScratch.new()
+        let avail_count: u64 = 0
+        for _ in 0..iters {
+            let av = try { check_beta_releases_into(data, args[2], args[3], mut scratch)? } catch {
+                Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+            }
+            if av { avail_count += 1 }
+        }
+        let best = std.text.from_utf8_lossy(scratch.best_tag.view_of())
+        write_line("iters=$iters available_hits=$avail_count best=$best")
+        return 0
+    }
+    if cmd == "bench-sha256" && args.len() >= 2 {
+        let iters: u64 = if args.len() >= 3 {
+            try { std.num.parse_u64(args[2])? } catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid iters"); return 2 }
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("Invalid iters"); return 2 }
+            }
+        } else { 10 }
+        let hex: [u8; 64] = [0u8; 64]
+        for _ in 0..iters {
+            try { sha256_file_hex(args[1], mut hex)? } catch {
+                Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+            }
+        }
+        let digest_s = std.text.from_utf8_lossy(hex)
+        write_line("iters=$iters sha256=$digest_s")
+        return 0
+    }
+    if cmd == "bench-download" && args.len() >= 5 {
+        let iters: u64 = if args.len() >= 6 {
+            try { std.num.parse_u64(args[5])? } catch {
+                std.Malformed { .. } => { std.sys.Stdio.eprintln("Invalid iters"); return 2 }
+                std.Overflow { .. } => { std.sys.Stdio.eprintln("Invalid iters"); return 2 }
+            }
+        } else { 5 }
+        let last_path = ""
+        for _ in 0..iters {
+            let spec = DownloadSpec {
+                base_url: args[1].clone()
+                version: args[2].clone()
+                asset: args[3].clone()
+                dest_dir: args[4].clone()
+            }
+            let dest = try { download_and_verify_http(spec)? } catch {
+                Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+            }
+            last_path = dest
+        }
+        let hex: [u8; 64] = [0u8; 64]
+        try { sha256_file_hex(last_path, mut hex)? } catch {
+            Problem { message, .. } => { std.sys.Stdio.eprintln(message); return 1 }
+        }
+        let digest_s = std.text.from_utf8_lossy(hex)
+        write_line("iters=$iters path=$last_path sha256=$digest_s")
+        return 0
+    }
+    std.sys.Stdio.eprintln("Unknown command: $cmd")
+    2
+}
+
+pub fn main() -> u8 needs { std.sys.Net, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    run_cli(args.view_of())
+}
